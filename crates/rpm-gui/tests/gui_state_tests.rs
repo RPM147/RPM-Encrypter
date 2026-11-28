@@ -2970,3 +2970,136 @@ fn recovery_modal_blocks_direct_launch_while_busy_and_cancelled_i18n_parity() {
     assert!(cancel.load(std::sync::atomic::Ordering::Relaxed));
     assert!(rx.try_recv().is_err());
 }
+
+#[test]
+fn turkish_unicode_manifest_filter_profiles_language_placeholders_and_preflight_reset() {
+    use rpm_gui::state::WorkerUpdate;
+    let dir = tempfile::tempdir().unwrap();
+
+    // 1. Turkish & Unicode case-insensitive manifest search (Ö/ö, Ş/ş, Ç/ç, Ğ/ğ, İ/i, Ü/ü)
+    let mut st = fresh_state();
+    st.inspect.set_manifest(
+        dir.path().join("tr.vault"),
+        vec![
+            rpm_core::FileManifestEntry {
+                path: "Iğdır/Ölçü_İstatistik.txt".into(),
+                size: 512,
+                modified_unix: 100,
+            },
+            rpm_core::FileManifestEntry {
+                path: "Şifreler/Çalışma_Ücreti.md".into(),
+                size: 1024,
+                modified_unix: 200,
+            },
+            rpm_core::FileManifestEntry {
+                path: "README.txt".into(),
+                size: 64,
+                modified_unix: 300,
+            },
+        ],
+    );
+
+    for (query, expected_idx) in [
+        ("ölçü", 0usize),
+        ("ÖLÇÜ", 0),
+        ("istanbul".trim(), 99), // non-match control
+        ("istatistik", 0),
+        ("İSTATİSTİK", 0),
+        ("ığdır", 0),
+        ("IĞDIR", 0),
+        ("ŞİFRE", 1),
+        ("çalışma", 1),
+        ("ÇALIŞMA", 1),
+        ("ÜCRETİ", 1),
+    ] {
+        st.inspect.filter_query = query.into();
+        let got = st.inspect.filtered_indices();
+        if expected_idx == 99 {
+            assert!(
+                got.is_empty(),
+                "query {query:?} unexpectedly matched {got:?}"
+            );
+        } else {
+            assert_eq!(got, vec![expected_idx], "query {query:?} mismatch");
+        }
+    }
+
+    // 2. Unicode profile name deduplication matches config.rs reload semantics
+    let cfg_path = dir.path().join("profiles_tr.json");
+    let mut st_prof = AppState::from_config(AppConfig::default(), Some(cfg_path.clone()));
+    st_prof.encrypt.compress = true;
+    st_prof.save_current_encrypt_profile("Günlük").unwrap();
+    assert_eq!(st_prof.config.encrypt_profiles.len(), 1);
+
+    st_prof.encrypt.compress = false;
+    st_prof.save_current_encrypt_profile("günlük").unwrap();
+    assert_eq!(
+        st_prof.config.encrypt_profiles.len(),
+        1,
+        "Unicode case variants of a profile name must overwrite rather than duplicate"
+    );
+    assert!(!st_prof.config.encrypt_profiles[0].compress);
+    let reloaded = load_config_from(&cfg_path);
+    assert_eq!(reloaded.encrypt_profiles.len(), 1);
+    assert!(!reloaded.encrypt_profiles[0].compress);
+    assert!(st_prof.delete_encrypt_profile("GÜNLÜK"));
+    assert!(st_prof.config.encrypt_profiles.is_empty());
+
+    // 3. Language switch refreshes untouched TR/EN default placeholders while preserving real reports
+    let mut st_lang = AppState::from_config(AppConfig::default(), None);
+    assert_eq!(st_lang.config.language, AppLanguage::Tr);
+    assert_eq!(st_lang.inspect.results, i18n::TR.ins_default_results);
+    assert_eq!(st_lang.diff.results, i18n::TR.diff_default_results);
+
+    st_lang.toggle_language();
+    assert_eq!(st_lang.config.language, AppLanguage::En);
+    assert_eq!(st_lang.inspect.results, i18n::EN.ins_default_results);
+    assert_eq!(st_lang.diff.results, i18n::EN.diff_default_results);
+
+    // Real report text must NOT be overwritten when switching language back
+    st_lang.inspect.results = "Real inspect report payload".into();
+    st_lang.set_language(AppLanguage::Tr);
+    assert_eq!(st_lang.inspect.results, "Real inspect report payload");
+    assert_eq!(st_lang.diff.results, i18n::TR.diff_default_results);
+
+    // 4. clear_sensitive_session resets preflight_scanned_key so remaining sources re-scan cleanly
+    let sample_file = dir.path().join("preflight_src.bin");
+    fs::write(&sample_file, vec![0x42u8; 4096]).unwrap();
+    let mut st_pf = fresh_state();
+    st_pf.encrypt.sources = vec![sample_file.clone()];
+    let ctx = egui::Context::default();
+    let (tx, rx) = std::sync::mpsc::channel();
+    st_pf.trigger_preflight_scan_if_needed(&ctx, &tx);
+    assert!(st_pf.encrypt.preflight_scanning);
+
+    // Panic clear while preflight scan is still active
+    st_pf.clear_sensitive_session(SessionClearReason::ManualPanic);
+    assert!(!st_pf.encrypt.preflight_scanning);
+    assert_eq!(st_pf.encrypt.sources, vec![sample_file]);
+
+    // Triggering preflight again must start a fresh scan rather than staying wedged at 0 bytes
+    st_pf.trigger_preflight_scan_if_needed(&ctx, &tx);
+    assert!(
+        st_pf.encrypt.preflight_scanning,
+        "preflight must re-scan sources after clear_sensitive_session cancelled an in-flight scan"
+    );
+    let deadline = Instant::now() + Duration::from_secs(5);
+    let mut saw_fresh_scan = false;
+    while Instant::now() < deadline {
+        if let Ok(raw) = rx.recv_timeout(Duration::from_millis(50)) {
+            let inner = match raw {
+                WorkerUpdate::Scoped { epoch, update, .. } if epoch == st_pf.session_epoch() => {
+                    *update
+                }
+                _ => continue,
+            };
+            if let WorkerUpdate::SourceScanDone { outer, .. } = inner {
+                assert_eq!(outer.file_count, 1);
+                assert_eq!(outer.raw_bytes, 4096);
+                saw_fresh_scan = true;
+                break;
+            }
+        }
+    }
+    assert!(saw_fresh_scan, "expected fresh preflight SourceScanDone");
+}

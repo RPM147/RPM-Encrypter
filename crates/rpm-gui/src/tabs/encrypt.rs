@@ -184,14 +184,16 @@ fn render_source_list(
                     ui.add_space(10.0);
                 } else {
                     for (i, path) in paths.iter().enumerate() {
-                        ui.horizontal(|ui| {
-                            ui.label(path.display().to_string());
+                        let display = path.display().to_string();
+                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                            if ui.small_button(remove_label).clicked() {
+                                remove_idx = Some(i);
+                            }
                             ui.with_layout(
-                                egui::Layout::right_to_left(egui::Align::Center),
+                                egui::Layout::left_to_right(egui::Align::Center),
                                 |ui| {
-                                    if ui.small_button(remove_label).clicked() {
-                                        remove_idx = Some(i);
-                                    }
+                                    ui.add(egui::Label::new(&display).truncate())
+                                        .on_hover_text(&display);
                                 },
                             );
                         });
@@ -264,7 +266,7 @@ fn render_profile_card(ui: &mut egui::Ui, state: &mut AppState, s: &'static Stri
                                 .encrypt
                                 .selected_profile_name
                                 .as_deref()
-                                .is_some_and(|n| n.eq_ignore_ascii_case(&prof.name));
+                                .is_some_and(|n| n.to_lowercase() == prof.name.to_lowercase());
                             if ui.selectable_label(is_selected, &prof.name).clicked() {
                                 apply_profile = Some(prof.clone());
                             }
@@ -290,11 +292,12 @@ fn render_profile_card(ui: &mut egui::Ui, state: &mut AppState, s: &'static Stri
                     .selected_profile_name
                     .as_deref()
                     .is_some_and(|sel| {
+                        let sel_lower = sel.to_lowercase();
                         state
                             .config
                             .encrypt_profiles
                             .iter()
-                            .any(|p| p.name.eq_ignore_ascii_case(sel))
+                            .any(|p| p.name.to_lowercase() == sel_lower)
                     });
             if selected_is_user && ui.button(s.btn_delete_profile).clicked() {
                 if let Some(name) = state.encrypt.selected_profile_name.clone() {
@@ -542,45 +545,59 @@ fn render_sources_and_credentials(ui: &mut egui::Ui, state: &mut AppState, s: &'
 
     ui.add_space(12.0);
     theme::section_card(ui, |ui| {
+        let row_h = theme::form_control_height(ui);
+        let label_w = theme::form_label_width(
+            ui,
+            &[
+                s.lbl_password,
+                s.lbl_strength,
+                s.lbl_confirm,
+                s.lbl_output_dir,
+            ],
+            105.0,
+        );
+        let field_w = theme::form_field_width(
+            ui.available_width(),
+            label_w,
+            theme::FORM_MAX_FIELD_WIDTH,
+            ui.spacing().item_spacing.x,
+        );
+
         let (label, frac, color) =
             strength_label_and_color_for(&state.encrypt.password, state.config.language);
-        egui::Grid::new("enc_creds_grid")
-            .num_columns(2)
-            .spacing([10.0, 8.0])
-            .min_col_width(105.0)
-            .show(ui, |ui| {
-                ui.label(s.lbl_password);
-                ui.horizontal(|ui| {
-                    let pw_w = (ui.available_width() - 88.0).clamp(110.0, 280.0);
-                    ui.add(
-                        egui::TextEdit::singleline(&mut state.encrypt.password)
-                            .password(!state.encrypt.show_password)
-                            .desired_width(pw_w),
-                    );
-                    let toggle_lbl = if state.encrypt.show_password {
-                        s.btn_hide
-                    } else {
-                        s.btn_show
-                    };
-                    if ui.small_button(toggle_lbl).clicked() {
-                        state.encrypt.show_password = !state.encrypt.show_password;
-                    }
-                });
-                ui.end_row();
+        theme::form_row(ui, s.lbl_password, label_w, row_h, |ui| {
+            theme::form_text_edit(
+                ui,
+                "encrypt_creds",
+                &mut state.encrypt.password,
+                field_w,
+                row_h,
+                !state.encrypt.show_password,
+            );
+            let toggle_lbl = if state.encrypt.show_password {
+                s.btn_hide
+            } else {
+                s.btn_show
+            };
+            if theme::form_action_button(ui, "encrypt_creds", toggle_lbl, row_h).clicked() {
+                state.encrypt.show_password = !state.encrypt.show_password;
+            }
+        });
 
-                ui.label(s.lbl_strength);
-                theme::strength_meter(ui, frac, color, label);
-                ui.end_row();
+        theme::form_row(ui, s.lbl_strength, label_w, 18.0, |ui| {
+            theme::strength_meter(ui, frac, color, label);
+        });
 
-                ui.label(s.lbl_confirm);
-                let confirm_w = (ui.available_width() - 88.0).clamp(110.0, 280.0);
-                ui.add(
-                    egui::TextEdit::singleline(&mut state.encrypt.confirm_password)
-                        .password(!state.encrypt.show_password)
-                        .desired_width(confirm_w),
-                );
-                ui.end_row();
-            });
+        theme::form_row(ui, s.lbl_confirm, label_w, row_h, |ui| {
+            theme::form_text_edit(
+                ui,
+                "encrypt_creds",
+                &mut state.encrypt.confirm_password,
+                field_w,
+                row_h,
+                !state.encrypt.show_password,
+            );
+        });
 
         ui.add_space(6.0);
         ui.horizontal_wrapped(|ui| {
@@ -607,13 +624,16 @@ fn render_sources_and_credentials(ui: &mut egui::Ui, state: &mut AppState, s: &'
         );
         if !state.encrypt.save_next_to_source {
             ui.add_space(4.0);
-            ui.horizontal(|ui| {
-                ui.label(s.lbl_output_dir);
-                let dir_w = (ui.available_width() - 108.0).clamp(120.0, 320.0);
-                ui.add(
-                    egui::TextEdit::singleline(&mut state.encrypt.output_dir).desired_width(dir_w),
+            theme::form_row(ui, s.lbl_output_dir, label_w, row_h, |ui| {
+                theme::form_text_edit(
+                    ui,
+                    "encrypt_creds",
+                    &mut state.encrypt.output_dir,
+                    field_w,
+                    row_h,
+                    false,
                 );
-                if ui.button(s.btn_browse).clicked() {
+                if theme::form_action_button(ui, "encrypt_creds", s.btn_browse, row_h).clicked() {
                     if let Some(dir) = rfd::FileDialog::new().pick_folder() {
                         state.encrypt.output_dir = dir.display().to_string();
                     }
@@ -770,50 +790,63 @@ fn render_protection_and_actions(ui: &mut egui::Ui, state: &mut AppState, s: &'s
                     );
 
                     ui.add_space(6.0);
+                    let h_row_h = theme::form_control_height(ui);
+                    let h_label_w = theme::form_label_width(
+                        ui,
+                        &[s.lbl_hidden_password, s.lbl_strength, s.lbl_hidden_confirm],
+                        105.0,
+                    );
+                    let h_field_w = theme::form_field_width(
+                        ui.available_width(),
+                        h_label_w,
+                        theme::FORM_MAX_FIELD_WIDTH,
+                        ui.spacing().item_spacing.x,
+                    );
                     let (h_label, h_frac, h_color) = strength_label_and_color_for(
                         &state.encrypt.hidden_password,
                         state.config.language,
                     );
-                    egui::Grid::new("enc_hidden_creds_grid")
-                        .num_columns(2)
-                        .spacing([10.0, 8.0])
-                        .min_col_width(100.0)
-                        .show(ui, |ui| {
-                            ui.label(s.lbl_hidden_password);
-                            ui.horizontal(|ui| {
-                                let pw_w = (ui.available_width() - 88.0).clamp(90.0, 220.0);
-                                ui.add(
-                                    egui::TextEdit::singleline(&mut state.encrypt.hidden_password)
-                                        .password(!state.encrypt.show_hidden_password)
-                                        .desired_width(pw_w),
-                                );
-                                let toggle_lbl = if state.encrypt.show_hidden_password {
-                                    s.btn_hide
-                                } else {
-                                    s.btn_show
-                                };
-                                if ui.small_button(toggle_lbl).clicked() {
-                                    state.encrypt.show_hidden_password =
-                                        !state.encrypt.show_hidden_password;
-                                }
-                            });
-                            ui.end_row();
+                    theme::form_row(ui, s.lbl_hidden_password, h_label_w, h_row_h, |ui| {
+                        theme::form_text_edit(
+                            ui,
+                            "encrypt_hidden_creds",
+                            &mut state.encrypt.hidden_password,
+                            h_field_w,
+                            h_row_h,
+                            !state.encrypt.show_hidden_password,
+                        );
+                        let toggle_lbl = if state.encrypt.show_hidden_password {
+                            s.btn_hide
+                        } else {
+                            s.btn_show
+                        };
+                        if theme::form_action_button(
+                            ui,
+                            "encrypt_hidden_creds",
+                            toggle_lbl,
+                            h_row_h,
+                        )
+                        .clicked()
+                        {
+                            state.encrypt.show_hidden_password =
+                                !state.encrypt.show_hidden_password;
+                        }
+                    });
 
-                            ui.label(s.lbl_strength);
-                            theme::strength_meter(ui, h_frac, h_color, h_label);
-                            ui.end_row();
+                    theme::form_row(ui, s.lbl_strength, h_label_w, 18.0, |ui| {
+                        theme::strength_meter(ui, h_frac, h_color, h_label);
+                    });
 
-                            ui.label(s.lbl_hidden_confirm);
-                            let confirm_w = (ui.available_width() - 88.0).clamp(90.0, 220.0);
-                            ui.add(
-                                egui::TextEdit::singleline(
-                                    &mut state.encrypt.hidden_confirm_password,
-                                )
-                                .password(!state.encrypt.show_hidden_password)
-                                .desired_width(confirm_w),
-                            );
-                            ui.end_row();
-                        });
+                    theme::form_row(ui, s.lbl_hidden_confirm, h_label_w, h_row_h, |ui| {
+                        theme::form_text_edit(
+                            ui,
+                            "encrypt_hidden_creds",
+                            &mut state.encrypt.hidden_confirm_password,
+                            h_field_w,
+                            h_row_h,
+                            !state.encrypt.show_hidden_password,
+                        );
+                    });
 
                     ui.add_space(4.0);
                     ui.horizontal_wrapped(|ui| {

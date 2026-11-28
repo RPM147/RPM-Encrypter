@@ -593,43 +593,45 @@ impl RpmApp {
             .show(ui, |ui| {
                 if let Some(last) = self.state.last_action.clone() {
                     let mut dismiss = false;
-                    ui.horizontal(|ui| {
-                        ui.small(&last.summary).on_hover_text(&last.summary);
-                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                            if ui.small_button("×").clicked() {
-                                dismiss = true;
-                            }
-                            if let Some(vault_path) = last.verify_vault {
-                                let verify_btn = ui.add_enabled(
-                                    !self.state.busy,
-                                    egui::Button::new(s.btn_verify_now).small(),
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        if ui.small_button("×").clicked() {
+                            dismiss = true;
+                        }
+                        if let Some(vault_path) = last.verify_vault {
+                            let verify_btn = ui.add_enabled(
+                                !self.state.busy,
+                                egui::Button::new(s.btn_verify_now).small(),
+                            );
+                            if verify_btn.clicked() {
+                                self.state.select_tab(Tab::Inspect);
+                                self.state.inspect.vault_path = vault_path.display().to_string();
+                                self.state.clear_preview_and_busy();
+                                self.state.inspect.reset_manifest();
+                                let (scope, job_cancel) = self
+                                    .state
+                                    .begin_busy_job(s.status_checking_integrity, &self.cancel);
+                                worker::spawn_integrity_check_scoped(
+                                    ctx.clone(),
+                                    self.tx.clone(),
+                                    job_cancel,
+                                    Some(scope),
+                                    vault_path,
+                                    usize::from(self.state.config.pipeline_threads),
+                                    self.state.config.language,
                                 );
-                                if verify_btn.clicked() {
-                                    self.state.select_tab(Tab::Inspect);
-                                    self.state.inspect.vault_path =
-                                        vault_path.display().to_string();
-                                    self.state.clear_preview_and_busy();
-                                    self.state.inspect.reset_manifest();
-                                    let (scope, job_cancel) = self
-                                        .state
-                                        .begin_busy_job(s.status_checking_integrity, &self.cancel);
-                                    worker::spawn_integrity_check_scoped(
-                                        ctx.clone(),
-                                        self.tx.clone(),
-                                        job_cancel,
-                                        Some(scope),
-                                        vault_path,
-                                        usize::from(self.state.config.pipeline_threads),
-                                        self.state.config.language,
-                                    );
-                                }
                             }
-                            if ui.small_button(s.btn_reveal_folder).clicked() {
-                                if let Err(err) = reveal::reveal_in_file_manager(&last.reveal_path)
-                                {
-                                    self.state.set_status(format!("Error: {err}"), true);
-                                }
+                        }
+                        if ui.small_button(s.btn_reveal_folder).clicked() {
+                            if let Err(err) = reveal::reveal_in_file_manager(&last.reveal_path) {
+                                self.state.set_status(format!("Error: {err}"), true);
                             }
+                        }
+                        ui.with_layout(egui::Layout::left_to_right(egui::Align::Center), |ui| {
+                            ui.add(
+                                egui::Label::new(egui::RichText::new(&last.summary).small())
+                                    .truncate(),
+                            )
+                            .on_hover_text(&last.summary);
                         });
                     });
                     if dismiss {
@@ -862,35 +864,40 @@ impl RpmApp {
                                 let mut move_down: Option<usize> = None;
                                 let pending_len = self.state.job_queue.len();
                                 for (idx, job) in self.state.job_queue.iter().enumerate() {
-                                    ui.horizontal(|ui| {
-                                        ui.label(format!("{}. {}", idx + 1, job.label));
-                                        ui.with_layout(
-                                            egui::Layout::right_to_left(egui::Align::Center),
-                                            |ui| {
-                                                if ui.small_button("×").clicked() {
-                                                    remove_id = Some(job.id);
-                                                }
-                                                if ui
-                                                    .add_enabled(
-                                                        idx + 1 < pending_len,
-                                                        egui::Button::new("↓").small(),
-                                                    )
-                                                    .clicked()
-                                                {
-                                                    move_down = Some(idx);
-                                                }
-                                                if ui
-                                                    .add_enabled(
-                                                        idx > 0,
-                                                        egui::Button::new("↑").small(),
-                                                    )
-                                                    .clicked()
-                                                {
-                                                    move_up = Some(idx);
-                                                }
-                                            },
-                                        );
-                                    });
+                                    let row_label = format!("{}. {}", idx + 1, job.label);
+                                    ui.with_layout(
+                                        egui::Layout::right_to_left(egui::Align::Center),
+                                        |ui| {
+                                            if ui.small_button("×").clicked() {
+                                                remove_id = Some(job.id);
+                                            }
+                                            if ui
+                                                .add_enabled(
+                                                    idx + 1 < pending_len,
+                                                    egui::Button::new("↓").small(),
+                                                )
+                                                .clicked()
+                                            {
+                                                move_down = Some(idx);
+                                            }
+                                            if ui
+                                                .add_enabled(
+                                                    idx > 0,
+                                                    egui::Button::new("↑").small(),
+                                                )
+                                                .clicked()
+                                            {
+                                                move_up = Some(idx);
+                                            }
+                                            ui.with_layout(
+                                                egui::Layout::left_to_right(egui::Align::Center),
+                                                |ui| {
+                                                    ui.add(egui::Label::new(&row_label).truncate())
+                                                        .on_hover_text(&row_label);
+                                                },
+                                            );
+                                        },
+                                    );
                                 }
                                 if let Some(id) = remove_id {
                                     self.state.remove_queued_job(id);
@@ -2163,10 +2170,18 @@ mod preview_tests {
         let sub = dir.path().join("nested_folder");
         std::fs::create_dir(&sub).unwrap();
 
-        // Create multi-file + subfolder sources (~12 MiB total) so encryption runs long enough
-        // to trigger live mid-flight cancellation after initial progress ticks.
+        // Create multi-file + subfolder sources (~10 MiB of incompressible data) so encryption
+        // spans multiple AEAD chunks even in optimized --release builds and deterministically
+        // yields mid-flight progress ticks before completion.
         let mut sources = Vec::new();
-        let chunk_data = vec![0xA5u8; 2 * 1024 * 1024];
+        let mut chunk_data = vec![0u8; 2 * 1024 * 1024];
+        let mut prng: u64 = 0x9E37_79B9_7F4A_7C15;
+        for byte in &mut chunk_data {
+            prng ^= prng << 13;
+            prng ^= prng >> 7;
+            prng ^= prng << 17;
+            *byte = (prng & 0xFF) as u8;
+        }
         for i in 0..4usize {
             let p = dir.path().join(format!("file_{i}.bin"));
             std::fs::write(&p, &chunk_data).unwrap();
@@ -2209,7 +2224,7 @@ mod preview_tests {
                 app.request_cancel();
                 cancelled_sent = true;
             }
-            std::thread::sleep(Duration::from_millis(5));
+            std::thread::sleep(Duration::from_millis(1));
         }
         if !cancelled_sent {
             app.request_cancel();
@@ -2293,6 +2308,281 @@ mod preview_tests {
             "layout regressions ({}):\n{}",
             failures.len(),
             failures.into_iter().take(20).collect::<Vec<_>>().join("\n")
+        );
+    }
+
+    #[test]
+    fn input_boxes_and_action_buttons_stay_symmetric_and_contained_across_tabs() {
+        use std::collections::BTreeMap;
+
+        let mut failures = Vec::new();
+        let long_path = PathBuf::from(
+            r"C:\Users\furak\Desktop\VeryLongNestedFolder\Turkish_Ölçü_Şifre_İstatistik\archive_2026_final_v2.vault",
+        );
+
+        let configs: &[(AppLanguage, ThemeMode, f32, u16)] = &[
+            (AppLanguage::En, ThemeMode::Dark, 1080.0, 100),
+            (AppLanguage::Tr, ThemeMode::Dark, 1080.0, 100),
+            (AppLanguage::En, ThemeMode::Light, 1280.0, 100),
+            (AppLanguage::Tr, ThemeMode::Dark, 860.0, 100),
+            (AppLanguage::En, ThemeMode::Dark, 860.0, 100),
+            (AppLanguage::Tr, ThemeMode::Light, 1034.0, 100), // Just above 2-col Encrypt threshold
+            (AppLanguage::En, ThemeMode::Dark, 1920.0, 100),
+            (AppLanguage::Tr, ThemeMode::Dark, 1280.0, 80),
+            (AppLanguage::En, ThemeMode::Dark, 1280.0, 120),
+            (AppLanguage::Tr, ThemeMode::Dark, 1440.0, 150),
+        ];
+
+        for (cfg_idx, &(lang, theme_mode, viewport_w, scale_pct)) in configs.iter().enumerate() {
+            let ctx = egui::Context::default();
+            crate::fonts::configure_fonts(&ctx);
+            let mut app = isolated_app();
+            app.state.set_language(lang);
+            app.state.config.theme = theme_mode;
+            app.state.config.ui_scale_percent = scale_pct;
+
+            // Alternate Show/Hide labels and Tree/Flat modes across configurations so both button
+            // states ("Show"/"Hide", "Göster"/"Gizle") and manifest views are strictly verified.
+            let show_pw = cfg_idx % 2 == 1;
+            app.state.encrypt.show_password = show_pw;
+            app.state.encrypt.show_hidden_password = !show_pw;
+            app.state.decrypt.show_password = show_pw;
+            app.state.inspect.show_password = show_pw;
+            app.state.diff.show_password_a = show_pw;
+            app.state.diff.show_password_b = !show_pw;
+            app.state.rekey.show_password = show_pw;
+
+            // Populate realistic & adversarial UI states across all tabs
+            app.state.encrypt.save_next_to_source = false;
+            app.state.encrypt.output_dir = long_path.parent().unwrap().display().to_string();
+            app.state.encrypt.sources = vec![long_path.clone()];
+            app.state.encrypt.set_hidden_enabled(true);
+            app.state.encrypt.hidden_sources = vec![long_path.clone()];
+            app.state.encrypt.container_preset = crate::state::ContainerSizePreset::Custom;
+            app.state.encrypt.split_preset = crate::state::SplitSizePreset::Custom;
+            app.state.encrypt.keyfile = Some(long_path.clone());
+
+            app.state.decrypt.vaults = vec![long_path.clone()];
+            app.state.decrypt.output_dir = long_path.parent().unwrap().display().to_string();
+            app.state.decrypt.keyfile = Some(long_path.clone());
+
+            app.state.inspect.vault_path = long_path.display().to_string();
+            app.state.inspect.keyfile = Some(long_path.clone());
+            app.state.inspect.set_manifest(
+                long_path.clone(),
+                vec![
+                    rpm_core::FileManifestEntry {
+                        path: "docs/Ölçü_İstatistik.txt".into(),
+                        size: 2048,
+                        modified_unix: 1_700_000_000,
+                    },
+                    rpm_core::FileManifestEntry {
+                        path: "photos/sample.png".into(),
+                        size: 4096,
+                        modified_unix: 1_700_000_100,
+                    },
+                ],
+            );
+            if show_pw {
+                app.state.inspect.view_mode = crate::explorer::ManifestViewMode::Flat;
+            }
+            app.state.split_join.force_open_for_test = true;
+
+            app.state.rekey.vault_path = long_path.display().to_string();
+            app.state.rekey.current_keyfile = Some(long_path.clone());
+            app.state.rekey.keep_same_keyfile = false;
+            app.state.rekey.new_keyfile = Some(long_path.clone());
+
+            app.state.pwgen.generated = "AbcDef!23456#XyZ".into();
+            app.state.last_action = Some(LastCompletedAction {
+                summary: format!("Encrypted: {}", long_path.display()),
+                reveal_path: long_path.clone(),
+                verify_vault: Some(long_path.clone()),
+            });
+            app.state.queue_paused = true;
+            app.state
+                .enqueue_job(crate::queue::QueuedJobKind::IntegrityCheck {
+                    path: long_path.clone(),
+                });
+
+            let zoom = crate::state::ui_scale_zoom_factor(scale_pct);
+            let logical_w = viewport_w / zoom;
+
+            for tab in Tab::ALL {
+                app.state.select_tab(tab);
+                let mut final_metrics = Vec::new();
+                for frame in 0..4 {
+                    let raw = egui::RawInput {
+                        screen_rect: Some(egui::Rect::from_min_size(
+                            egui::Pos2::ZERO,
+                            egui::vec2(logical_w, 900.0),
+                        )),
+                        ..Default::default()
+                    };
+                    let (mut out, metrics) = theme::capture_form_metrics(|| {
+                        ctx.run_ui(raw, |ui| {
+                            app.render_ui(ui);
+                        })
+                    });
+                    out.textures_delta.clear();
+                    if frame == 3 {
+                        final_metrics = metrics;
+                    }
+                }
+
+                // Panel & content containment check (even with populated/expanded states)
+                if app.last_content_width > app.last_central_width - 24.0 {
+                    failures.push(format!(
+                        "content overflow on {tab:?} ({lang:?}/{theme_mode:?} @{viewport_w} scale={scale_pct}%): content={:.1} central={:.1}",
+                        app.last_content_width, app.last_central_width
+                    ));
+                }
+
+                // Group captured form widgets by group tag and assert pixel-exact symmetry
+                let mut grouped: BTreeMap<&'static str, Vec<theme::FormWidgetMetric>> =
+                    BTreeMap::new();
+                for m in final_metrics {
+                    grouped.entry(m.group).or_default().push(m);
+                }
+
+                // Verify expected groups & widget counts per tab
+                let expected_counts: &[(&'static str, usize, usize)] = match tab {
+                    Tab::Encrypt => &[("encrypt_creds", 3, 2), ("encrypt_hidden_creds", 2, 1)],
+                    Tab::Decrypt => &[("decrypt_creds", 2, 2)],
+                    Tab::Inspect => &[
+                        ("inspect_top", 2, 2),
+                        ("inspect_extract", 1, 1),
+                        ("diff_vault_a", 2, 2),
+                        ("diff_vault_b", 2, 2),
+                        ("inspect_split_join", 4, 4),
+                    ],
+                    Tab::Rekey => &[("rekey_form", 4, 2)],
+                    Tab::Password | Tab::Settings => &[],
+                };
+
+                for &(group, exp_inputs, exp_buttons) in expected_counts {
+                    let items = grouped.get(group).map(Vec::as_slice).unwrap_or(&[]);
+                    let inputs: Vec<egui::Rect> = items
+                        .iter()
+                        .filter(|m| !m.is_button)
+                        .map(|m| m.rect)
+                        .collect();
+                    let buttons: Vec<egui::Rect> = items
+                        .iter()
+                        .filter(|m| m.is_button)
+                        .map(|m| m.rect)
+                        .collect();
+                    if inputs.len() != exp_inputs || buttons.len() != exp_buttons {
+                        failures.push(format!(
+                            "{tab:?}/{group} ({lang:?} @{viewport_w} scale={scale_pct}%): expected {exp_inputs} inputs / {exp_buttons} buttons, got {}/{}",
+                            inputs.len(),
+                            buttons.len()
+                        ));
+                        continue;
+                    }
+
+                    // All TextEdits in the same form group must match left edge, width, right edge, and height.
+                    let base_in = inputs[0];
+                    for (idx, r) in inputs.iter().enumerate() {
+                        if (r.min.x - base_in.min.x).abs() > 0.5
+                            || (r.width() - base_in.width()).abs() > 0.5
+                            || (r.max.x - base_in.max.x).abs() > 0.5
+                            || (r.height() - base_in.height()).abs() > 0.5
+                        {
+                            failures.push(format!(
+                                "{tab:?}/{group} input[{idx}] asymmetric ({lang:?} @{viewport_w} scale={scale_pct}%): {r:?} vs base {base_in:?}"
+                            ));
+                        }
+                        if r.max.x > logical_w - 8.0 {
+                            failures.push(format!(
+                                "{tab:?}/{group} input[{idx}] overflows viewport ({lang:?} @{viewport_w} scale={scale_pct}%): max_x={:.1} > logical_w={:.1}",
+                                r.max.x, logical_w
+                            ));
+                        }
+                    }
+
+                    // All trailing action Buttons in the same form group must match each other AND their paired TextEdit height.
+                    let base_btn = buttons[0];
+                    for (idx, b) in buttons.iter().enumerate() {
+                        if (b.min.x - base_btn.min.x).abs() > 0.5
+                            || (b.width() - base_btn.width()).abs() > 0.5
+                            || (b.max.x - base_btn.max.x).abs() > 0.5
+                            || (b.height() - base_btn.height()).abs() > 0.5
+                        {
+                            failures.push(format!(
+                                "{tab:?}/{group} button[{idx}] asymmetric ({lang:?} @{viewport_w} scale={scale_pct}%): {b:?} vs base {base_btn:?}"
+                            ));
+                        }
+                        if (b.height() - base_in.height()).abs() > 0.5 {
+                            failures.push(format!(
+                                "{tab:?}/{group} button[{idx}] height {:.1} != input height {:.1} ({lang:?} @{viewport_w} scale={scale_pct}%)",
+                                b.height(),
+                                base_in.height()
+                            ));
+                        }
+                        if b.min.x <= base_in.max.x + 1.0 {
+                            failures.push(format!(
+                                "{tab:?}/{group} button[{idx}] overlaps input ({lang:?} @{viewport_w} scale={scale_pct}%): btn_min_x={:.1} <= in_max_x={:.1}",
+                                b.min.x, base_in.max.x
+                            ));
+                        }
+                        if b.max.x > logical_w - 8.0 {
+                            failures.push(format!(
+                                "{tab:?}/{group} button[{idx}] overflows viewport ({lang:?} @{viewport_w} scale={scale_pct}%): max_x={:.1} > logical_w={:.1}",
+                                b.max.x, logical_w
+                            ));
+                        }
+                        // Button vertical center must match one of the inputs on the same row.
+                        let row_aligned = inputs
+                            .iter()
+                            .any(|in_r| (in_r.center().y - b.center().y).abs() <= 0.5);
+                        if !row_aligned {
+                            failures.push(format!(
+                                "{tab:?}/{group} button[{idx}] vertical center {:.1} not aligned with any input ({lang:?} @{viewport_w} scale={scale_pct}%)",
+                                b.center().y
+                            ));
+                        }
+                    }
+                }
+
+                // Side-by-side Vault Diff A and B must have identical input and button widths,
+                // and Inspect's top card and Selective Extract output row must share left/right edges.
+                if tab == Tab::Inspect {
+                    if let (Some(a), Some(b)) =
+                        (grouped.get("diff_vault_a"), grouped.get("diff_vault_b"))
+                    {
+                        let a_in = a.iter().find(|m| !m.is_button).unwrap().rect;
+                        let b_in = b.iter().find(|m| !m.is_button).unwrap().rect;
+                        if (a_in.width() - b_in.width()).abs() > 0.5 {
+                            failures.push(format!(
+                                "Inspect diff_vault_a width {:.1} != diff_vault_b width {:.1} ({lang:?} @{viewport_w} scale={scale_pct}%)",
+                                a_in.width(),
+                                b_in.width()
+                            ));
+                        }
+                    }
+                    if let (Some(top), Some(ext)) =
+                        (grouped.get("inspect_top"), grouped.get("inspect_extract"))
+                    {
+                        let top_in = top.iter().find(|m| !m.is_button).unwrap().rect;
+                        let ext_in = ext.iter().find(|m| !m.is_button).unwrap().rect;
+                        if (top_in.min.x - ext_in.min.x).abs() > 0.5
+                            || (top_in.width() - ext_in.width()).abs() > 0.5
+                        {
+                            failures.push(format!(
+                                "Inspect top ({top_in:?}) vs extract ({ext_in:?}) misaligned ({lang:?} @{viewport_w} scale={scale_pct}%)"
+                            ));
+                        }
+                    }
+                }
+            }
+        }
+
+        assert!(
+            failures.is_empty(),
+            "form symmetry/layout regressions ({}):\n{}",
+            failures.len(),
+            failures.into_iter().take(25).collect::<Vec<_>>().join("\n")
         );
     }
 }

@@ -27,7 +27,9 @@ use crate::estimator::{
     estimate_encrypt_preflight_with_split, rs_wire_size, EncryptPreflightEstimate,
     SourceSizeSummary,
 };
-use crate::explorer::{matches_filters, FileCategoryFilter, ManifestViewMode, SizeFilter};
+use crate::explorer::{
+    fold_case_for_filter, matches_filters, FileCategoryFilter, ManifestViewMode, SizeFilter,
+};
 use crate::i18n::{self, Strings};
 use crate::progress::TransferSnapshot;
 use crate::queue::{format_job_label, QueuedJob, QueuedJobKind};
@@ -677,11 +679,7 @@ impl InspectFields {
     }
 
     pub fn filtered_indices(&self) -> Vec<usize> {
-        let q = self
-            .filter_query
-            .trim()
-            .replace('\\', "/")
-            .to_ascii_lowercase();
+        let q = fold_case_for_filter(self.filter_query.trim());
         if q.is_empty()
             && self.category_filter == FileCategoryFilter::All
             && self.size_filter == SizeFilter::All
@@ -840,6 +838,8 @@ pub struct SplitJoinFields {
     pub split_output_dir: String,
     pub join_part_path: String,
     pub join_output_path: String,
+    #[cfg(test)]
+    pub(crate) force_open_for_test: bool,
 }
 
 impl Default for SplitJoinFields {
@@ -851,6 +851,8 @@ impl Default for SplitJoinFields {
             split_output_dir: String::new(),
             join_part_path: String::new(),
             join_output_path: String::new(),
+            #[cfg(test)]
+            force_open_for_test: false,
         }
     }
 }
@@ -1318,6 +1320,7 @@ impl AppState {
         self.progress = 0.0;
         self.transfer = None;
         self.encrypt.cancel_preflight_scan();
+        self.encrypt.preflight_scanned_key = (Vec::new(), Vec::new());
         self.clear_encrypt_secrets();
         self.clear_decrypt_secrets();
         self.clear_inspect_secrets();
@@ -1447,11 +1450,12 @@ impl AppState {
             })?;
         profile.sanitize();
 
+        let trimmed_lower = trimmed.to_lowercase();
         if let Some(pos) = self
             .config
             .encrypt_profiles
             .iter()
-            .position(|p| p.name.eq_ignore_ascii_case(trimmed))
+            .position(|p| p.name.to_lowercase() == trimmed_lower)
         {
             self.config.encrypt_profiles[pos] = profile;
         } else if self.config.encrypt_profiles.len() >= MAX_ENCRYPT_PROFILES {
@@ -1469,10 +1473,11 @@ impl AppState {
     }
 
     pub fn delete_encrypt_profile(&mut self, name: &str) -> bool {
+        let target_lower = name.to_lowercase();
         let before = self.config.encrypt_profiles.len();
         self.config
             .encrypt_profiles
-            .retain(|p| !p.name.eq_ignore_ascii_case(name));
+            .retain(|p| p.name.to_lowercase() != target_lower);
         if self.config.encrypt_profiles.len() == before {
             return false;
         }
@@ -1480,7 +1485,7 @@ impl AppState {
             .encrypt
             .selected_profile_name
             .as_deref()
-            .is_some_and(|n| n.eq_ignore_ascii_case(name))
+            .is_some_and(|n| n.to_lowercase() == target_lower)
         {
             self.encrypt.selected_profile_name = None;
         }
@@ -1811,12 +1816,28 @@ impl AppState {
         self.set_status(msg, false);
     }
 
+    pub fn set_language(&mut self, lang: AppLanguage) {
+        self.config.language = lang;
+        let s = i18n::strings(lang);
+        if self.inspect.results == i18n::TR.ins_default_results
+            || self.inspect.results == i18n::EN.ins_default_results
+        {
+            self.inspect.results = s.ins_default_results.into();
+        }
+        if self.diff.results == i18n::TR.diff_default_results
+            || self.diff.results == i18n::EN.diff_default_results
+        {
+            self.diff.results = s.diff_default_results.into();
+        }
+        self.set_status(s.status_ready, false);
+    }
+
     pub fn toggle_language(&mut self) {
-        self.config.language = match self.config.language {
+        let next = match self.config.language {
             AppLanguage::Tr => AppLanguage::En,
             AppLanguage::En => AppLanguage::Tr,
         };
-        self.set_status(self.strings().status_ready, false);
+        self.set_language(next);
     }
 
     pub fn toggle_theme(&mut self, ctx: &egui::Context) {

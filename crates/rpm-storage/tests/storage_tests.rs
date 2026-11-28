@@ -821,3 +821,76 @@ fn selective_extraction_authenticates_final_chunk_and_rolls_back_on_tamper() {
         "01_first.txt must never be promoted if later vault chunks fail AEAD auth"
     );
 }
+
+#[test]
+fn normalize_archive_selector_handles_leading_slashes_dot_segments_and_backslashes() {
+    use rpm_storage::packager::normalize_archive_selector;
+
+    assert_eq!(
+        normalize_archive_selector("pack/01_first.txt"),
+        "pack/01_first.txt"
+    );
+    assert_eq!(
+        normalize_archive_selector("./pack/01_first.txt"),
+        "pack/01_first.txt"
+    );
+    assert_eq!(
+        normalize_archive_selector("/./pack/01_first.txt"),
+        "pack/01_first.txt"
+    );
+    assert_eq!(
+        normalize_archive_selector("  /./pack//./sub\\file.txt/  "),
+        "pack/sub/file.txt"
+    );
+    assert_eq!(normalize_archive_selector("/./"), "");
+    assert_eq!(normalize_archive_selector("."), "");
+    assert_eq!(normalize_archive_selector("   "), "");
+    // Parent traversal segments are never silently stripped away.
+    assert_eq!(normalize_archive_selector("../secret.txt"), "../secret.txt");
+
+    // End-to-end selective extraction using a `/./` prefixed selector succeeds.
+    let dir = tempfile::tempdir().unwrap();
+    let folder = dir.path().join("pack");
+    fs::create_dir_all(&folder).unwrap();
+    fs::write(folder.join("01_first.txt"), b"hello-selector").unwrap();
+    fs::write(folder.join("02_other.txt"), b"ignored").unwrap();
+
+    let vault = dir.path().join("sel.vault");
+    let opts = EncryptOptions {
+        kdf: KdfParams::fast_test(),
+        chunk_size: 16 * 1024,
+        compressed: false,
+        ..Default::default()
+    };
+    let cancel = Arc::new(AtomicBool::new(false));
+    encrypt_sources_v5(
+        std::slice::from_ref(&folder),
+        &vault,
+        b"NormSel!1",
+        &opts,
+        Arc::new(|_, _| {}),
+        Arc::clone(&cancel),
+        |_| {},
+    )
+    .unwrap();
+
+    let out = dir.path().join("out");
+    let summary = decrypt_vault_selected_v5(
+        &vault,
+        &out,
+        Auth::Password {
+            password: b"NormSel!1",
+            keyfile_hash: None,
+        },
+        &["/./pack//./01_first.txt".into()],
+        Arc::new(|_, _| {}),
+        cancel,
+    )
+    .unwrap();
+    assert_eq!(summary.files_extracted, 1);
+    assert_eq!(
+        fs::read(out.join("pack/01_first.txt")).unwrap(),
+        b"hello-selector"
+    );
+    assert!(!out.join("pack/02_other.txt").exists());
+}

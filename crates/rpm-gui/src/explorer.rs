@@ -150,15 +150,33 @@ pub fn file_basename(path: &str) -> &str {
         .unwrap_or(path)
 }
 
+/// Normalize text for case-insensitive Unicode/Turkish filtering (`İ`/`ı` -> `i`, `\` -> `/`).
+pub fn fold_case_for_filter(raw: &str) -> String {
+    let mut out = String::with_capacity(raw.len());
+    for ch in raw.chars() {
+        match ch {
+            '\\' => out.push('/'),
+            'İ' | 'ı' => out.push('i'),
+            other => {
+                for lc in other.to_lowercase() {
+                    out.push(lc);
+                }
+            }
+        }
+    }
+    out
+}
+
 pub fn matches_filters(
     entry: &FileManifestEntry,
-    query_lower: &str,
+    query_folded: &str,
     category: FileCategoryFilter,
     size: SizeFilter,
 ) -> bool {
-    if !query_lower.is_empty() {
-        let norm = entry.path.replace('\\', "/").to_ascii_lowercase();
-        if !norm.contains(query_lower) {
+    if !query_folded.is_empty() {
+        let norm = fold_case_for_filter(&entry.path);
+        let q = fold_case_for_filter(query_folded);
+        if !norm.contains(&q) {
             return false;
         }
     }

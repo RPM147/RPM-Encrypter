@@ -187,7 +187,7 @@ fn render_manifest_tree_dirs(
 #[allow(clippy::too_many_arguments)]
 fn diff_vault_side_ui(
     ui: &mut egui::Ui,
-    id_salt: &str,
+    id_salt: &'static str,
     vault_label: &str,
     vault_path: &mut String,
     keyfile: &mut Option<PathBuf>,
@@ -203,12 +203,19 @@ fn diff_vault_side_ui(
             ui.set_min_width(inner);
             ui.set_max_width(inner);
 
+            let row_h = theme::form_control_height(ui);
+            let field_w = theme::form_field_width(
+                inner,
+                0.0,
+                theme::FORM_MAX_FIELD_WIDTH,
+                ui.spacing().item_spacing.x,
+            );
+
             ui.strong(vault_label);
             ui.add_space(4.0);
             ui.horizontal(|ui| {
-                let w = (ui.available_width() - 96.0).clamp(100.0, 420.0);
-                ui.add(egui::TextEdit::singleline(vault_path).desired_width(w));
-                if ui.button(s.btn_browse).clicked() {
+                theme::form_text_edit(ui, id_salt, vault_path, field_w, row_h, false);
+                if theme::form_action_button(ui, id_salt, s.btn_browse, row_h).clicked() {
                     if let Some(p) = rfd::FileDialog::new()
                         .add_filter("RPM Vault", &["vault", "001"])
                         .add_filter("All Files", &["*"])
@@ -232,18 +239,13 @@ fn diff_vault_side_ui(
                 ui.add_space(2.0);
                 ui.weak(s.lbl_password);
                 ui.horizontal(|ui| {
-                    let w = (ui.available_width() - 88.0).clamp(100.0, 280.0);
-                    ui.add(
-                        egui::TextEdit::singleline(password)
-                            .password(!*show_password)
-                            .desired_width(w),
-                    );
+                    theme::form_text_edit(ui, id_salt, password, field_w, row_h, !*show_password);
                     let toggle_lbl = if *show_password {
                         s.btn_hide
                     } else {
                         s.btn_show
                     };
-                    if ui.small_button(toggle_lbl).clicked() {
+                    if theme::form_action_button(ui, id_salt, toggle_lbl, row_h).clicked() {
                         *show_password = !*show_password;
                     }
                 });
@@ -278,37 +280,40 @@ pub fn ui(
     theme::page_header(ui, s.ins_heading, None);
 
     theme::section_card(ui, |ui| {
+        let row_h = theme::form_control_height(ui);
+        let label_w = theme::form_label_width(ui, &[s.lbl_vault, s.lbl_password], 120.0);
+        let field_w = theme::form_field_width(
+            ui.available_width(),
+            label_w,
+            theme::FORM_MAX_FIELD_WIDTH,
+            ui.spacing().item_spacing.x,
+        );
+
         let mut vault_changed = false;
-        egui::Grid::new("ins_top_grid")
-            .num_columns(2)
-            .spacing([14.0, 8.0])
-            .min_col_width(140.0)
-            .show(ui, |ui| {
-                ui.label(s.lbl_vault);
-                ui.horizontal(|ui| {
-                    let field_w = (ui.available_width() - 96.0).clamp(180.0, 440.0);
-                    if ui
-                        .add(
-                            egui::TextEdit::singleline(&mut state.inspect.vault_path)
-                                .desired_width(field_w),
-                        )
-                        .changed()
-                    {
-                        vault_changed = true;
-                    }
-                    if ui.button(s.btn_browse).clicked() {
-                        if let Some(p) = rfd::FileDialog::new()
-                            .add_filter("RPM Vault", &["vault", "001"])
-                            .add_filter("All Files", &["*"])
-                            .pick_file()
-                        {
-                            state.inspect.vault_path = p.display().to_string();
-                            vault_changed = true;
-                        }
-                    }
-                });
-                ui.end_row();
-            });
+        theme::form_row(ui, s.lbl_vault, label_w, row_h, |ui| {
+            if theme::form_text_edit(
+                ui,
+                "inspect_top",
+                &mut state.inspect.vault_path,
+                field_w,
+                row_h,
+                false,
+            )
+            .changed()
+            {
+                vault_changed = true;
+            }
+            if theme::form_action_button(ui, "inspect_top", s.btn_browse, row_h).clicked() {
+                if let Some(p) = rfd::FileDialog::new()
+                    .add_filter("RPM Vault", &["vault", "001"])
+                    .add_filter("All Files", &["*"])
+                    .pick_file()
+                {
+                    state.inspect.vault_path = p.display().to_string();
+                    vault_changed = true;
+                }
+            }
+        });
         if vault_changed {
             let current = PathBuf::from(state.inspect.vault_path.trim());
             if state.inspect.manifest_vault.as_ref() != Some(&current) {
@@ -332,30 +337,24 @@ pub fn ui(
                     .font(egui::TextStyle::Monospace),
             );
         } else {
-            egui::Grid::new("ins_creds_grid")
-                .num_columns(2)
-                .spacing([14.0, 8.0])
-                .min_col_width(120.0)
-                .show(ui, |ui| {
-                    ui.label(s.lbl_password);
-                    ui.horizontal(|ui| {
-                        let pw_w = (ui.available_width() - 88.0).clamp(140.0, 280.0);
-                        ui.add(
-                            egui::TextEdit::singleline(&mut state.inspect.password)
-                                .password(!state.inspect.show_password)
-                                .desired_width(pw_w),
-                        );
-                        let toggle_lbl = if state.inspect.show_password {
-                            s.btn_hide
-                        } else {
-                            s.btn_show
-                        };
-                        if ui.small_button(toggle_lbl).clicked() {
-                            state.inspect.show_password = !state.inspect.show_password;
-                        }
-                    });
-                    ui.end_row();
-                });
+            theme::form_row(ui, s.lbl_password, label_w, row_h, |ui| {
+                theme::form_text_edit(
+                    ui,
+                    "inspect_top",
+                    &mut state.inspect.password,
+                    field_w,
+                    row_h,
+                    !state.inspect.show_password,
+                );
+                let toggle_lbl = if state.inspect.show_password {
+                    s.btn_hide
+                } else {
+                    s.btn_show
+                };
+                if theme::form_action_button(ui, "inspect_top", toggle_lbl, row_h).clicked() {
+                    state.inspect.show_password = !state.inspect.show_password;
+                }
+            });
 
             ui.add_space(4.0);
             ui.horizontal_wrapped(|ui| {
@@ -695,19 +694,37 @@ pub fn ui(
                     );
                 }
             }
-            ui.horizontal(|ui| {
-                ui.label(s.lbl_output_folder);
-                let field_w = (ui.available_width() - 96.0).clamp(180.0, 440.0);
-                ui.add(
-                    egui::TextEdit::singleline(&mut state.inspect.extract_output_dir)
-                        .desired_width(field_w),
-                );
-                if ui.button(s.btn_browse).clicked() {
-                    if let Some(dir) = rfd::FileDialog::new().pick_folder() {
-                        state.inspect.extract_output_dir = dir.display().to_string();
+            let extract_row_h = theme::form_control_height(ui);
+            let extract_label_w = theme::form_label_width(ui, &[s.lbl_output_folder], 120.0);
+            let extract_field_w = theme::form_field_width(
+                ui.available_width(),
+                extract_label_w,
+                theme::FORM_MAX_FIELD_WIDTH,
+                ui.spacing().item_spacing.x,
+            );
+            theme::form_row(
+                ui,
+                s.lbl_output_folder,
+                extract_label_w,
+                extract_row_h,
+                |ui| {
+                    theme::form_text_edit(
+                        ui,
+                        "inspect_extract",
+                        &mut state.inspect.extract_output_dir,
+                        extract_field_w,
+                        extract_row_h,
+                        false,
+                    );
+                    if theme::form_action_button(ui, "inspect_extract", s.btn_browse, extract_row_h)
+                        .clicked()
+                    {
+                        if let Some(dir) = rfd::FileDialog::new().pick_folder() {
+                            state.inspect.extract_output_dir = dir.display().to_string();
+                        }
                     }
-                }
-            });
+                },
+            );
 
             ui.weak(s.ins_reenter_creds_hint);
             ui.add_space(4.0);
@@ -950,208 +967,230 @@ pub fn ui(
 
     ui.add_space(12.0);
     theme::section_card(ui, |ui| {
-        egui::CollapsingHeader::new(s.split_tool_heading)
+        let split_header = egui::CollapsingHeader::new(s.split_tool_heading)
             .id_salt("inspect_split_join_tool")
-            .default_open(false)
-            .show(ui, |ui| {
-                ui.weak(s.split_tool_subtitle);
-                ui.add_space(6.0);
+            .default_open(false);
+        #[cfg(test)]
+        let split_header = if state.split_join.force_open_for_test {
+            split_header.open(Some(true))
+        } else {
+            split_header
+        };
+        split_header.show(ui, |ui| {
+            ui.weak(s.split_tool_subtitle);
+            ui.add_space(6.0);
 
-                egui::Grid::new("ins_split_grid")
-                    .num_columns(2)
-                    .spacing([14.0, 8.0])
-                    .min_col_width(150.0)
-                    .show(ui, |ui| {
-                        ui.label(s.lbl_split_source);
-                        ui.horizontal(|ui| {
-                            let w = (ui.available_width() - 96.0).clamp(160.0, 420.0);
-                            ui.add(
-                                egui::TextEdit::singleline(&mut state.split_join.split_source_path)
-                                    .desired_width(w),
-                            );
-                            if ui.button(s.btn_browse).clicked() {
-                                if let Some(p) = rfd::FileDialog::new()
-                                    .add_filter("RPM Vault", &["vault"])
-                                    .add_filter("All Files", &["*"])
-                                    .pick_file()
-                                {
-                                    state.split_join.split_source_path = p.display().to_string();
-                                }
-                            }
-                        });
-                        ui.end_row();
+            let sj_row_h = theme::form_control_height(ui);
+            let sj_label_w = theme::form_label_width(
+                ui,
+                &[
+                    s.lbl_split_source,
+                    s.lbl_split_part_size,
+                    s.lbl_output_folder,
+                    s.lbl_join_part,
+                    s.lbl_join_output,
+                ],
+                150.0,
+            );
+            let sj_field_w = theme::form_field_width(
+                ui.available_width(),
+                sj_label_w,
+                theme::FORM_MAX_FIELD_WIDTH,
+                ui.spacing().item_spacing.x,
+            );
 
-                        ui.label(s.lbl_split_part_size);
-                        ui.horizontal(|ui| {
-                            egui::ComboBox::from_id_salt("tool_split_preset")
-                                .selected_text(state.split_join.split_preset.localized_label(s))
-                                .show_ui(ui, |ui| {
-                                    for preset in SplitSizePreset::STANDALONE_ALL {
-                                        ui.selectable_value(
-                                            &mut state.split_join.split_preset,
-                                            preset,
-                                            preset.localized_label(s),
-                                        );
-                                    }
-                                });
-                            if state.split_join.split_preset == SplitSizePreset::Custom {
-                                ui.add(
-                                    egui::TextEdit::singleline(
-                                        &mut state.split_join.split_custom_mb,
-                                    )
-                                    .desired_width(80.0),
-                                );
-                                ui.label("MiB");
-                            }
-                        });
-                        ui.end_row();
-
-                        ui.label(s.lbl_output_folder);
-                        ui.horizontal(|ui| {
-                            let w = (ui.available_width() - 96.0).clamp(160.0, 420.0);
-                            ui.add(
-                                egui::TextEdit::singleline(&mut state.split_join.split_output_dir)
-                                    .desired_width(w),
-                            );
-                            if ui.button(s.btn_browse).clicked() {
-                                if let Some(dir) = rfd::FileDialog::new().pick_folder() {
-                                    state.split_join.split_output_dir = dir.display().to_string();
-                                }
-                            }
-                        });
-                        ui.end_row();
-                    });
-                ui.add_space(4.0);
-                if ui
-                    .add_enabled(!state.busy, egui::Button::new(s.btn_split_now))
+            theme::form_row(ui, s.lbl_split_source, sj_label_w, sj_row_h, |ui| {
+                theme::form_text_edit(
+                    ui,
+                    "inspect_split_join",
+                    &mut state.split_join.split_source_path,
+                    sj_field_w,
+                    sj_row_h,
+                    false,
+                );
+                if theme::form_action_button(ui, "inspect_split_join", s.btn_browse, sj_row_h)
                     .clicked()
                 {
-                    let src = PathBuf::from(state.split_join.split_source_path.trim());
-                    if !src.is_file() {
-                        state.set_status(s.err_split_select_vault, true);
-                    } else {
-                        let part_res = state
-                            .split_join
-                            .split_preset
-                            .resolve_bytes(&state.split_join.split_custom_mb);
-                        let out_dir_res = {
-                            let trimmed = state.split_join.split_output_dir.trim();
-                            if trimmed.is_empty() {
-                                Ok(None)
-                            } else {
-                                let d = PathBuf::from(trimmed);
-                                if d.is_dir() {
-                                    Ok(Some(d))
-                                } else {
-                                    Err(s.err_invalid_out_dir)
-                                }
-                            }
-                        };
-                        match (part_res, out_dir_res) {
-                            (Ok(Some(part_bytes)), Ok(out_dir)) => {
-                                let (scope, job_cancel) =
-                                    state.begin_transfer_job(s.status_splitting, cancel);
-                                worker::spawn_split_vault_scoped(
-                                    ctx.clone(),
-                                    tx.clone(),
-                                    job_cancel,
-                                    Some(scope),
-                                    src,
-                                    out_dir,
-                                    part_bytes,
-                                    state.config.language,
-                                );
-                            }
-                            (Ok(None) | Err(SplitSizeError::InvalidCustomValue), _) => {
-                                state.set_status(s.err_split_invalid_mb, true);
-                            }
-                            (Err(SplitSizeError::OutOfRange), _) => {
-                                state.set_status(s.err_split_out_of_range, true);
-                            }
-                            (Err(SplitSizeError::TooManyParts), _) => {
-                                state.set_status(s.err_split_too_many_parts, true);
-                            }
-                            (_, Err(msg)) => {
-                                state.set_status(msg, true);
-                            }
-                        }
-                    }
-                }
-
-                ui.add_space(8.0);
-                ui.separator();
-                ui.add_space(8.0);
-
-                egui::Grid::new("ins_join_grid")
-                    .num_columns(2)
-                    .spacing([14.0, 8.0])
-                    .min_col_width(150.0)
-                    .show(ui, |ui| {
-                        ui.label(s.lbl_join_part);
-                        ui.horizontal(|ui| {
-                            let w = (ui.available_width() - 96.0).clamp(160.0, 420.0);
-                            ui.add(
-                                egui::TextEdit::singleline(&mut state.split_join.join_part_path)
-                                    .desired_width(w),
-                            );
-                            if ui.button(s.btn_browse).clicked() {
-                                if let Some(p) = rfd::FileDialog::new()
-                                    .add_filter("Split Vault Part (.001)", &["001"])
-                                    .add_filter("All Files", &["*"])
-                                    .pick_file()
-                                {
-                                    state.split_join.join_part_path = p.display().to_string();
-                                }
-                            }
-                        });
-                        ui.end_row();
-
-                        ui.label(s.lbl_join_output);
-                        ui.horizontal(|ui| {
-                            let w = (ui.available_width() - 96.0).clamp(160.0, 420.0);
-                            ui.add(
-                                egui::TextEdit::singleline(&mut state.split_join.join_output_path)
-                                    .desired_width(w),
-                            );
-                            if ui.button(s.btn_browse).clicked() {
-                                if let Some(p) = rfd::FileDialog::new()
-                                    .add_filter("RPM Vault", &["vault"])
-                                    .add_filter("All Files", &["*"])
-                                    .save_file()
-                                {
-                                    state.split_join.join_output_path = p.display().to_string();
-                                }
-                            }
-                        });
-                        ui.end_row();
-                    });
-                ui.add_space(4.0);
-                if ui
-                    .add_enabled(!state.busy, egui::Button::new(s.btn_join_now))
-                    .clicked()
-                {
-                    let part = PathBuf::from(state.split_join.join_part_path.trim());
-                    if !part.is_file() {
-                        state.set_status(s.err_join_select_part, true);
-                    } else {
-                        let out_opt = {
-                            let trimmed = state.split_join.join_output_path.trim();
-                            (!trimmed.is_empty()).then(|| PathBuf::from(trimmed))
-                        };
-                        let (scope, job_cancel) =
-                            state.begin_transfer_job(s.status_joining, cancel);
-                        worker::spawn_join_vault_scoped(
-                            ctx.clone(),
-                            tx.clone(),
-                            job_cancel,
-                            Some(scope),
-                            part,
-                            out_opt,
-                            state.config.language,
-                        );
+                    if let Some(p) = rfd::FileDialog::new()
+                        .add_filter("RPM Vault", &["vault"])
+                        .add_filter("All Files", &["*"])
+                        .pick_file()
+                    {
+                        state.split_join.split_source_path = p.display().to_string();
                     }
                 }
             });
+
+            theme::form_row(ui, s.lbl_split_part_size, sj_label_w, sj_row_h, |ui| {
+                egui::ComboBox::from_id_salt("tool_split_preset")
+                    .selected_text(state.split_join.split_preset.localized_label(s))
+                    .show_ui(ui, |ui| {
+                        for preset in SplitSizePreset::STANDALONE_ALL {
+                            ui.selectable_value(
+                                &mut state.split_join.split_preset,
+                                preset,
+                                preset.localized_label(s),
+                            );
+                        }
+                    });
+                if state.split_join.split_preset == SplitSizePreset::Custom {
+                    ui.add(
+                        egui::TextEdit::singleline(&mut state.split_join.split_custom_mb)
+                            .desired_width(80.0)
+                            .min_size(egui::vec2(80.0, sj_row_h))
+                            .align(egui::Align2::LEFT_CENTER),
+                    );
+                    ui.label("MiB");
+                }
+            });
+
+            theme::form_row(ui, s.lbl_output_folder, sj_label_w, sj_row_h, |ui| {
+                theme::form_text_edit(
+                    ui,
+                    "inspect_split_join",
+                    &mut state.split_join.split_output_dir,
+                    sj_field_w,
+                    sj_row_h,
+                    false,
+                );
+                if theme::form_action_button(ui, "inspect_split_join", s.btn_browse, sj_row_h)
+                    .clicked()
+                {
+                    if let Some(dir) = rfd::FileDialog::new().pick_folder() {
+                        state.split_join.split_output_dir = dir.display().to_string();
+                    }
+                }
+            });
+            ui.add_space(4.0);
+            if ui
+                .add_enabled(!state.busy, egui::Button::new(s.btn_split_now))
+                .clicked()
+            {
+                let src = PathBuf::from(state.split_join.split_source_path.trim());
+                if !src.is_file() {
+                    state.set_status(s.err_split_select_vault, true);
+                } else {
+                    let part_res = state
+                        .split_join
+                        .split_preset
+                        .resolve_bytes(&state.split_join.split_custom_mb);
+                    let out_dir_res = {
+                        let trimmed = state.split_join.split_output_dir.trim();
+                        if trimmed.is_empty() {
+                            Ok(None)
+                        } else {
+                            let d = PathBuf::from(trimmed);
+                            if d.is_dir() {
+                                Ok(Some(d))
+                            } else {
+                                Err(s.err_invalid_out_dir)
+                            }
+                        }
+                    };
+                    match (part_res, out_dir_res) {
+                        (Ok(Some(part_bytes)), Ok(out_dir)) => {
+                            let (scope, job_cancel) =
+                                state.begin_transfer_job(s.status_splitting, cancel);
+                            worker::spawn_split_vault_scoped(
+                                ctx.clone(),
+                                tx.clone(),
+                                job_cancel,
+                                Some(scope),
+                                src,
+                                out_dir,
+                                part_bytes,
+                                state.config.language,
+                            );
+                        }
+                        (Ok(None) | Err(SplitSizeError::InvalidCustomValue), _) => {
+                            state.set_status(s.err_split_invalid_mb, true);
+                        }
+                        (Err(SplitSizeError::OutOfRange), _) => {
+                            state.set_status(s.err_split_out_of_range, true);
+                        }
+                        (Err(SplitSizeError::TooManyParts), _) => {
+                            state.set_status(s.err_split_too_many_parts, true);
+                        }
+                        (_, Err(msg)) => {
+                            state.set_status(msg, true);
+                        }
+                    }
+                }
+            }
+
+            ui.add_space(8.0);
+            ui.separator();
+            ui.add_space(8.0);
+
+            theme::form_row(ui, s.lbl_join_part, sj_label_w, sj_row_h, |ui| {
+                theme::form_text_edit(
+                    ui,
+                    "inspect_split_join",
+                    &mut state.split_join.join_part_path,
+                    sj_field_w,
+                    sj_row_h,
+                    false,
+                );
+                if theme::form_action_button(ui, "inspect_split_join", s.btn_browse, sj_row_h)
+                    .clicked()
+                {
+                    if let Some(p) = rfd::FileDialog::new()
+                        .add_filter("Split Vault Part (.001)", &["001"])
+                        .add_filter("All Files", &["*"])
+                        .pick_file()
+                    {
+                        state.split_join.join_part_path = p.display().to_string();
+                    }
+                }
+            });
+
+            theme::form_row(ui, s.lbl_join_output, sj_label_w, sj_row_h, |ui| {
+                theme::form_text_edit(
+                    ui,
+                    "inspect_split_join",
+                    &mut state.split_join.join_output_path,
+                    sj_field_w,
+                    sj_row_h,
+                    false,
+                );
+                if theme::form_action_button(ui, "inspect_split_join", s.btn_browse, sj_row_h)
+                    .clicked()
+                {
+                    if let Some(p) = rfd::FileDialog::new()
+                        .add_filter("RPM Vault", &["vault"])
+                        .add_filter("All Files", &["*"])
+                        .save_file()
+                    {
+                        state.split_join.join_output_path = p.display().to_string();
+                    }
+                }
+            });
+            ui.add_space(4.0);
+            if ui
+                .add_enabled(!state.busy, egui::Button::new(s.btn_join_now))
+                .clicked()
+            {
+                let part = PathBuf::from(state.split_join.join_part_path.trim());
+                if !part.is_file() {
+                    state.set_status(s.err_join_select_part, true);
+                } else {
+                    let out_opt = {
+                        let trimmed = state.split_join.join_output_path.trim();
+                        (!trimmed.is_empty()).then(|| PathBuf::from(trimmed))
+                    };
+                    let (scope, job_cancel) = state.begin_transfer_job(s.status_joining, cancel);
+                    worker::spawn_join_vault_scoped(
+                        ctx.clone(),
+                        tx.clone(),
+                        job_cancel,
+                        Some(scope),
+                        part,
+                        out_opt,
+                        state.config.language,
+                    );
+                }
+            }
+        });
     });
     if let Some(preview) = &mut state.inspect.preview {
         if preview.show(ctx, s) {

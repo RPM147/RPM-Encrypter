@@ -406,3 +406,146 @@ pub fn slim_progress_bar(
     }
     resp
 }
+
+/// Uniform horizontal gap between a form row's label cell and its input control.
+pub const FORM_COL_GAP: f32 = 12.0;
+/// Uniform width for trailing form action buttons (`Browse...`, `Show`/`Hide`, `Gözat...`, `Göster`/`Gizle`).
+pub const FORM_ACTION_BTN_WIDTH: f32 = 96.0;
+/// Standard maximum width for single-line form input fields.
+pub const FORM_MAX_FIELD_WIDTH: f32 = 440.0;
+
+#[cfg(test)]
+#[derive(Clone, Debug)]
+pub struct FormWidgetMetric {
+    pub group: &'static str,
+    pub is_button: bool,
+    pub rect: egui::Rect,
+}
+
+#[cfg(test)]
+thread_local! {
+    static FORM_METRICS: std::cell::RefCell<Option<Vec<FormWidgetMetric>>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+#[cfg(test)]
+pub fn capture_form_metrics<R>(f: impl FnOnce() -> R) -> (R, Vec<FormWidgetMetric>) {
+    FORM_METRICS.with(|slot| *slot.borrow_mut() = Some(Vec::new()));
+    let res = f();
+    let metrics = FORM_METRICS.with(|slot| slot.borrow_mut().take().unwrap_or_default());
+    (res, metrics)
+}
+
+#[cfg(test)]
+fn record_form_metric(group: &'static str, is_button: bool, rect: egui::Rect) {
+    FORM_METRICS.with(|slot| {
+        if let Some(ref mut vec) = *slot.borrow_mut() {
+            vec.push(FormWidgetMetric {
+                group,
+                is_button,
+                rect,
+            });
+        }
+    });
+}
+
+/// Consistent height for paired single-line inputs and trailing action buttons.
+pub fn form_control_height(ui: &egui::Ui) -> f32 {
+    let text_h = ui.text_style_height(&egui::TextStyle::Body);
+    (text_h + ui.spacing().button_padding.y * 2.0)
+        .ceil()
+        .max(28.0)
+}
+
+/// Compute a uniform label-column width that fits all `labels` in the active font without wrapping.
+pub fn form_label_width(ui: &egui::Ui, labels: &[&str], min_width: f32) -> f32 {
+    let font = egui::TextStyle::Body.resolve(ui.style());
+    let max_w = labels
+        .iter()
+        .map(|text| {
+            ui.painter()
+                .layout_no_wrap((*text).to_owned(), font.clone(), Color32::WHITE)
+                .size()
+                .x
+        })
+        .fold(0.0_f32, f32::max);
+    (max_w + 14.0).ceil().max(min_width)
+}
+
+/// Compute a uniform single-line input width for a container of width `avail_w`, reserving space
+/// for the label column (when `label_w > 0.0`) and a trailing action button so rows with and
+/// without trailing buttons share identical left/right edges without overflowing narrow widths.
+pub fn form_field_width(avail_w: f32, label_w: f32, max_field_w: f32, item_spacing_x: f32) -> f32 {
+    let reserved = if label_w > 0.0 {
+        label_w + FORM_COL_GAP + item_spacing_x + FORM_ACTION_BTN_WIDTH
+    } else {
+        item_spacing_x + FORM_ACTION_BTN_WIDTH
+    };
+    let available = (avail_w - reserved).floor().max(0.0);
+    if available <= 60.0 {
+        available.max(48.0)
+    } else {
+        available.min(max_field_w)
+    }
+}
+
+/// Render a form row with a fixed-width, vertically centered label cell followed by `add_control`.
+pub fn form_row<R>(
+    ui: &mut egui::Ui,
+    label: &str,
+    label_w: f32,
+    row_h: f32,
+    add_control: impl FnOnce(&mut egui::Ui) -> R,
+) -> R {
+    let orig_spacing_x = ui.spacing().item_spacing.x;
+    ui.horizontal(|ui| {
+        ui.spacing_mut().item_spacing.x = 0.0;
+        ui.allocate_ui_with_layout(
+            egui::vec2(label_w, row_h),
+            egui::Layout::left_to_right(egui::Align::Center),
+            |ui| {
+                ui.set_min_size(egui::vec2(label_w, row_h));
+                ui.set_max_width(label_w);
+                ui.add(egui::Label::new(label).extend());
+            },
+        );
+        ui.add_space(FORM_COL_GAP);
+        ui.spacing_mut().item_spacing.x = orig_spacing_x;
+        add_control(ui)
+    })
+    .inner
+}
+
+/// Single-line form text input sized to exact `(field_w, row_h)` and vertically centered.
+pub fn form_text_edit(
+    ui: &mut egui::Ui,
+    _group: &'static str,
+    text: &mut String,
+    field_w: f32,
+    row_h: f32,
+    password: bool,
+) -> egui::Response {
+    let resp = ui.add(
+        egui::TextEdit::singleline(text)
+            .password(password)
+            .desired_width(field_w)
+            .min_size(egui::vec2(field_w, row_h))
+            .align(egui::Align2::LEFT_CENTER),
+    );
+    #[cfg(test)]
+    record_form_metric(_group, false, resp.rect);
+    resp
+}
+
+/// Trailing form action button (`Browse...`, `Show`/`Hide`, etc.) matching the paired input height.
+pub fn form_action_button(
+    ui: &mut egui::Ui,
+    _group: &'static str,
+    label: &str,
+    row_h: f32,
+) -> egui::Response {
+    let resp = ui.add(egui::Button::new(label).min_size(egui::vec2(FORM_ACTION_BTN_WIDTH, row_h)));
+    #[cfg(test)]
+    record_form_metric(_group, true, resp.rect);
+    resp
+}

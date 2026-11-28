@@ -73,15 +73,16 @@ pub fn ui(ui: &mut egui::Ui, ctx: &egui::Context, state: &mut AppState) {
 
                 ui.label(s.lbl_language);
                 ui.horizontal(|ui| {
+                    let mut selected_lang = state.config.language;
                     let mut lang_changed = false;
                     lang_changed |= ui
-                        .radio_value(&mut state.config.language, AppLanguage::Tr, "Türkçe")
+                        .radio_value(&mut selected_lang, AppLanguage::Tr, "Türkçe")
                         .clicked();
                     lang_changed |= ui
-                        .radio_value(&mut state.config.language, AppLanguage::En, "English")
+                        .radio_value(&mut selected_lang, AppLanguage::En, "English")
                         .clicked();
                     if lang_changed {
-                        state.set_status(state.strings().status_ready, false);
+                        state.set_language(selected_lang);
                     }
                 });
                 ui.end_row();

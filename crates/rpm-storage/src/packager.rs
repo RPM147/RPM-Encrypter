@@ -480,11 +480,12 @@ impl Default for UnpackLimits {
 
 /// Normalize an archive member selector path to canonical forward-slash form (`a/b/c`).
 pub fn normalize_archive_selector(raw: &str) -> String {
-    let mut s = raw.trim().replace('\\', "/");
-    while let Some(rest) = s.strip_prefix("./") {
-        s = rest.to_string();
-    }
-    s.trim_matches('/').to_string()
+    raw.trim()
+        .replace('\\', "/")
+        .split('/')
+        .filter(|seg| !seg.is_empty() && *seg != ".")
+        .collect::<Vec<_>>()
+        .join("/")
 }
 
 fn build_selector_set(selected_paths: &[String]) -> Result<HashSet<String>, StorageError> {

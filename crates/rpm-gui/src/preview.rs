@@ -414,7 +414,7 @@ impl TextPreview {
         let normal_fmt = egui::TextFormat::simple(mono.clone(), normal_fg);
         let gutter_fmt = egui::TextFormat::simple(mono.clone(), gutter_fg);
         let mut other_match_fmt = egui::TextFormat::simple(mono.clone(), normal_fg);
-        other_match_fmt.background = egui::Color32::from_rgba_unmultiplied(20, 184, 166, 95);
+        other_match_fmt.background = egui::Color32::from_rgba_unmultiplied(59, 130, 246, 95);
         let mut active_match_fmt = egui::TextFormat::simple(mono, egui::Color32::BLACK);
         active_match_fmt.background = egui::Color32::from_rgb(245, 190, 60);
 

@@ -76,10 +76,9 @@ pub fn ui(
     cancel: &Arc<AtomicBool>,
 ) {
     let s = state.strings();
-    ui.heading(s.dec_heading);
-    ui.add_space(8.0);
+    theme::page_header(ui, s.dec_heading, None);
 
-    theme::card_frame(ui.visuals()).show(ui, |ui| {
+    theme::section_card(ui, |ui| {
         ui.horizontal(|ui| {
             if ui.button(s.btn_add_vaults).clicked() {
                 if let Some(files) = rfd::FileDialog::new()
@@ -94,25 +93,37 @@ pub fn ui(
                 state.decrypt.vaults.clear();
             }
         });
+        ui.add_space(6.0);
 
         let mut remove_idx = None;
-        egui::ScrollArea::vertical()
-            .id_salt("dec_sources")
-            .max_height(130.0)
-            .show(ui, |ui| {
-                if state.decrypt.vaults.is_empty() {
-                    ui.weak(s.dec_no_vaults);
-                } else {
-                    for (i, path) in state.decrypt.vaults.iter().enumerate() {
-                        ui.horizontal(|ui| {
-                            ui.label(path.display().to_string());
-                            if ui.small_button(s.btn_remove).clicked() {
-                                remove_idx = Some(i);
-                            }
-                        });
+        theme::dropzone_frame(ui.visuals()).show(ui, |ui| {
+            ui.set_min_width((ui.available_width() - 4.0).max(0.0));
+            egui::ScrollArea::vertical()
+                .id_salt("dec_sources")
+                .auto_shrink([false, true])
+                .max_height(130.0)
+                .show(ui, |ui| {
+                    if state.decrypt.vaults.is_empty() {
+                        ui.add_space(10.0);
+                        ui.weak(s.dec_no_vaults);
+                        ui.add_space(10.0);
+                    } else {
+                        for (i, path) in state.decrypt.vaults.iter().enumerate() {
+                            ui.horizontal(|ui| {
+                                ui.label(path.display().to_string());
+                                ui.with_layout(
+                                    egui::Layout::right_to_left(egui::Align::Center),
+                                    |ui| {
+                                        if ui.small_button(s.btn_remove).clicked() {
+                                            remove_idx = Some(i);
+                                        }
+                                    },
+                                );
+                            });
+                        }
                     }
-                }
-            });
+                });
+        });
         if let Some(idx) = remove_idx {
             state.decrypt.vaults.remove(idx);
         }
@@ -120,59 +131,78 @@ pub fn ui(
         ui.weak(s.dec_stealth_drop_hint);
     });
 
-    ui.add_space(10.0);
-    theme::card_frame(ui.visuals()).show(ui, |ui| {
+    ui.add_space(12.0);
+    theme::section_card(ui, |ui| {
         ui.checkbox(&mut state.decrypt.use_recovery, s.chk_use_recovery);
+        ui.add_space(6.0);
+
         if state.decrypt.use_recovery {
             ui.label(s.lbl_rec_phrase);
             ui.add(
                 egui::TextEdit::multiline(&mut state.decrypt.recovery_phrase)
-                    .desired_width(500.0)
+                    .desired_width(f32::INFINITY)
                     .desired_rows(3)
                     .font(egui::TextStyle::Monospace),
             );
             ui.weak(s.dec_recovery_hidden_note);
-        } else {
-            ui.horizontal(|ui| {
-                ui.label(s.lbl_password);
-                ui.add(
-                    egui::TextEdit::singleline(&mut state.decrypt.password)
-                        .password(!state.decrypt.show_password)
-                        .desired_width(280.0),
-                );
-                let toggle_lbl = if state.decrypt.show_password {
-                    s.btn_hide
-                } else {
-                    s.btn_show
-                };
-                if ui.small_button(toggle_lbl).clicked() {
-                    state.decrypt.show_password = !state.decrypt.show_password;
-                }
-            });
-            ui.horizontal(|ui| {
-                ui.label(s.lbl_keyfile_if_bound);
-                if let Some(ref kf) = state.decrypt.keyfile {
-                    ui.label(kf.display().to_string());
-                    if ui.small_button(s.btn_clear).clicked() {
-                        state.decrypt.keyfile = None;
-                    }
-                } else if ui.button(s.btn_select_keyfile).clicked() {
-                    if let Some(kf) = rfd::FileDialog::new().pick_file() {
-                        state.decrypt.keyfile = Some(kf);
-                    }
-                }
-            });
+            ui.add_space(6.0);
         }
 
-        ui.horizontal(|ui| {
-            ui.label(s.lbl_output_folder);
-            ui.text_edit_singleline(&mut state.decrypt.output_dir);
-            if ui.button(s.btn_browse).clicked() {
-                if let Some(dir) = rfd::FileDialog::new().pick_folder() {
-                    state.decrypt.output_dir = dir.display().to_string();
+        egui::Grid::new("dec_creds_grid")
+            .num_columns(2)
+            .spacing([14.0, 8.0])
+            .min_col_width(140.0)
+            .show(ui, |ui| {
+                if !state.decrypt.use_recovery {
+                    ui.label(s.lbl_password);
+                    ui.horizontal(|ui| {
+                        ui.add(
+                            egui::TextEdit::singleline(&mut state.decrypt.password)
+                                .password(!state.decrypt.show_password)
+                                .desired_width(300.0),
+                        );
+                        let toggle_lbl = if state.decrypt.show_password {
+                            s.btn_hide
+                        } else {
+                            s.btn_show
+                        };
+                        if ui.small_button(toggle_lbl).clicked() {
+                            state.decrypt.show_password = !state.decrypt.show_password;
+                        }
+                    });
+                    ui.end_row();
+
+                    ui.label(s.lbl_keyfile_if_bound);
+                    ui.horizontal(|ui| {
+                        if let Some(ref kf) = state.decrypt.keyfile {
+                            ui.label(kf.display().to_string());
+                            if ui.small_button(s.btn_clear).clicked() {
+                                state.decrypt.keyfile = None;
+                            }
+                        } else if ui.button(s.btn_select_keyfile).clicked() {
+                            if let Some(kf) = rfd::FileDialog::new().pick_file() {
+                                state.decrypt.keyfile = Some(kf);
+                            }
+                        }
+                    });
+                    ui.end_row();
                 }
-            }
-        });
+
+                ui.label(s.lbl_output_folder);
+                ui.horizontal(|ui| {
+                    let field_w = (ui.available_width() - 96.0).clamp(180.0, 440.0);
+                    ui.add(
+                        egui::TextEdit::singleline(&mut state.decrypt.output_dir)
+                            .desired_width(field_w),
+                    );
+                    if ui.button(s.btn_browse).clicked() {
+                        if let Some(dir) = rfd::FileDialog::new().pick_folder() {
+                            state.decrypt.output_dir = dir.display().to_string();
+                        }
+                    }
+                });
+                ui.end_row();
+            });
     });
 
     ui.add_space(12.0);
@@ -201,7 +231,10 @@ pub fn ui(
                 }
             }
         });
-        if ui.button(s.btn_add_to_queue).clicked() {
+        if ui
+            .add(egui::Button::new(s.btn_add_to_queue).min_size(egui::vec2(120.0, 34.0)))
+            .clicked()
+        {
             if let Some(req) = take_validated_decrypt_request(state, s) {
                 state.decrypt.vaults.clear();
                 state.enqueue_job(QueuedJobKind::Decrypt {

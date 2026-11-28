@@ -1860,10 +1860,10 @@ pub fn strength_label_and_color_for(
     }
     let est = zxcvbn::zxcvbn(pw, &[]);
     match u8::from(est.score()) {
-        0 => (s.str_very_weak, 0.15, egui::Color32::from_rgb(220, 65, 65)),
-        1 => (s.str_weak, 0.35, egui::Color32::from_rgb(230, 120, 50)),
-        2 => (s.str_fair, 0.58, egui::Color32::from_rgb(225, 185, 50)),
-        3 => (s.str_good, 0.80, egui::Color32::from_rgb(95, 190, 95)),
-        _ => (s.str_strong, 1.0, egui::Color32::from_rgb(20, 184, 166)),
+        0 => (s.str_very_weak, 0.15, egui::Color32::from_rgb(239, 68, 68)),
+        1 => (s.str_weak, 0.35, egui::Color32::from_rgb(249, 115, 22)),
+        2 => (s.str_fair, 0.58, egui::Color32::from_rgb(245, 158, 11)),
+        3 => (s.str_good, 0.80, egui::Color32::from_rgb(59, 130, 246)),
+        _ => (s.str_strong, 1.0, egui::Color32::from_rgb(34, 197, 94)),
     }
 }

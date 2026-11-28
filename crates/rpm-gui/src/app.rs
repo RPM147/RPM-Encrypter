@@ -572,7 +572,12 @@ impl RpmApp {
         let accent = theme::accent_color(&style.visuals);
 
         egui::Panel::bottom("status_bar")
-            .frame(egui::Frame::side_top_panel(&style).inner_margin(egui::Margin::symmetric(14, 8)))
+            .frame(
+                egui::Frame::NONE
+                    .fill(theme::sidebar_fill(&style.visuals))
+                    .stroke(theme::sidebar_stroke(&style.visuals))
+                    .inner_margin(egui::Margin::symmetric(16, 8)),
+            )
             .show(ui, |ui| {
                 if let Some(last) = self.state.last_action.clone() {
                     let mut dismiss = false;
@@ -622,8 +627,19 @@ impl RpmApp {
                 }
 
                 ui.horizontal(|ui| {
+                    let dot_color = if self.state.is_error {
+                        theme::semantic_err(&style.visuals)
+                    } else if self.state.busy {
+                        accent
+                    } else {
+                        style.visuals.weak_text_color()
+                    };
+                    let (dot_rect, _) =
+                        ui.allocate_exact_size(egui::vec2(8.0, 14.0), egui::Sense::hover());
+                    ui.painter()
+                        .circle_filled(dot_rect.center(), 3.5, dot_color);
                     if self.state.is_error {
-                        ui.colored_label(egui::Color32::from_rgb(230, 80, 80), &self.state.status);
+                        ui.colored_label(theme::semantic_err(&style.visuals), &self.state.status);
                     } else {
                         ui.label(&self.state.status);
                     }
@@ -631,20 +647,25 @@ impl RpmApp {
                         if self.state.busy && ui.button(s.btn_cancel).clicked() {
                             self.request_cancel();
                         }
-                        let bar_resp = ui.add(
-                            egui::ProgressBar::new(self.state.progress)
-                                .desired_width(190.0)
-                                .show_percentage(),
-                        );
-                        if let Some(snap) = self.state.transfer {
-                            let tip = format_transfer_tooltip(&snap, self.state.config.language);
-                            bar_resp.on_hover_text(tip);
-                            if self.state.busy {
-                                if let Some(summary) =
-                                    format_transfer_summary(&snap, self.state.config.language)
-                                {
-                                    ui.add_space(6.0);
-                                    ui.small(summary);
+                        if self.state.busy || self.state.progress > 0.0 {
+                            let bar_resp = theme::slim_progress_bar(
+                                ui,
+                                self.state.progress,
+                                170.0,
+                                accent,
+                                true,
+                            );
+                            if let Some(snap) = self.state.transfer {
+                                let tip =
+                                    format_transfer_tooltip(&snap, self.state.config.language);
+                                bar_resp.on_hover_text(tip);
+                                if self.state.busy {
+                                    if let Some(summary) =
+                                        format_transfer_summary(&snap, self.state.config.language)
+                                    {
+                                        ui.add_space(6.0);
+                                        ui.small(summary);
+                                    }
                                 }
                             }
                         }
@@ -654,33 +675,39 @@ impl RpmApp {
 
         egui::Panel::left("sidebar")
             .resizable(false)
-            .default_size(200.0)
+            .default_size(214.0)
+            .frame(
+                egui::Frame::NONE
+                    .fill(theme::sidebar_fill(&style.visuals))
+                    .stroke(theme::sidebar_stroke(&style.visuals))
+                    .inner_margin(egui::Margin::symmetric(12, 14)),
+            )
             .show(ui, |ui| {
+                ui.add_space(2.0);
+                ui.label(egui::RichText::new(s.app_title).size(17.0).strong());
+                ui.colored_label(accent, egui::RichText::new(s.app_badge).size(11.0).strong());
                 ui.add_space(10.0);
-                ui.heading(s.app_title);
-                ui.colored_label(accent, egui::RichText::new(s.app_badge).small().strong());
-                ui.add_space(6.0);
                 ui.separator();
-                ui.add_space(4.0);
+                ui.add_space(8.0);
 
                 for (idx, tab) in Tab::ALL.into_iter().enumerate() {
                     let selected = self.state.active_tab == tab;
-                    let text = format!("{}  ({})", tab.localized_label(s), idx + 1);
-                    let resp = ui.add_sized(
-                        [ui.available_width(), 30.0],
-                        egui::Button::new(text)
-                            .selected(selected)
-                            .corner_radius(egui::CornerRadius::same(6)),
-                    );
-                    if resp.clicked() {
+                    if theme::nav_button(ui, tab.localized_label(s), idx + 1, selected).clicked() {
                         self.select_tab_synced(tab);
                     }
                 }
 
                 ui.with_layout(egui::Layout::bottom_up(egui::Align::Min), |ui| {
-                    ui.add_space(6.0);
+                    ui.add_space(4.0);
+                    let half_w = ((ui.available_width() - 6.0) * 0.5).max(60.0);
                     ui.horizontal(|ui| {
-                        if ui.small_button(s.lbl_lang_short).clicked() {
+                        if ui
+                            .add_sized(
+                                [half_w, 26.0],
+                                egui::Button::new(egui::RichText::new(s.lbl_lang_short).small()),
+                            )
+                            .clicked()
+                        {
                             self.state.toggle_language();
                             self.state.persist_config_best_effort();
                         }
@@ -688,18 +715,26 @@ impl RpmApp {
                             ThemeMode::Dark => s.lbl_theme_toggle_light,
                             ThemeMode::Light => s.lbl_theme_toggle_dark,
                         };
-                        if ui.small_button(theme_lbl).clicked() {
+                        if ui
+                            .add_sized(
+                                [half_w, 26.0],
+                                egui::Button::new(egui::RichText::new(theme_lbl).small()),
+                            )
+                            .clicked()
+                        {
                             self.state.toggle_theme(ctx);
                             self.state.persist_config_best_effort();
                         }
                     });
+                    ui.add_space(4.0);
                     ui.separator();
+                    ui.add_space(4.0);
                     let has_session_data = self.state.has_sensitive_session_data();
                     let clear_btn = ui
                         .add_enabled(
                             has_session_data,
                             egui::Button::new(s.btn_clear_session)
-                                .min_size(egui::vec2(ui.available_width(), 28.0))
+                                .min_size(egui::vec2(ui.available_width(), 30.0))
                                 .corner_radius(egui::CornerRadius::same(6)),
                         )
                         .on_hover_text(s.clear_session_tip)
@@ -710,146 +745,162 @@ impl RpmApp {
                 });
             });
 
-        egui::CentralPanel::default().show(ui, |ui| {
-            if is_hovering_files {
+        egui::CentralPanel::default()
+            .frame(
                 egui::Frame::NONE
-                    .fill(egui::Color32::from_rgba_unmultiplied(20, 184, 166, 36))
-                    .stroke(egui::Stroke::new(2.0_f32, accent))
-                    .corner_radius(8.0)
-                    .inner_margin(12.0)
-                    .show(ui, |ui| {
-                        ui.centered_and_justified(|ui| {
-                            ui.strong(s.drop_banner);
+                    .fill(style.visuals.panel_fill)
+                    .inner_margin(egui::Margin::symmetric(20, 16)),
+            )
+            .show(ui, |ui| {
+                if is_hovering_files {
+                    egui::Frame::NONE
+                        .fill(egui::Color32::from_rgba_unmultiplied(59, 130, 246, 32))
+                        .stroke(egui::Stroke::new(2.0_f32, accent))
+                        .corner_radius(8.0)
+                        .inner_margin(12.0)
+                        .show(ui, |ui| {
+                            ui.set_min_width((ui.available_width() - 24.0).max(0.0));
+                            ui.centered_and_justified(|ui| {
+                                ui.strong(s.drop_banner);
+                            });
                         });
-                    });
-                ui.add_space(8.0);
-            }
-
-            egui::ScrollArea::vertical().show(ui, |ui| {
-                match self.state.active_tab {
-                    Tab::Encrypt => {
-                        tabs::encrypt::ui(ui, ctx, &mut self.state, &self.tx, &self.cancel);
-                    }
-                    Tab::Decrypt => {
-                        tabs::decrypt::ui(ui, ctx, &mut self.state, &self.tx, &self.cancel);
-                    }
-                    Tab::Inspect => {
-                        tabs::inspect::ui(ui, ctx, &mut self.state, &self.tx, &self.cancel);
-                    }
-                    Tab::Rekey => {
-                        tabs::rekey::ui(ui, ctx, &mut self.state, &self.tx, &self.cancel);
-                    }
-                    Tab::Password => {
-                        tabs::password::ui(ui, ctx, &mut self.state);
-                    }
-                    Tab::Settings => {
-                        tabs::settings::ui(ui, ctx, &mut self.state);
-                    }
+                    ui.add_space(10.0);
                 }
 
-                if !self.state.job_queue.is_empty() || self.state.active_queue_job.is_some() {
-                    let s = self.state.strings();
-                    ui.add_space(12.0);
-                    theme::card_frame(ui.visuals()).show(ui, |ui| {
-                        ui.horizontal(|ui| {
-                            ui.strong(format!(
-                                "{} ({})",
-                                s.queue_heading,
-                                self.state.job_queue.len()
-                            ));
-                            if self.state.queue_completed > 0 || self.state.queue_failed > 0 {
-                                ui.weak(format!(
-                                    "[ok: {}, err: {}]",
-                                    self.state.queue_completed, self.state.queue_failed
-                                ));
+                egui::ScrollArea::vertical()
+                    .auto_shrink([false, false])
+                    .show(ui, |ui| {
+                        match self.state.active_tab {
+                            Tab::Encrypt => {
+                                tabs::encrypt::ui(ui, ctx, &mut self.state, &self.tx, &self.cancel);
                             }
-                            ui.with_layout(
-                                egui::Layout::right_to_left(egui::Align::Center),
-                                |ui| {
-                                    if !self.state.job_queue.is_empty()
-                                        && ui.small_button(s.btn_queue_clear).clicked()
-                                    {
-                                        self.state.clear_pending_queue();
-                                    }
-                                    let toggle_lbl = if self.state.queue_paused {
-                                        s.btn_queue_resume
-                                    } else {
-                                        s.btn_queue_pause
-                                    };
-                                    if ui.small_button(toggle_lbl).clicked() {
-                                        self.state.queue_paused = !self.state.queue_paused;
-                                    }
-                                },
-                            );
-                        });
-                        if let Some(ref active_label) = self.state.active_queue_job {
-                            ui.small(format!("▶ {active_label}"));
-                        }
-                        if self.state.queue_paused {
-                            ui.colored_label(
-                                egui::Color32::from_rgb(225, 175, 50),
-                                s.queue_paused_label,
-                            );
+                            Tab::Decrypt => {
+                                tabs::decrypt::ui(ui, ctx, &mut self.state, &self.tx, &self.cancel);
+                            }
+                            Tab::Inspect => {
+                                tabs::inspect::ui(ui, ctx, &mut self.state, &self.tx, &self.cancel);
+                            }
+                            Tab::Rekey => {
+                                tabs::rekey::ui(ui, ctx, &mut self.state, &self.tx, &self.cancel);
+                            }
+                            Tab::Password => {
+                                tabs::password::ui(ui, ctx, &mut self.state);
+                            }
+                            Tab::Settings => {
+                                tabs::settings::ui(ui, ctx, &mut self.state);
+                            }
                         }
 
-                        let mut remove_id: Option<u64> = None;
-                        let mut move_up: Option<usize> = None;
-                        let mut move_down: Option<usize> = None;
-                        let pending_len = self.state.job_queue.len();
-                        for (idx, job) in self.state.job_queue.iter().enumerate() {
-                            ui.horizontal(|ui| {
-                                ui.label(format!("{}. {}", idx + 1, job.label));
-                                ui.with_layout(
-                                    egui::Layout::right_to_left(egui::Align::Center),
-                                    |ui| {
-                                        if ui.small_button("×").clicked() {
-                                            remove_id = Some(job.id);
-                                        }
-                                        if ui
-                                            .add_enabled(
-                                                idx + 1 < pending_len,
-                                                egui::Button::new("↓").small(),
-                                            )
-                                            .clicked()
-                                        {
-                                            move_down = Some(idx);
-                                        }
-                                        if ui
-                                            .add_enabled(idx > 0, egui::Button::new("↑").small())
-                                            .clicked()
-                                        {
-                                            move_up = Some(idx);
-                                        }
-                                    },
-                                );
+                        if !self.state.job_queue.is_empty() || self.state.active_queue_job.is_some()
+                        {
+                            let s = self.state.strings();
+                            ui.add_space(12.0);
+                            theme::section_card(ui, |ui| {
+                                ui.horizontal(|ui| {
+                                    ui.strong(format!(
+                                        "{} ({})",
+                                        s.queue_heading,
+                                        self.state.job_queue.len()
+                                    ));
+                                    if self.state.queue_completed > 0 || self.state.queue_failed > 0
+                                    {
+                                        ui.weak(format!(
+                                            "[ok: {}, err: {}]",
+                                            self.state.queue_completed, self.state.queue_failed
+                                        ));
+                                    }
+                                    ui.with_layout(
+                                        egui::Layout::right_to_left(egui::Align::Center),
+                                        |ui| {
+                                            if !self.state.job_queue.is_empty()
+                                                && ui.small_button(s.btn_queue_clear).clicked()
+                                            {
+                                                self.state.clear_pending_queue();
+                                            }
+                                            let toggle_lbl = if self.state.queue_paused {
+                                                s.btn_queue_resume
+                                            } else {
+                                                s.btn_queue_pause
+                                            };
+                                            if ui.small_button(toggle_lbl).clicked() {
+                                                self.state.queue_paused = !self.state.queue_paused;
+                                            }
+                                        },
+                                    );
+                                });
+                                if let Some(ref active_label) = self.state.active_queue_job {
+                                    ui.small(format!("▶ {active_label}"));
+                                }
+                                if self.state.queue_paused {
+                                    ui.colored_label(
+                                        theme::semantic_warn(ui.visuals()),
+                                        s.queue_paused_label,
+                                    );
+                                }
+
+                                let mut remove_id: Option<u64> = None;
+                                let mut move_up: Option<usize> = None;
+                                let mut move_down: Option<usize> = None;
+                                let pending_len = self.state.job_queue.len();
+                                for (idx, job) in self.state.job_queue.iter().enumerate() {
+                                    ui.horizontal(|ui| {
+                                        ui.label(format!("{}. {}", idx + 1, job.label));
+                                        ui.with_layout(
+                                            egui::Layout::right_to_left(egui::Align::Center),
+                                            |ui| {
+                                                if ui.small_button("×").clicked() {
+                                                    remove_id = Some(job.id);
+                                                }
+                                                if ui
+                                                    .add_enabled(
+                                                        idx + 1 < pending_len,
+                                                        egui::Button::new("↓").small(),
+                                                    )
+                                                    .clicked()
+                                                {
+                                                    move_down = Some(idx);
+                                                }
+                                                if ui
+                                                    .add_enabled(
+                                                        idx > 0,
+                                                        egui::Button::new("↑").small(),
+                                                    )
+                                                    .clicked()
+                                                {
+                                                    move_up = Some(idx);
+                                                }
+                                            },
+                                        );
+                                    });
+                                }
+                                if let Some(id) = remove_id {
+                                    self.state.remove_queued_job(id);
+                                }
+                                if let Some(idx) = move_up {
+                                    self.state.move_queued_job_up(idx);
+                                }
+                                if let Some(idx) = move_down {
+                                    self.state.move_queued_job_down(idx);
+                                }
                             });
                         }
-                        if let Some(id) = remove_id {
-                            self.state.remove_queued_job(id);
-                        }
-                        if let Some(idx) = move_up {
-                            self.state.move_queued_job_up(idx);
-                        }
-                        if let Some(idx) = move_down {
-                            self.state.move_queued_job_down(idx);
-                        }
-                    });
-                }
 
-                if !self.state.logs.is_empty() {
-                    let s = self.state.strings();
-                    ui.add_space(12.0);
-                    ui.collapsing(s.activity_log, |ui| {
-                        if ui.small_button(s.btn_clear).clicked() {
-                            self.state.logs.clear();
-                        }
-                        for line in self.state.logs.iter().rev().take(30) {
-                            ui.small(line);
+                        if !self.state.logs.is_empty() {
+                            let s = self.state.strings();
+                            ui.add_space(12.0);
+                            theme::section_card(ui, |ui| {
+                                ui.collapsing(s.activity_log, |ui| {
+                                    if ui.small_button(s.btn_clear).clicked() {
+                                        self.state.logs.clear();
+                                    }
+                                    for line in self.state.logs.iter().rev().take(30) {
+                                        ui.small(line);
+                                    }
+                                });
+                            });
                         }
                     });
-                }
             });
-        });
 
         self.maybe_start_next_queued_job(ctx);
     }

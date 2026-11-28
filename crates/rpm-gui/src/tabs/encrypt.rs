@@ -169,23 +169,34 @@ fn render_source_list(
     remove_label: &str,
 ) {
     let mut remove_idx = None;
-    egui::ScrollArea::vertical()
-        .id_salt(id_salt)
-        .max_height(max_height)
-        .show(ui, |ui| {
-            if paths.is_empty() {
-                ui.weak(empty_label);
-            } else {
-                for (i, path) in paths.iter().enumerate() {
-                    ui.horizontal(|ui| {
-                        ui.label(path.display().to_string());
-                        if ui.small_button(remove_label).clicked() {
-                            remove_idx = Some(i);
-                        }
-                    });
+    theme::dropzone_frame(ui.visuals()).show(ui, |ui| {
+        ui.set_min_width((ui.available_width() - 4.0).max(0.0));
+        egui::ScrollArea::vertical()
+            .id_salt(id_salt)
+            .auto_shrink([false, true])
+            .max_height(max_height)
+            .show(ui, |ui| {
+                if paths.is_empty() {
+                    ui.add_space(10.0);
+                    ui.weak(empty_label);
+                    ui.add_space(10.0);
+                } else {
+                    for (i, path) in paths.iter().enumerate() {
+                        ui.horizontal(|ui| {
+                            ui.label(path.display().to_string());
+                            ui.with_layout(
+                                egui::Layout::right_to_left(egui::Align::Center),
+                                |ui| {
+                                    if ui.small_button(remove_label).clicked() {
+                                        remove_idx = Some(i);
+                                    }
+                                },
+                            );
+                        });
+                    }
                 }
-            }
-        });
+            });
+    });
     if let Some(idx) = remove_idx {
         paths.remove(idx);
     }
@@ -224,7 +235,7 @@ fn format_scan_summary(
 }
 
 fn render_profile_card(ui: &mut egui::Ui, state: &mut AppState, s: &'static Strings) {
-    theme::card_frame(ui.visuals()).show(ui, |ui| {
+    theme::section_card(ui, |ui| {
         ui.horizontal_wrapped(|ui| {
             ui.label(s.lbl_profile);
             let selected_text = state
@@ -265,7 +276,7 @@ fn render_profile_card(ui: &mut egui::Ui, state: &mut AppState, s: &'static Stri
             ui.add(
                 egui::TextEdit::singleline(&mut state.encrypt.profile_name_input)
                     .hint_text(s.profile_name_hint)
-                    .desired_width(150.0),
+                    .desired_width(160.0),
             );
             if ui.button(s.btn_save_profile).clicked() {
                 let name = state.encrypt.profile_name_input.clone();
@@ -289,236 +300,219 @@ fn render_profile_card(ui: &mut egui::Ui, state: &mut AppState, s: &'static Stri
                 }
             }
         });
+        ui.add_space(2.0);
         ui.weak(s.profile_note);
     });
 }
 
-fn render_preflight_card(ui: &mut egui::Ui, state: &AppState, s: &'static Strings) {
+fn render_preflight_summary(ui: &mut egui::Ui, state: &AppState, s: &'static Strings) {
     if state.encrypt.sources.is_empty()
         && !(state.encrypt.enable_hidden && !state.encrypt.hidden_sources.is_empty())
     {
         return;
     }
-    ui.add_space(10.0);
-    theme::card_frame(ui.visuals()).show(ui, |ui| {
-        ui.strong(s.preflight_heading);
-        if state.encrypt.preflight_scanning {
-            ui.weak(s.preflight_scanning);
-            return;
-        }
-        let est = state.encrypt.preflight_estimate();
-        let lang = state.config.language;
-        let outer_summary = format_scan_summary(
-            est.outer.file_count,
-            est.outer.raw_bytes,
+    theme::section_title(ui, s.preflight_heading);
+    if state.encrypt.preflight_scanning {
+        ui.weak(s.preflight_scanning);
+        return;
+    }
+    let est = state.encrypt.preflight_estimate();
+    let lang = state.config.language;
+    let outer_summary = format_scan_summary(
+        est.outer.file_count,
+        est.outer.raw_bytes,
+        lang,
+        "Dış kaynak",
+        "Outer sources",
+    );
+    if state.encrypt.enable_hidden {
+        let hidden_summary = format_scan_summary(
+            est.hidden.file_count,
+            est.hidden.raw_bytes,
             lang,
-            "Dış kaynak",
-            "Outer sources",
+            "Gizli kaynak",
+            "Hidden sources",
         );
-        if state.encrypt.enable_hidden {
-            let hidden_summary = format_scan_summary(
-                est.hidden.file_count,
-                est.hidden.raw_bytes,
-                lang,
-                "Gizli kaynak",
-                "Hidden sources",
-            );
-            ui.label(format!("{outer_summary}  •  {hidden_summary}"));
-        } else {
-            ui.label(outer_summary);
-        }
+        ui.label(format!("{outer_summary}  •  {hidden_summary}"));
+    } else {
+        ui.label(outer_summary);
+    }
 
-        if est.outer.truncated
-            || est.hidden.truncated
-            || est.outer.skipped_symlinks > 0
-            || est.hidden.skipped_symlinks > 0
-            || est.outer.unreadable_entries > 0
-            || est.hidden.unreadable_entries > 0
-        {
-            let skipped = est.outer.skipped_symlinks + est.hidden.skipped_symlinks;
-            let unreadable = est.outer.unreadable_entries + est.hidden.unreadable_entries;
-            let truncated = est.outer.truncated || est.hidden.truncated;
-            let note = match lang {
+    if est.outer.truncated
+        || est.hidden.truncated
+        || est.outer.skipped_symlinks > 0
+        || est.hidden.skipped_symlinks > 0
+        || est.outer.unreadable_entries > 0
+        || est.hidden.unreadable_entries > 0
+    {
+        let skipped = est.outer.skipped_symlinks + est.hidden.skipped_symlinks;
+        let unreadable = est.outer.unreadable_entries + est.hidden.unreadable_entries;
+        let truncated = est.outer.truncated || est.hidden.truncated;
+        let note = match lang {
+            AppLanguage::Tr => format!(
+                "Tarama notu: atlanan sembolik bağ={skipped}, okunamayan={unreadable}{}",
+                if truncated { ", sınırda kesildi" } else { "" }
+            ),
+            AppLanguage::En => format!(
+                "Scan note: skipped symlinks={skipped}, unreadable={unreadable}{}",
+                if truncated {
+                    ", truncated at limit"
+                } else {
+                    ""
+                }
+            ),
+        };
+        ui.weak(note);
+    }
+
+    let output_line = if state.encrypt.reed_solomon {
+        format!(
+            "{} ~{}  ({} +{})",
+            s.preflight_est_output,
+            format_bytes(est.estimated_disk_bytes),
+            s.preflight_rs_overhead,
+            format_bytes(est.rs_overhead_bytes)
+        )
+    } else {
+        format!(
+            "{} ~{}",
+            s.preflight_est_output,
+            format_bytes(est.estimated_disk_bytes)
+        )
+    };
+    ui.label(output_line);
+
+    match est.split {
+        SplitEstimateStatus::Off => {}
+        SplitEstimateStatus::Invalid(err) => {
+            ui.colored_label(
+                theme::semantic_err(ui.visuals()),
+                split_size_error_msg(err, s),
+            );
+        }
+        SplitEstimateStatus::TooManyParts {
+            part_bytes,
+            estimated_parts,
+        } => {
+            let warn = match lang {
                 AppLanguage::Tr => format!(
-                    "Tarama notu: atlanan sembolik bağ={skipped}, okunamayan={unreadable}{}",
-                    if truncated { ", sınırda kesildi" } else { "" }
+                    "{} (~{estimated_parts} parça, {} boyutunda — sınır: {MAX_SPLIT_PARTS})",
+                    s.err_split_too_many_parts,
+                    format_bytes(part_bytes)
                 ),
                 AppLanguage::En => format!(
-                    "Scan note: skipped symlinks={skipped}, unreadable={unreadable}{}",
-                    if truncated {
-                        ", truncated at limit"
-                    } else {
-                        ""
-                    }
+                    "{} (~{estimated_parts} parts at {} each — max: {MAX_SPLIT_PARTS})",
+                    s.err_split_too_many_parts,
+                    format_bytes(part_bytes)
                 ),
             };
-            ui.weak(note);
+            ui.colored_label(theme::semantic_err(ui.visuals()), warn);
         }
-
-        let output_line = if state.encrypt.reed_solomon {
-            format!(
-                "{} ~{}  ({} +{})",
-                s.preflight_est_output,
-                format_bytes(est.estimated_disk_bytes),
-                s.preflight_rs_overhead,
-                format_bytes(est.rs_overhead_bytes)
-            )
-        } else {
-            format!(
-                "{} ~{}",
-                s.preflight_est_output,
-                format_bytes(est.estimated_disk_bytes)
-            )
-        };
-        ui.label(output_line);
-
-        match est.split {
-            SplitEstimateStatus::Off => {}
-            SplitEstimateStatus::Invalid(err) => {
-                ui.colored_label(
-                    egui::Color32::from_rgb(230, 80, 80),
-                    split_size_error_msg(err, s),
-                );
-            }
-            SplitEstimateStatus::TooManyParts {
-                part_bytes,
-                estimated_parts,
-            } => {
-                let warn = match lang {
-                    AppLanguage::Tr => format!(
-                        "{} (~{estimated_parts} parça, {} boyutunda — sınır: {MAX_SPLIT_PARTS})",
-                        s.err_split_too_many_parts,
-                        format_bytes(part_bytes)
-                    ),
-                    AppLanguage::En => format!(
-                        "{} (~{estimated_parts} parts at {} each — max: {MAX_SPLIT_PARTS})",
-                        s.err_split_too_many_parts,
-                        format_bytes(part_bytes)
-                    ),
-                };
-                ui.colored_label(egui::Color32::from_rgb(230, 80, 80), warn);
-            }
-            SplitEstimateStatus::Parts {
-                part_bytes,
-                estimated_parts,
-            } => {
-                let split_line = match lang {
-                    AppLanguage::Tr => format!(
-                        "{} ~{estimated_parts} parça (parça başına en fazla {})",
-                        s.preflight_split_parts,
-                        format_bytes(part_bytes)
-                    ),
-                    AppLanguage::En => format!(
-                        "{} ~{estimated_parts} part(s) (max {} each)",
-                        s.preflight_split_parts,
-                        format_bytes(part_bytes)
-                    ),
-                };
-                ui.label(split_line);
-            }
+        SplitEstimateStatus::Parts {
+            part_bytes,
+            estimated_parts,
+        } => {
+            let split_line = match lang {
+                AppLanguage::Tr => format!(
+                    "{} ~{estimated_parts} parça (parça başına en fazla {})",
+                    s.preflight_split_parts,
+                    format_bytes(part_bytes)
+                ),
+                AppLanguage::En => format!(
+                    "{} ~{estimated_parts} part(s) (max {} each)",
+                    s.preflight_split_parts,
+                    format_bytes(part_bytes)
+                ),
+            };
+            ui.label(split_line);
         }
+    }
 
-        match est.fit {
-            ContainerFitStatus::NoContainer => {}
-            ContainerFitStatus::InvalidContainer(err) => {
-                ui.colored_label(
-                    egui::Color32::from_rgb(230, 80, 80),
-                    container_size_error_msg(err, s),
-                );
-            }
-            ContainerFitStatus::Fits {
-                used_bytes,
-                container_bytes,
-                free_bytes,
-            } => {
-                let frac = (used_bytes as f32 / container_bytes.max(1) as f32).clamp(0.0, 1.0);
-                let fill = egui::Color32::from_rgb(20, 184, 166);
-                ui.horizontal(|ui| {
-                    ui.add(egui::ProgressBar::new(frac).desired_width(180.0).fill(fill));
-                    let msg = match lang {
-                        AppLanguage::Tr => {
-                            format!("{} (~{} boş)", s.preflight_fit_ok, format_bytes(free_bytes))
-                        }
-                        AppLanguage::En => {
-                            format!(
-                                "{} (~{} free)",
-                                s.preflight_fit_ok,
-                                format_bytes(free_bytes)
-                            )
-                        }
-                    };
-                    ui.colored_label(fill, msg);
-                });
-            }
-            ContainerFitStatus::CompressionDependent {
-                required_uncompressed,
-                container_bytes,
-                suggested_mib,
-            } => {
-                let amber = egui::Color32::from_rgb(225, 175, 50);
-                ui.horizontal(|ui| {
-                    ui.add(egui::ProgressBar::new(1.0).desired_width(180.0).fill(amber));
-                    let msg = match lang {
-                        AppLanguage::Tr => format!(
-                            "{}: ~{} > {} — güvenli öneri: >= {suggested_mib} MiB",
-                            s.preflight_fit_comp,
-                            format_bytes(required_uncompressed),
-                            format_bytes(container_bytes)
-                        ),
-                        AppLanguage::En => format!(
-                            "{}: ~{} > {} — safe minimum: >= {suggested_mib} MiB",
-                            s.preflight_fit_comp,
-                            format_bytes(required_uncompressed),
-                            format_bytes(container_bytes)
-                        ),
-                    };
-                    ui.colored_label(amber, msg);
-                });
-            }
-            ContainerFitStatus::ExceedsContainer {
-                required_bytes,
-                container_bytes,
-                suggested_mib,
-            } => {
-                let red = egui::Color32::from_rgb(230, 80, 80);
-                ui.horizontal(|ui| {
-                    ui.add(egui::ProgressBar::new(1.0).desired_width(180.0).fill(red));
-                    let msg = match lang {
-                        AppLanguage::Tr => format!(
-                            "{}: ~{} > {} — en az {suggested_mib} MiB seçin",
-                            s.preflight_fit_exceeds,
-                            format_bytes(required_bytes),
-                            format_bytes(container_bytes)
-                        ),
-                        AppLanguage::En => format!(
-                            "{}: ~{} > {} — choose at least {suggested_mib} MiB",
-                            s.preflight_fit_exceeds,
-                            format_bytes(required_bytes),
-                            format_bytes(container_bytes)
-                        ),
-                    };
-                    ui.colored_label(red, msg);
-                });
-            }
+    match est.fit {
+        ContainerFitStatus::NoContainer => {}
+        ContainerFitStatus::InvalidContainer(err) => {
+            ui.colored_label(
+                theme::semantic_err(ui.visuals()),
+                container_size_error_msg(err, s),
+            );
         }
-    });
+        ContainerFitStatus::Fits {
+            used_bytes,
+            container_bytes,
+            free_bytes,
+        } => {
+            let frac = (used_bytes as f32 / container_bytes.max(1) as f32).clamp(0.0, 1.0);
+            let fill = theme::semantic_ok(ui.visuals());
+            theme::slim_progress_bar(ui, frac, 150.0, fill, false);
+            let msg = match lang {
+                AppLanguage::Tr => {
+                    format!("{} (~{} boş)", s.preflight_fit_ok, format_bytes(free_bytes))
+                }
+                AppLanguage::En => format!(
+                    "{} (~{} free)",
+                    s.preflight_fit_ok,
+                    format_bytes(free_bytes)
+                ),
+            };
+            ui.colored_label(fill, msg);
+        }
+        ContainerFitStatus::CompressionDependent {
+            required_uncompressed,
+            container_bytes,
+            suggested_mib,
+        } => {
+            let amber = theme::semantic_warn(ui.visuals());
+            theme::slim_progress_bar(ui, 1.0, 150.0, amber, false);
+            let msg = match lang {
+                AppLanguage::Tr => format!(
+                    "{}: ~{} > {} — güvenli öneri: >= {suggested_mib} MiB",
+                    s.preflight_fit_comp,
+                    format_bytes(required_uncompressed),
+                    format_bytes(container_bytes)
+                ),
+                AppLanguage::En => format!(
+                    "{}: ~{} > {} — safe minimum: >= {suggested_mib} MiB",
+                    s.preflight_fit_comp,
+                    format_bytes(required_uncompressed),
+                    format_bytes(container_bytes)
+                ),
+            };
+            ui.colored_label(amber, msg);
+        }
+        ContainerFitStatus::ExceedsContainer {
+            required_bytes,
+            container_bytes,
+            suggested_mib,
+        } => {
+            let red = theme::semantic_err(ui.visuals());
+            theme::slim_progress_bar(ui, 1.0, 150.0, red, false);
+            let msg = match lang {
+                AppLanguage::Tr => format!(
+                    "{}: ~{} > {} — en az {suggested_mib} MiB seçin",
+                    s.preflight_fit_exceeds,
+                    format_bytes(required_bytes),
+                    format_bytes(container_bytes)
+                ),
+                AppLanguage::En => format!(
+                    "{}: ~{} > {} — choose at least {suggested_mib} MiB",
+                    s.preflight_fit_exceeds,
+                    format_bytes(required_bytes),
+                    format_bytes(container_bytes)
+                ),
+            };
+            ui.colored_label(red, msg);
+        }
+    }
+    ui.add_space(8.0);
+    ui.separator();
+    ui.add_space(8.0);
 }
 
-pub fn ui(
-    ui: &mut egui::Ui,
-    ctx: &egui::Context,
-    state: &mut AppState,
-    tx: &mpsc::Sender<WorkerUpdate>,
-    cancel: &Arc<AtomicBool>,
-) {
-    state.trigger_preflight_scan_if_needed(ctx, tx);
-    let s = state.strings();
-    ui.heading(s.enc_heading);
-    ui.add_space(8.0);
-
-    theme::card_frame(ui.visuals()).show(ui, |ui| {
+fn render_sources_and_credentials(ui: &mut egui::Ui, state: &mut AppState, s: &'static Strings) {
+    theme::section_card(ui, |ui| {
         ui.label(s.enc_sources_hint);
-        ui.horizontal(|ui| {
+        ui.add_space(4.0);
+        ui.horizontal_wrapped(|ui| {
             if ui.button(s.btn_add_files).clicked() {
                 if let Some(files) = rfd::FileDialog::new().pick_files() {
                     state.add_dropped_paths(files, Some(Tab::Encrypt));
@@ -533,82 +527,114 @@ pub fn ui(
                 state.encrypt.sources.clear();
             }
         });
-
+        ui.add_space(6.0);
         render_source_list(
             ui,
             "enc_sources",
-            140.0,
+            120.0,
             &mut state.encrypt.sources,
             s.enc_no_sources,
             s.btn_remove,
         );
     });
 
-    ui.add_space(10.0);
-    render_profile_card(ui, state, s);
-
-    ui.add_space(10.0);
-    theme::card_frame(ui.visuals()).show(ui, |ui| {
-        ui.horizontal(|ui| {
-            ui.label(s.lbl_password);
-            ui.add(
-                egui::TextEdit::singleline(&mut state.encrypt.password)
-                    .password(!state.encrypt.show_password)
-                    .desired_width(280.0),
-            );
-            let toggle_lbl = if state.encrypt.show_password {
-                s.btn_hide
-            } else {
-                s.btn_show
-            };
-            if ui.small_button(toggle_lbl).clicked() {
-                state.encrypt.show_password = !state.encrypt.show_password;
-            }
-        });
-
+    ui.add_space(12.0);
+    theme::section_card(ui, |ui| {
         let (label, frac, color) =
             strength_label_and_color_for(&state.encrypt.password, state.config.language);
-        ui.horizontal(|ui| {
-            ui.label(s.lbl_strength);
-            ui.add(
-                egui::ProgressBar::new(frac)
-                    .desired_width(180.0)
-                    .fill(color),
-            );
-            ui.colored_label(color, label);
-        });
+        egui::Grid::new("enc_creds_grid")
+            .num_columns(2)
+            .spacing([12.0, 8.0])
+            .min_col_width(120.0)
+            .show(ui, |ui| {
+                ui.label(s.lbl_password);
+                ui.horizontal(|ui| {
+                    let pw_w = (ui.available_width() - 68.0).clamp(150.0, 290.0);
+                    ui.add(
+                        egui::TextEdit::singleline(&mut state.encrypt.password)
+                            .password(!state.encrypt.show_password)
+                            .desired_width(pw_w),
+                    );
+                    let toggle_lbl = if state.encrypt.show_password {
+                        s.btn_hide
+                    } else {
+                        s.btn_show
+                    };
+                    if ui.small_button(toggle_lbl).clicked() {
+                        state.encrypt.show_password = !state.encrypt.show_password;
+                    }
+                });
+                ui.end_row();
 
-        ui.horizontal(|ui| {
-            ui.label(s.lbl_confirm);
-            ui.add(
-                egui::TextEdit::singleline(&mut state.encrypt.confirm_password)
-                    .password(!state.encrypt.show_password)
-                    .desired_width(280.0),
-            );
-        });
+                ui.label(s.lbl_strength);
+                theme::strength_meter(ui, frac, color, label);
+                ui.end_row();
 
-        ui.horizontal(|ui| {
-            ui.label(s.lbl_keyfile_opt);
-            if let Some(ref kf) = state.encrypt.keyfile {
-                ui.label(kf.display().to_string());
-                if ui.small_button(s.btn_clear).clicked() {
-                    state.encrypt.keyfile = None;
+                ui.label(s.lbl_confirm);
+                let confirm_w = (ui.available_width() - 68.0).clamp(150.0, 290.0);
+                ui.add(
+                    egui::TextEdit::singleline(&mut state.encrypt.confirm_password)
+                        .password(!state.encrypt.show_password)
+                        .desired_width(confirm_w),
+                );
+                ui.end_row();
+
+                ui.label(s.lbl_keyfile_opt);
+                ui.horizontal_wrapped(|ui| {
+                    if let Some(ref kf) = state.encrypt.keyfile {
+                        ui.label(kf.display().to_string());
+                        if ui.small_button(s.btn_clear).clicked() {
+                            state.encrypt.keyfile = None;
+                        }
+                    } else if ui.button(s.btn_select_keyfile).clicked() {
+                        if let Some(kf) = rfd::FileDialog::new().pick_file() {
+                            state.encrypt.keyfile = Some(kf);
+                        }
+                    }
+                });
+                ui.end_row();
+            });
+
+        ui.add_space(6.0);
+        ui.separator();
+        ui.add_space(6.0);
+
+        ui.checkbox(
+            &mut state.encrypt.save_next_to_source,
+            s.chk_save_next_to_source,
+        );
+        if !state.encrypt.save_next_to_source {
+            ui.add_space(4.0);
+            ui.horizontal(|ui| {
+                ui.label(s.lbl_output_dir);
+                let dir_w = (ui.available_width() - 96.0).clamp(130.0, 320.0);
+                ui.add(
+                    egui::TextEdit::singleline(&mut state.encrypt.output_dir).desired_width(dir_w),
+                );
+                if ui.button(s.btn_browse).clicked() {
+                    if let Some(dir) = rfd::FileDialog::new().pick_folder() {
+                        state.encrypt.output_dir = dir.display().to_string();
+                    }
                 }
-            } else if ui.button(s.btn_select_keyfile).clicked() {
-                if let Some(kf) = rfd::FileDialog::new().pick_file() {
-                    state.encrypt.keyfile = Some(kf);
-                }
-            }
-        });
+            });
+        }
+    });
+}
 
-        ui.horizontal(|ui| {
+fn render_protection_and_actions(ui: &mut egui::Ui, state: &mut AppState, s: &'static Strings) {
+    theme::section_card(ui, |ui| {
+        ui.horizontal_wrapped(|ui| {
             ui.checkbox(&mut state.encrypt.compress, s.chk_compress);
             ui.checkbox(&mut state.encrypt.secure_wipe, s.chk_secure_wipe);
         });
         if state.encrypt.secure_wipe {
-            ui.weak(s.wipe_warning_note);
+            ui.colored_label(
+                theme::semantic_warn(ui.visuals()),
+                egui::RichText::new(s.wipe_warning_note).small(),
+            );
         }
 
+        ui.add_space(4.0);
         let mut stealth = state.encrypt.stealth;
         let stealth_resp = ui
             .add_enabled(
@@ -622,6 +648,7 @@ pub fn ui(
         if state.encrypt.stealth {
             ui.weak(s.stealth_help);
         }
+
         let mut rs = state.encrypt.reed_solomon;
         let rs_resp = ui
             .add_enabled(
@@ -634,78 +661,79 @@ pub fn ui(
         }
         ui.weak(s.rs_help);
 
-        ui.horizontal(|ui| {
-            ui.label(s.lbl_container_size);
-            egui::ComboBox::from_id_salt("enc_container_preset")
-                .selected_text(state.encrypt.container_preset.localized_label(s))
-                .show_ui(ui, |ui| {
-                    for preset in ContainerSizePreset::ALL {
-                        if state.encrypt.enable_hidden && preset == ContainerSizePreset::Auto {
-                            continue;
-                        }
-                        ui.selectable_value(
-                            &mut state.encrypt.container_preset,
-                            preset,
-                            preset.localized_label(s),
+        ui.add_space(6.0);
+        ui.separator();
+        ui.add_space(6.0);
+
+        egui::Grid::new("enc_format_grid")
+            .num_columns(2)
+            .spacing([12.0, 8.0])
+            .min_col_width(130.0)
+            .show(ui, |ui| {
+                ui.label(s.lbl_container_size);
+                ui.horizontal(|ui| {
+                    egui::ComboBox::from_id_salt("enc_container_preset")
+                        .selected_text(state.encrypt.container_preset.localized_label(s))
+                        .show_ui(ui, |ui| {
+                            for preset in ContainerSizePreset::ALL {
+                                if state.encrypt.enable_hidden
+                                    && preset == ContainerSizePreset::Auto
+                                {
+                                    continue;
+                                }
+                                ui.selectable_value(
+                                    &mut state.encrypt.container_preset,
+                                    preset,
+                                    preset.localized_label(s),
+                                );
+                            }
+                        });
+                    if state.encrypt.container_preset == ContainerSizePreset::Custom {
+                        ui.add(
+                            egui::TextEdit::singleline(&mut state.encrypt.container_custom_mb)
+                                .desired_width(72.0),
                         );
+                        ui.label("MiB");
                     }
                 });
-            if state.encrypt.container_preset == ContainerSizePreset::Custom {
-                ui.add(
-                    egui::TextEdit::singleline(&mut state.encrypt.container_custom_mb)
-                        .desired_width(80.0),
-                );
-                ui.label("MiB");
-            }
-        });
+                ui.end_row();
+
+                ui.label(s.lbl_split_volume);
+                ui.horizontal(|ui| {
+                    egui::ComboBox::from_id_salt("enc_split_preset")
+                        .selected_text(state.encrypt.split_preset.localized_label(s))
+                        .show_ui(ui, |ui| {
+                            for preset in SplitSizePreset::ALL {
+                                ui.selectable_value(
+                                    &mut state.encrypt.split_preset,
+                                    preset,
+                                    preset.localized_label(s),
+                                );
+                            }
+                        });
+                    if state.encrypt.split_preset == SplitSizePreset::Custom {
+                        ui.add(
+                            egui::TextEdit::singleline(&mut state.encrypt.split_custom_mb)
+                                .desired_width(72.0),
+                        );
+                        ui.label("MiB");
+                    }
+                });
+                ui.end_row();
+            });
+
         if state.encrypt.container_preset != ContainerSizePreset::Auto {
+            ui.add_space(2.0);
             ui.weak(s.hint_container_padding);
         }
-
-        ui.horizontal(|ui| {
-            ui.label(s.lbl_split_volume);
-            egui::ComboBox::from_id_salt("enc_split_preset")
-                .selected_text(state.encrypt.split_preset.localized_label(s))
-                .show_ui(ui, |ui| {
-                    for preset in SplitSizePreset::ALL {
-                        ui.selectable_value(
-                            &mut state.encrypt.split_preset,
-                            preset,
-                            preset.localized_label(s),
-                        );
-                    }
-                });
-            if state.encrypt.split_preset == SplitSizePreset::Custom {
-                ui.add(
-                    egui::TextEdit::singleline(&mut state.encrypt.split_custom_mb)
-                        .desired_width(80.0),
-                );
-                ui.label("MiB");
-            }
-        });
         if state.encrypt.split_preset != SplitSizePreset::None {
+            ui.add_space(2.0);
             ui.weak(s.hint_split_volume);
-        }
-
-        ui.checkbox(
-            &mut state.encrypt.save_next_to_source,
-            s.chk_save_next_to_source,
-        );
-        if !state.encrypt.save_next_to_source {
-            ui.horizontal(|ui| {
-                ui.label(s.lbl_output_dir);
-                ui.text_edit_singleline(&mut state.encrypt.output_dir);
-                if ui.button(s.btn_browse).clicked() {
-                    if let Some(dir) = rfd::FileDialog::new().pick_folder() {
-                        state.encrypt.output_dir = dir.display().to_string();
-                    }
-                }
-            });
         }
     });
 
-    ui.add_space(10.0);
-    theme::card_frame(ui.visuals()).show(ui, |ui| {
+    ui.add_space(12.0);
+    theme::section_card(ui, |ui| {
         egui::CollapsingHeader::new(s.hidden_section_title)
             .id_salt("enc_hidden_vault")
             .default_open(state.encrypt.enable_hidden)
@@ -722,7 +750,7 @@ pub fn ui(
                 if state.encrypt.enable_hidden {
                     ui.add_space(6.0);
                     ui.label(s.hidden_sources_hint);
-                    ui.horizontal(|ui| {
+                    ui.horizontal_wrapped(|ui| {
                         if ui.button(s.btn_add_files).clicked() {
                             if let Some(files) = rfd::FileDialog::new().pick_files() {
                                 state.encrypt.add_hidden_sources(files);
@@ -739,71 +767,78 @@ pub fn ui(
                             state.encrypt.hidden_sources.clear();
                         }
                     });
+                    ui.add_space(4.0);
                     render_source_list(
                         ui,
                         "enc_hidden_sources",
-                        110.0,
+                        100.0,
                         &mut state.encrypt.hidden_sources,
                         s.hidden_no_sources,
                         s.btn_remove,
                     );
 
-                    ui.add_space(4.0);
-                    ui.horizontal(|ui| {
-                        ui.label(s.lbl_hidden_password);
-                        ui.add(
-                            egui::TextEdit::singleline(&mut state.encrypt.hidden_password)
-                                .password(!state.encrypt.show_hidden_password)
-                                .desired_width(280.0),
-                        );
-                        let toggle_lbl = if state.encrypt.show_hidden_password {
-                            s.btn_hide
-                        } else {
-                            s.btn_show
-                        };
-                        if ui.small_button(toggle_lbl).clicked() {
-                            state.encrypt.show_hidden_password =
-                                !state.encrypt.show_hidden_password;
-                        }
-                    });
-
+                    ui.add_space(6.0);
                     let (h_label, h_frac, h_color) = strength_label_and_color_for(
                         &state.encrypt.hidden_password,
                         state.config.language,
                     );
-                    ui.horizontal(|ui| {
-                        ui.label(s.lbl_strength);
-                        ui.add(
-                            egui::ProgressBar::new(h_frac)
-                                .desired_width(180.0)
-                                .fill(h_color),
-                        );
-                        ui.colored_label(h_color, h_label);
-                    });
+                    egui::Grid::new("enc_hidden_creds_grid")
+                        .num_columns(2)
+                        .spacing([12.0, 8.0])
+                        .min_col_width(115.0)
+                        .show(ui, |ui| {
+                            ui.label(s.lbl_hidden_password);
+                            ui.horizontal(|ui| {
+                                let pw_w = (ui.available_width() - 68.0).clamp(120.0, 240.0);
+                                ui.add(
+                                    egui::TextEdit::singleline(&mut state.encrypt.hidden_password)
+                                        .password(!state.encrypt.show_hidden_password)
+                                        .desired_width(pw_w),
+                                );
+                                let toggle_lbl = if state.encrypt.show_hidden_password {
+                                    s.btn_hide
+                                } else {
+                                    s.btn_show
+                                };
+                                if ui.small_button(toggle_lbl).clicked() {
+                                    state.encrypt.show_hidden_password =
+                                        !state.encrypt.show_hidden_password;
+                                }
+                            });
+                            ui.end_row();
 
-                    ui.horizontal(|ui| {
-                        ui.label(s.lbl_hidden_confirm);
-                        ui.add(
-                            egui::TextEdit::singleline(&mut state.encrypt.hidden_confirm_password)
+                            ui.label(s.lbl_strength);
+                            theme::strength_meter(ui, h_frac, h_color, h_label);
+                            ui.end_row();
+
+                            ui.label(s.lbl_hidden_confirm);
+                            let confirm_w = (ui.available_width() - 68.0).clamp(120.0, 240.0);
+                            ui.add(
+                                egui::TextEdit::singleline(
+                                    &mut state.encrypt.hidden_confirm_password,
+                                )
                                 .password(!state.encrypt.show_hidden_password)
-                                .desired_width(280.0),
-                        );
-                    });
+                                .desired_width(confirm_w),
+                            );
+                            ui.end_row();
 
-                    ui.horizontal(|ui| {
-                        ui.label(s.lbl_hidden_keyfile_opt);
-                        if let Some(ref kf) = state.encrypt.hidden_keyfile {
-                            ui.label(kf.display().to_string());
-                            if ui.small_button(s.btn_clear).clicked() {
-                                state.encrypt.hidden_keyfile = None;
-                            }
-                        } else if ui.button(s.btn_select_keyfile).clicked() {
-                            if let Some(kf) = rfd::FileDialog::new().pick_file() {
-                                state.encrypt.hidden_keyfile = Some(kf);
-                            }
-                        }
-                    });
+                            ui.label(s.lbl_hidden_keyfile_opt);
+                            ui.horizontal_wrapped(|ui| {
+                                if let Some(ref kf) = state.encrypt.hidden_keyfile {
+                                    ui.label(kf.display().to_string());
+                                    if ui.small_button(s.btn_clear).clicked() {
+                                        state.encrypt.hidden_keyfile = None;
+                                    }
+                                } else if ui.button(s.btn_select_keyfile).clicked() {
+                                    if let Some(kf) = rfd::FileDialog::new().pick_file() {
+                                        state.encrypt.hidden_keyfile = Some(kf);
+                                    }
+                                }
+                            });
+                            ui.end_row();
+                        });
 
+                    ui.add_space(4.0);
                     ui.checkbox(&mut state.encrypt.hidden_compress, s.chk_hidden_compress);
                     ui.weak(s.hidden_recovery_note);
                     ui.weak(s.hidden_limits_note);
@@ -811,22 +846,71 @@ pub fn ui(
             });
     });
 
-    render_preflight_card(ui, state, s);
-
     ui.add_space(12.0);
-    ui.horizontal(|ui| {
-        ui.add_enabled_ui(!state.busy, |ui| {
+    theme::section_card(ui, |ui| {
+        render_preflight_summary(ui, state, s);
+        ui.horizontal_wrapped(|ui| {
+            ui.add_enabled_ui(!state.busy, |ui| {
+                if ui
+                    .add(theme::primary_button(s.btn_encrypt_now, ui.visuals()))
+                    .clicked()
+                {
+                    open_recovery_prompt(state, s, false);
+                }
+            });
             if ui
-                .add(theme::primary_button(s.btn_encrypt_now, ui.visuals()))
+                .add(egui::Button::new(s.btn_add_to_queue).min_size(egui::vec2(120.0, 34.0)))
                 .clicked()
             {
-                open_recovery_prompt(state, s, false);
+                open_recovery_prompt(state, s, true);
             }
         });
-        if ui.button(s.btn_add_to_queue).clicked() {
-            open_recovery_prompt(state, s, true);
-        }
     });
+}
+
+pub fn ui(
+    ui: &mut egui::Ui,
+    ctx: &egui::Context,
+    state: &mut AppState,
+    tx: &mpsc::Sender<WorkerUpdate>,
+    cancel: &Arc<AtomicBool>,
+) {
+    state.trigger_preflight_scan_if_needed(ctx, tx);
+    let s = state.strings();
+    theme::page_header(ui, s.enc_heading, None);
+
+    render_profile_card(ui, state, s);
+    ui.add_space(12.0);
+
+    let avail_w = ui.available_width();
+    if avail_w >= 780.0 {
+        let gap = 12.0_f32;
+        let left_w = ((avail_w - gap) * 0.54).floor();
+        let right_w = (avail_w - gap - left_w).max(260.0);
+        ui.horizontal_top(|ui| {
+            ui.allocate_ui_with_layout(
+                egui::vec2(left_w, 0.0),
+                egui::Layout::top_down(egui::Align::Min),
+                |ui| {
+                    ui.set_width(left_w);
+                    render_sources_and_credentials(ui, state, s);
+                },
+            );
+            ui.add_space(gap);
+            ui.allocate_ui_with_layout(
+                egui::vec2(right_w, 0.0),
+                egui::Layout::top_down(egui::Align::Min),
+                |ui| {
+                    ui.set_width(right_w);
+                    render_protection_and_actions(ui, state, s);
+                },
+            );
+        });
+    } else {
+        render_sources_and_credentials(ui, state, s);
+        ui.add_space(12.0);
+        render_protection_and_actions(ui, state, s);
+    }
 
     // Modal recovery phrase confirmation before launching worker thread
     let mut launch = false;

@@ -2,6 +2,13 @@
 
 > [English](CHANGELOG.md) (varsayılan) · **Türkçe**
 
+## v4.7.2
+
+- **Saf Rust Arayüz Restorasyonu — Siyah, Grafit Gri ve Kobalt Mavi Tema (`rpm-gui`):** Eski neon yeşil-turkuaz renk paleti, hiçbir yeni harici kütüphane eklenmeden ve Vault Format v5 ya da kriptografi/depolama katmanlarına dokunulmadan hem Koyu hem Açık modda tutarlı mat siyah (`#0B0D10`), grafit gri (`#161A22`) ve kobalt mavi (`#3B82F6` koyu / `#2563EB` açık) temayla yenilendi.
+- **Tam Genişlikli Kartlar ve Pencere Kenarına Sabitlenen İnce Kaydırma Çubukları (`rpm-gui`):** İçerik alanının ortasında süzülen beyaz kaydırma çubuğu ve sağdaki ölü boşluk kaldırıldı (`ScrollArea::auto_shrink([false, false])`); tüm sekme kartları tam genişlikte sağ kenara hizalandı ve ince kayan kaydırma çubukları pencere kenarına sabitlendi.
+- **İki Sütunlu Duyarlı Şifreleme Ekranı ve Yenilenen Bileşenler (`rpm-gui`):** **Şifrele** sekmesi geniş ekranlarda (`>= 780 px`) iki sütunlu düzene geçirilerek **Şimdi Şifrele** ve **Kuyruğa Ekle** düğmelerinin kaydırmadan görünür kalması sağlandı; sol mavi aktif göstergeli sade kenar çubuğu (`214 px`), 4 dilimli özel parola gücü çubuğu, tüm altı sekmede (`Şifrele`, `Çöz`, `İncele`, `Anahtar Değiştir`, `Parola Üretici`, `Ayarlar`) hizalı `egui::Grid` formları, yan yana Kasa Karşılaştırma A/B panelleri ve boştayken gizlenen ince durum ilerleme çubuğu eklendi.
+- **Depo ve Belge Adlandırması (`RPM147/RPM-Encrypter`):** Depo bağlantıları, sürüm kontrol listeleri ve WinGet paket betikleri `RPM147/File-Encrypter` yerine `RPM147/RPM-Encrypter` adresine güncellendi.
+
 ## v4.7.1
 
 *(Yayımlanmayan `v4.7.0` etiketinin yerine geçen ilk yayımlanmış `4.7.x` GitHub sürümüdür; hem Çok Çekirdekli Paralel AEAD + Reed-Solomon Boru Hattı ve Çevrimdışı Yazdırılabilir Kurtarma Kartı özelliklerini hem de aşağıdaki eşzamanlılık, bellek ve iptal sertleştirmelerini içerir.)*

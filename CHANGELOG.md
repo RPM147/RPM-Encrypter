@@ -2,6 +2,13 @@
 
 > **English** (default) · [Türkçe](CHANGELOG.tr.md)
 
+## v4.7.2
+
+- **Pure-Rust UI Restoration — Black, Graphite Grey & Cobalt Blue Theme (`rpm-gui`):** Replaced the legacy neon teal-green palette with a cohesive matte obsidian (`#0B0D10`), graphite grey (`#161A22`), and cobalt blue (`#3B82F6` dark / `#2563EB` light) theme across both Dark and Light modes with zero new crates and zero changes to Vault Format v5 or cryptographic/storage layers.
+- **Full-Width Aligned Layout & Edge-Pinned Floating Scrollbars (`rpm-gui`):** Eliminated the floating mid-window white scrollbar and empty right-side gutter by pinning thin floating scrollbars to the window edge (`ScrollArea::auto_shrink([false, false])`) and aligning every section card flush across the full content width.
+- **Responsive Two-Column Encrypt Workspace & Polished Controls (`rpm-gui`):** Reorganized **Encrypt** into a responsive 2-column layout (`>= 780 px`, single-column fallback below) so **Encrypt Now** and **Add to Queue** stay visible above the fold; added a flat left-indicator sidebar navigation (`214 px`), custom 4-segment password strength meter, aligned `egui::Grid` forms across all six tabs (**Encrypt**, **Decrypt**, **Inspect**, **Re-Key**, **Password Gen**, **Settings**), side-by-side Vault Diff A/B panels, and a slim status progress bar that stays hidden while idle.
+- **Repository & Documentation Branding (`RPM147/RPM-Encrypter`):** Updated repository links, release checklists, and WinGet packaging manifests from `RPM147/File-Encrypter` to `RPM147/RPM-Encrypter`.
+
 ## v4.7.1
 
 *(First published `4.7.x` GitHub Release, superseding the unpublished `v4.7.0` tag and bundling both the Multi-Core Parallel AEAD + Reed-Solomon Pipeline and Offline Printable Recovery Sheet together with the concurrency, memory, and cancellation hardening pass below.)*

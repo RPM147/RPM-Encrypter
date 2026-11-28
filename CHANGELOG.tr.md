@@ -2,6 +2,13 @@
 
 > [English](CHANGELOG.md) (varsayılan) · **Türkçe**
 
+## v4.7.4
+
+- **Tüm Sekmelerde Giriş Kutusu ve Düğme Simetrisi Eşitlendi (`rpm-gui`):** **İncele ve Bütünlük Denetimi**, **Seçici Dosya Çıkarma**, **Kasa Karşılaştırma (A/B)**, **Parçalı Böl / Birleştir**, **Çöz**, **Anahtar Değiştir** ve **Şifrele** (dış ve gizli bölme) formları ortak satır yardımcılarıyla (`form_label_width`, `form_field_width`, `form_row`, `form_text_edit`, `form_action_button`) hizalandı; tüm giriş kutuları aynı sol/sağ kenar, genişlik ve yüksekliğe, yanlarındaki `Gözat...` / `Göster` / `Gizle` (`Browse...` / `Show` / `Hide`) düğmeleri de eşit boyut ve dikey hizaya kavuşturuldu.
+- **Dar Pencere Taşması ve Uzun Yol Kırpılması Düzeltildi (`rpm-gui`):** **Anahtar Değiştir** sekmesinde yeni keyfile satırının `860 px` Türkçe görünümde taşmasına yol açan ızgara düzeni satır sarımlı düzene geçirildi; kaynak/kasa listeleri, durum çubuğu hızlı eylem şeridi ve toplu iş kuyruğunda uzun dosya yolları tam yol ipucuyla kısaltılarak sağdaki eylem düğmelerinin görünür kalması sağlandı.
+- **Türkçe/Unicode Filtreleme, Profil Tekilleştirme, Dil Yer Tutucuları, Ön Kontrol Sıfırlaması ve Arşiv Seçicileri Düzeltildi (`rpm-gui`, `rpm-storage`):** Kasa Gezgini dosya aramasında Türkçe/Unicode büyük-küçük harf duyarsızlığı (`Ö`, `Ş`, `Ç`, `Ğ`, `Ü`, `İ`, `I`/`ı`) düzeltildi; şifreleme profillerinde kaydet/sil/seç harf karşılaştırması `config.rs` yeniden yükleme davranışıyla eşitlendi; `TR`/`EN` geçişlerinde dokunulmamış **İncele** / **Kasa Karşılaştırma** varsayılan metinlerinin güncellenmesi sağlandı; `Ctrl+L` (**Oturumu Temizle**) sonrasında kalan kaynakların ön kontrol taramasının takılı kalmaması için tarama anahtarı sıfırlandı; `normalize_archive_selector` işlevindeki `/./` ve yinelenen `.` segment hatası giderildi.
+- **Test Paketi Sertleştirmesi ve Başsız Piksel Simetri Denetimi (`rpm-gui`, `rpm-storage`):** Altı sekmenin tamamında, TR/EN, Koyu/Açık tema, sistem yazı tipleri, `860–1920 px` genişlikler, `%80–%150` ölçekler ve dolu/açık panel durumlarında giriş kutuları ile eylem düğmelerinin hizasını, yüksekliğini ve taşmasızlığını piksel hassasiyetinde doğrulayan başsız test eklendi; `--release` profilinde zamanlama yarışını önlemek için iptal/silme canlı testi sıkıştırılamaz veriyle sertleştirildi ve bulunan tüm uç durumlar için regresyon testleri eklendi.
+
 ## v4.7.3
 
 - **Kenar Çubuğu Genişleme ve Arayüzün Sağa Kayma Hatası Düzeltildi (`rpm-gui`):** Sol kenar çubuğu tam `214 px` genişliğe kilitlendi (`Panel::exact_size(214.0)`) ve alt `TR/EN` + `Açık/Koyu` düğme genişlik hesabı düzeltilerek kenar çubuğunun her karede `+2 px` büyüyüp orta içerik alanını pencerenin sağına itmesi giderildi.

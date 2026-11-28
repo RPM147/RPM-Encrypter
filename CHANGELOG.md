@@ -2,6 +2,13 @@
 
 > **English** (default) · [Türkçe](CHANGELOG.tr.md)
 
+## v4.7.4
+
+- **Unified Input Field & Action Button Symmetry Across All Tabs (`rpm-gui`):** Added reusable form-row layout helpers (`form_label_width`, `form_field_width`, `form_row`, `form_text_edit`, `form_action_button`) with consistent label columns, identical single-line input widths/heights, and full-height uniform trailing buttons (`Browse...` / `Show` / `Hide`, `Gözat...` / `Göster` / `Gizle`) across **Inspect & Integrity Check**, **Selective Extract**, **Vault Comparison (A/B)**, **Split / Join**, **Decrypt**, **Re-Key**, and **Encrypt** (outer & hidden compartments).
+- **Fixed Narrow-Viewport Overflow & Long-Path Clipping (`rpm-gui`):** Replaced the overflowing **Re-Key** new-keyfile grid with wrapping layout matching **Current Keyfile**, and anchored right-side action buttons with truncated hover-tooltip path labels in source/vault lists, the status bar quick-action banner, and the batch queue.
+- **Fixed Turkish/Unicode Filtering, Profile Case Deduplication, Language Placeholders, Preflight Reset & Archive Selectors (`rpm-gui`, `rpm-storage`):** Fixed Turkish/Unicode case-insensitive manifest search (`Ö`, `Ş`, `Ç`, `Ğ`, `Ü`, `İ`, `I`/`ı`); aligned profile save/delete/select case folding with `config.rs` reload semantics so non-ASCII profile names never duplicate and vanish on restart; refreshed untouched **Inspect** / **Vault Diff** default placeholders on `TR`/`EN` switches; reset `preflight_scanned_key` on `Clear Session (Ctrl+L)` so remaining sources re-scan cleanly; fixed `normalize_archive_selector` for `/./` and redundant `.` segments.
+- **Hardened Test Suite & Headless Widget-Rect Symmetry Guard (`rpm-gui`, `rpm-storage`):** Added a pixel-precision headless widget-geometry regression test verifying input/button alignment, heights, non-overlap, and zero overflow across all six tabs, TR/EN, Dark/Light, real Windows system fonts, `860–1920 px` viewports, `80%–150%` UI scales, and populated/expanded states; hardened the mid-flight cancel/wipe test with incompressible test data so `--release` runs never race gzip compression; added regression tests for all discovered edge cases.
+
 ## v4.7.3
 
 - **Fixed Sidebar Runaway Expansion & Rightward Drift (`rpm-gui`):** Locked the left sidebar to an exact `214 px` width (`Panel::exact_size(214.0)`) and fixed the bottom `TR/EN` + `Light/Dark` button spacing calculation so the sidebar can no longer grow `+2 px` per frame and push the central workspace off the right edge of the window.

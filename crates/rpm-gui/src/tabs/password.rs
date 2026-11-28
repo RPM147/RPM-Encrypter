@@ -13,9 +13,12 @@ pub fn ui(ui: &mut egui::Ui, ctx: &egui::Context, state: &mut AppState) {
     theme::page_header(ui, s.pwg_heading, None);
 
     theme::section_card(ui, |ui| {
+        let row_h = theme::form_control_height(ui).max(32.0);
         ui.add(
             egui::TextEdit::singleline(&mut state.pwgen.generated)
                 .desired_width(f32::INFINITY)
+                .min_size(egui::vec2(0.0, row_h))
+                .align(egui::Align2::LEFT_CENTER)
                 .font(egui::FontId::monospace(15.0)),
         );
         ui.add_space(6.0);

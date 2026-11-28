@@ -23,9 +23,9 @@ pub fn ui(
     ui.add_space(10.0);
 
     theme::section_card(ui, |ui| {
-        let row_h = theme::form_control_height(ui);
-        let label_w = theme::form_label_width(
+        let form = theme::FormLayout::with_action_button(
             ui,
+            ui.available_width(),
             &[
                 s.lbl_vault,
                 s.lbl_current_pw,
@@ -34,24 +34,19 @@ pub fn ui(
                 s.lbl_confirm_new,
             ],
             140.0,
-        );
-        let field_w = theme::form_field_width(
-            ui.available_width(),
-            label_w,
             theme::FORM_MAX_FIELD_WIDTH,
-            ui.spacing().item_spacing.x,
         );
 
-        theme::form_row(ui, s.lbl_vault, label_w, row_h, |ui| {
+        form.row(ui, s.lbl_vault, |ui| {
             theme::form_text_edit(
                 ui,
                 "rekey_form",
                 &mut state.rekey.vault_path,
-                field_w,
-                row_h,
+                form.field_w,
+                form.row_h,
                 false,
             );
-            if theme::form_action_button(ui, "rekey_form", s.btn_browse, row_h).clicked() {
+            if theme::form_action_button(ui, "rekey_form", s.btn_browse, form.row_h).clicked() {
                 if let Some(p) = rfd::FileDialog::new()
                     .add_filter("RPM Vault", &["vault", "001"])
                     .add_filter("All Files", &["*"])
@@ -62,13 +57,13 @@ pub fn ui(
             }
         });
 
-        theme::form_row(ui, s.lbl_current_pw, label_w, row_h, |ui| {
+        form.row(ui, s.lbl_current_pw, |ui| {
             theme::form_text_edit(
                 ui,
                 "rekey_form",
                 &mut state.rekey.current_password,
-                field_w,
-                row_h,
+                form.field_w,
+                form.row_h,
                 !state.rekey.show_password,
             );
             let toggle_lbl = if state.rekey.show_password {
@@ -76,25 +71,20 @@ pub fn ui(
             } else {
                 s.btn_show
             };
-            if theme::form_action_button(ui, "rekey_form", toggle_lbl, row_h).clicked() {
+            if theme::form_action_button(ui, "rekey_form", toggle_lbl, form.row_h).clicked() {
                 state.rekey.show_password = !state.rekey.show_password;
             }
         });
 
         ui.add_space(4.0);
-        ui.horizontal_wrapped(|ui| {
-            ui.label(s.lbl_current_kf);
-            if let Some(ref kf) = state.rekey.current_keyfile {
-                ui.label(kf.display().to_string());
-                if ui.small_button(s.btn_clear).clicked() {
-                    state.rekey.current_keyfile = None;
-                }
-            } else if ui.button(s.btn_select_keyfile).clicked() {
-                if let Some(kf) = rfd::FileDialog::new().pick_file() {
-                    state.rekey.current_keyfile = Some(kf);
-                }
-            }
-        });
+        theme::keyfile_row(
+            ui,
+            s.lbl_current_kf,
+            false,
+            s.btn_select_keyfile,
+            s.btn_clear,
+            &mut state.rekey.current_keyfile,
+        );
 
         ui.add_space(6.0);
         ui.separator();
@@ -102,28 +92,28 @@ pub fn ui(
 
         let (lbl, frac, color) =
             strength_label_and_color_for(&state.rekey.new_password, state.config.language);
-        theme::form_row(ui, s.lbl_new_pw, label_w, row_h, |ui| {
+        form.row(ui, s.lbl_new_pw, |ui| {
             theme::form_text_edit(
                 ui,
                 "rekey_form",
                 &mut state.rekey.new_password,
-                field_w,
-                row_h,
+                form.field_w,
+                form.row_h,
                 !state.rekey.show_password,
             );
         });
 
-        theme::form_row(ui, s.lbl_strength, label_w, 18.0, |ui| {
+        form.row_with_height(ui, s.lbl_strength, 18.0, |ui| {
             theme::strength_meter(ui, frac, color, lbl);
         });
 
-        theme::form_row(ui, s.lbl_confirm_new, label_w, row_h, |ui| {
+        form.row(ui, s.lbl_confirm_new, |ui| {
             theme::form_text_edit(
                 ui,
                 "rekey_form",
                 &mut state.rekey.confirm_password,
-                field_w,
-                row_h,
+                form.field_w,
+                form.row_h,
                 !state.rekey.show_password,
             );
         });
@@ -132,19 +122,14 @@ pub fn ui(
         ui.checkbox(&mut state.rekey.keep_same_keyfile, s.chk_keep_same_kf);
         if !state.rekey.keep_same_keyfile {
             ui.add_space(4.0);
-            ui.horizontal_wrapped(|ui| {
-                ui.label(s.lbl_new_kf_opt);
-                if let Some(ref kf) = state.rekey.new_keyfile {
-                    ui.label(kf.display().to_string());
-                    if ui.small_button(s.btn_clear).clicked() {
-                        state.rekey.new_keyfile = None;
-                    }
-                } else if ui.button(s.btn_select_new_kf).clicked() {
-                    if let Some(kf) = rfd::FileDialog::new().pick_file() {
-                        state.rekey.new_keyfile = Some(kf);
-                    }
-                }
-            });
+            theme::keyfile_row(
+                ui,
+                s.lbl_new_kf_opt,
+                false,
+                s.btn_select_new_kf,
+                s.btn_clear,
+                &mut state.rekey.new_keyfile,
+            );
         }
     });
 

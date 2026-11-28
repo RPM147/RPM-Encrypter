@@ -150,16 +150,20 @@ pub fn file_basename(path: &str) -> &str {
         .unwrap_or(path)
 }
 
-/// Normalize text for case-insensitive Unicode/Turkish filtering (`İ`/`ı` -> `i`, `\` -> `/`).
+/// Normalize text for case-insensitive Unicode/Turkish filtering (`İ`/`ı` -> `i`, strips combining
+/// dot above `U+0307`, and normalizes `\` -> `/`).
 pub fn fold_case_for_filter(raw: &str) -> String {
     let mut out = String::with_capacity(raw.len());
     for ch in raw.chars() {
         match ch {
             '\\' => out.push('/'),
             'İ' | 'ı' => out.push('i'),
+            '\u{0307}' => {}
             other => {
                 for lc in other.to_lowercase() {
-                    out.push(lc);
+                    if lc != '\u{0307}' {
+                        out.push(lc);
+                    }
                 }
             }
         }
@@ -208,8 +212,8 @@ impl ManifestTreeNode {
         self.files.sort_by(|&a, &b| {
             let pa = &manifest[a].path;
             let pb = &manifest[b].path;
-            let ba = file_basename(pa).to_ascii_lowercase();
-            let bb = file_basename(pb).to_ascii_lowercase();
+            let ba = fold_case_for_filter(file_basename(pa));
+            let bb = fold_case_for_filter(file_basename(pb));
             ba.cmp(&bb).then_with(|| pa.cmp(pb))
         });
 

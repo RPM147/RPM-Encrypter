@@ -13,8 +13,8 @@ use rand::Rng;
 use rpm_core::constants::{MAX_CONTAINER_SIZE, MIN_CONTAINER_SIZE};
 use rpm_core::{CryptoError, FileManifestEntry, KdfParams, SecretKey};
 use rpm_storage::config::{
-    default_config_path, load_config_from, save_config_to, AppConfig, AppLanguage, EncryptProfile,
-    ThemeMode, MAX_ENCRYPT_PROFILES, MAX_IDLE_CLEAR_MINUTES,
+    default_config_path, load_config_from, normalize_profile_name_key, save_config_to, AppConfig,
+    AppLanguage, EncryptProfile, ThemeMode, MAX_ENCRYPT_PROFILES, MAX_IDLE_CLEAR_MINUTES,
 };
 use rpm_storage::shell_integration::{self, ShellIntegrationStatus};
 use rpm_storage::{
@@ -1321,6 +1321,8 @@ impl AppState {
         self.transfer = None;
         self.encrypt.cancel_preflight_scan();
         self.encrypt.preflight_scanned_key = (Vec::new(), Vec::new());
+        self.encrypt.preflight_outer = SourceSizeSummary::default();
+        self.encrypt.preflight_hidden = SourceSizeSummary::default();
         self.clear_encrypt_secrets();
         self.clear_decrypt_secrets();
         self.clear_inspect_secrets();
@@ -1450,12 +1452,12 @@ impl AppState {
             })?;
         profile.sanitize();
 
-        let trimmed_lower = trimmed.to_lowercase();
+        let trimmed_key = normalize_profile_name_key(trimmed);
         if let Some(pos) = self
             .config
             .encrypt_profiles
             .iter()
-            .position(|p| p.name.to_lowercase() == trimmed_lower)
+            .position(|p| normalize_profile_name_key(&p.name) == trimmed_key)
         {
             self.config.encrypt_profiles[pos] = profile;
         } else if self.config.encrypt_profiles.len() >= MAX_ENCRYPT_PROFILES {
@@ -1473,11 +1475,11 @@ impl AppState {
     }
 
     pub fn delete_encrypt_profile(&mut self, name: &str) -> bool {
-        let target_lower = name.to_lowercase();
+        let target_key = normalize_profile_name_key(name);
         let before = self.config.encrypt_profiles.len();
         self.config
             .encrypt_profiles
-            .retain(|p| p.name.to_lowercase() != target_lower);
+            .retain(|p| normalize_profile_name_key(&p.name) != target_key);
         if self.config.encrypt_profiles.len() == before {
             return false;
         }
@@ -1485,7 +1487,7 @@ impl AppState {
             .encrypt
             .selected_profile_name
             .as_deref()
-            .is_some_and(|n| n.to_lowercase() == target_lower)
+            .is_some_and(|n| normalize_profile_name_key(n) == target_key)
         {
             self.encrypt.selected_profile_name = None;
         }

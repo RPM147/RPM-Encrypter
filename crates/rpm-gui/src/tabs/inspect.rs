@@ -79,37 +79,38 @@ fn render_manifest_file_row(
     s: &'static Strings,
 ) {
     let mut checked = selected_paths.contains(&entry.path);
-    ui.horizontal(|ui| {
-        if ui.checkbox(&mut checked, "").changed() {
-            if checked {
-                selected_paths.insert(entry.path.clone());
-            } else {
-                selected_paths.remove(&entry.path);
-            }
-        }
-        let too_large = entry.size > DEFAULT_PREVIEW_MAX_BYTES as u64;
-        let preview_btn = ui.add_enabled(
-            !busy && !too_large,
-            egui::Button::new(s.btn_preview).small(),
-        );
-        let preview_btn = if too_large {
-            preview_btn.on_disabled_hover_text(s.preview_too_large_tip)
-        } else {
-            preview_btn
-        };
-        if preview_btn.clicked() {
-            *requested = Some(entry.path.clone());
-        }
-        let cat = classify_file_category(&entry.path);
-        ui.colored_label(
-            badge_color(cat, ui.visuals()),
-            egui::RichText::new(category_badge(cat)).monospace().small(),
-        );
-        let lbl_resp = ui.label(display_name);
-        if let Some(tip) = full_path_tooltip {
-            lbl_resp.on_hover_text(tip);
-        }
+    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
         ui.weak(format!("({})", format_size(entry.size)));
+        ui.with_layout(egui::Layout::left_to_right(egui::Align::Center), |ui| {
+            if ui.checkbox(&mut checked, "").changed() {
+                if checked {
+                    selected_paths.insert(entry.path.clone());
+                } else {
+                    selected_paths.remove(&entry.path);
+                }
+            }
+            let too_large = entry.size > DEFAULT_PREVIEW_MAX_BYTES as u64;
+            let preview_btn = ui.add_enabled(
+                !busy && !too_large,
+                egui::Button::new(s.btn_preview).small(),
+            );
+            let preview_btn = if too_large {
+                preview_btn.on_disabled_hover_text(s.preview_too_large_tip)
+            } else {
+                preview_btn
+            };
+            if preview_btn.clicked() {
+                *requested = Some(entry.path.clone());
+            }
+            let cat = classify_file_category(&entry.path);
+            ui.colored_label(
+                badge_color(cat, ui.visuals()),
+                egui::RichText::new(category_badge(cat)).monospace().small(),
+            );
+            let tip = full_path_tooltip.unwrap_or(entry.path.as_str());
+            ui.add(egui::Label::new(display_name).truncate())
+                .on_hover_text(tip);
+        });
     });
 }
 
@@ -142,16 +143,24 @@ fn render_manifest_tree_dirs(
             active_filters || tree_default_open,
         );
         let header_res = state.show_header(ui, |ui| {
-            let chk = ui.add(egui::Checkbox::new(&mut all_checked, "").indeterminate(is_partial));
-            if chk.changed() {
-                set_folder_selection(dir_node, manifest, selected_paths, all_checked);
-            }
-            ui.strong(&dir_node.name);
-            ui.weak(format!(
-                "({}, {})",
-                dir_node.total_files,
-                format_bytes(dir_node.total_bytes)
-            ));
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                ui.weak(format!(
+                    "({}, {})",
+                    dir_node.total_files,
+                    format_bytes(dir_node.total_bytes)
+                ));
+                ui.with_layout(egui::Layout::left_to_right(egui::Align::Center), |ui| {
+                    let chk =
+                        ui.add(egui::Checkbox::new(&mut all_checked, "").indeterminate(is_partial));
+                    if chk.changed() {
+                        set_folder_selection(dir_node, manifest, selected_paths, all_checked);
+                    }
+                    ui.add(
+                        egui::Label::new(egui::RichText::new(&dir_node.name).strong()).truncate(),
+                    )
+                    .on_hover_text(&dir_node.full_path);
+                });
+            });
         });
         header_res.body(|ui| {
             render_manifest_tree_dirs(
@@ -251,22 +260,25 @@ fn diff_vault_side_ui(
                 });
 
                 ui.add_space(4.0);
-                ui.horizontal_wrapped(|ui| {
-                    ui.weak(s.lbl_keyfile_opt);
-                    if let Some(ref kf) = *keyfile {
-                        ui.label(kf.display().to_string());
-                        if ui.small_button(s.btn_clear).clicked() {
-                            *keyfile = None;
-                        }
-                    } else if ui.button(s.btn_select_keyfile).clicked() {
-                        if let Some(kf) = rfd::FileDialog::new().pick_file() {
-                            *keyfile = Some(kf);
-                        }
-                    }
-                });
+                theme::keyfile_row(
+                    ui,
+                    s.lbl_keyfile_opt,
+                    true,
+                    s.btn_select_keyfile,
+                    s.btn_clear,
+                    keyfile,
+                );
             }
         });
     });
+}
+
+pub(crate) fn is_secret_missing(secret: &str, use_recovery: bool) -> bool {
+    if use_recovery {
+        secret.trim().is_empty()
+    } else {
+        secret.is_empty()
+    }
 }
 
 pub fn ui(
@@ -279,31 +291,32 @@ pub fn ui(
     let s = state.strings();
     theme::page_header(ui, s.ins_heading, None);
 
+    let inspect_labels = [s.lbl_vault, s.lbl_password, s.lbl_output_folder];
+
     theme::section_card(ui, |ui| {
-        let row_h = theme::form_control_height(ui);
-        let label_w = theme::form_label_width(ui, &[s.lbl_vault, s.lbl_password], 120.0);
-        let field_w = theme::form_field_width(
+        let form = theme::FormLayout::with_action_button(
+            ui,
             ui.available_width(),
-            label_w,
+            &inspect_labels,
+            120.0,
             theme::FORM_MAX_FIELD_WIDTH,
-            ui.spacing().item_spacing.x,
         );
 
         let mut vault_changed = false;
-        theme::form_row(ui, s.lbl_vault, label_w, row_h, |ui| {
+        form.row(ui, s.lbl_vault, |ui| {
             if theme::form_text_edit(
                 ui,
                 "inspect_top",
                 &mut state.inspect.vault_path,
-                field_w,
-                row_h,
+                form.field_w,
+                form.row_h,
                 false,
             )
             .changed()
             {
                 vault_changed = true;
             }
-            if theme::form_action_button(ui, "inspect_top", s.btn_browse, row_h).clicked() {
+            if theme::form_action_button(ui, "inspect_top", s.btn_browse, form.row_h).clicked() {
                 if let Some(p) = rfd::FileDialog::new()
                     .add_filter("RPM Vault", &["vault", "001"])
                     .add_filter("All Files", &["*"])
@@ -337,13 +350,13 @@ pub fn ui(
                     .font(egui::TextStyle::Monospace),
             );
         } else {
-            theme::form_row(ui, s.lbl_password, label_w, row_h, |ui| {
+            form.row(ui, s.lbl_password, |ui| {
                 theme::form_text_edit(
                     ui,
                     "inspect_top",
                     &mut state.inspect.password,
-                    field_w,
-                    row_h,
+                    form.field_w,
+                    form.row_h,
                     !state.inspect.show_password,
                 );
                 let toggle_lbl = if state.inspect.show_password {
@@ -351,25 +364,20 @@ pub fn ui(
                 } else {
                     s.btn_show
                 };
-                if theme::form_action_button(ui, "inspect_top", toggle_lbl, row_h).clicked() {
+                if theme::form_action_button(ui, "inspect_top", toggle_lbl, form.row_h).clicked() {
                     state.inspect.show_password = !state.inspect.show_password;
                 }
             });
 
             ui.add_space(4.0);
-            ui.horizontal_wrapped(|ui| {
-                ui.label(s.lbl_keyfile_opt);
-                if let Some(ref kf) = state.inspect.keyfile {
-                    ui.label(kf.display().to_string());
-                    if ui.small_button(s.btn_clear).clicked() {
-                        state.inspect.keyfile = None;
-                    }
-                } else if ui.button(s.btn_select_keyfile).clicked() {
-                    if let Some(kf) = rfd::FileDialog::new().pick_file() {
-                        state.inspect.keyfile = Some(kf);
-                    }
-                }
-            });
+            theme::keyfile_row(
+                ui,
+                s.lbl_keyfile_opt,
+                false,
+                s.btn_select_keyfile,
+                s.btn_clear,
+                &mut state.inspect.keyfile,
+            );
         }
 
         ui.add_space(8.0);
@@ -385,16 +393,25 @@ pub fn ui(
                 if !p.is_file() {
                     state.set_status(s.err_select_vault, true);
                 } else {
-                    let sec = if state.inspect.use_recovery {
-                        std::mem::take(&mut state.inspect.recovery_phrase)
+                    let use_recovery = state.inspect.use_recovery;
+                    let empty_secret = if use_recovery {
+                        is_secret_missing(&state.inspect.recovery_phrase, true)
                     } else {
-                        std::mem::take(&mut state.inspect.password)
+                        is_secret_missing(&state.inspect.password, false)
                     };
-                    state.inspect.password.zeroize();
-                    state.inspect.recovery_phrase.zeroize();
-                    if sec.trim().is_empty() {
+                    if empty_secret {
                         state.set_status(s.err_enter_pw_or_rec, true);
                     } else {
+                        let sec = if use_recovery {
+                            std::mem::take(&mut state.inspect.recovery_phrase)
+                        } else {
+                            std::mem::take(&mut state.inspect.password)
+                        };
+                        state.inspect.password.zeroize();
+                        state.inspect.recovery_phrase.zeroize();
+                        let keyfile = (!use_recovery)
+                            .then(|| state.inspect.keyfile.clone())
+                            .flatten();
                         let (scope, job_cancel) = state.begin_busy_job(s.status_inspecting, cancel);
                         worker::spawn_inspect_scoped(
                             ctx.clone(),
@@ -402,9 +419,9 @@ pub fn ui(
                             job_cancel,
                             Some(scope),
                             p,
-                            state.inspect.use_recovery,
+                            use_recovery,
                             Zeroizing::new(sec),
-                            state.inspect.keyfile.clone(),
+                            keyfile,
                             usize::from(state.config.pipeline_threads),
                             state.config.language,
                         );
@@ -508,12 +525,20 @@ pub fn ui(
             theme::section_title(ui, s.ins_selective_heading);
             ui.weak(s.ins_preview_limits_note);
             ui.add_space(4.0);
+            let filter_row_h = theme::form_control_height(ui);
             ui.horizontal_wrapped(|ui| {
-                ui.add(
-                    egui::TextEdit::singleline(&mut state.inspect.filter_query)
-                        .hint_text(s.ins_filter_hint)
-                        .desired_width(210.0),
+                let filter_w = ui.available_width().clamp(80.0, 210.0);
+                let filter_resp = ui.add(
+                    theme::styled_singleline_edit(
+                        &mut state.inspect.filter_query,
+                        filter_w,
+                        filter_row_h,
+                    )
+                    .hint_text(s.ins_filter_hint),
                 );
+                #[cfg(test)]
+                theme::record_form_metric("inline_inputs", false, filter_resp.rect);
+                let _ = filter_resp;
                 ui.label(s.lbl_filter_type);
                 egui::ComboBox::from_id_salt("ins_category_filter")
                     .selected_text(state.inspect.category_filter.localized_label(s))
@@ -658,16 +683,22 @@ pub fn ui(
             ui.add_space(6.0);
             if let Some(path) = requested {
                 state.inspect.clear_preview();
-                let secret = Zeroizing::new(std::mem::take(if state.inspect.use_recovery {
-                    &mut state.inspect.recovery_phrase
+                let use_recovery = state.inspect.use_recovery;
+                let empty_secret = if use_recovery {
+                    is_secret_missing(&state.inspect.recovery_phrase, true)
                 } else {
-                    &mut state.inspect.password
-                }));
-                state.inspect.password.zeroize();
-                state.inspect.recovery_phrase.zeroize();
-                if secret.trim().is_empty() {
+                    is_secret_missing(&state.inspect.password, false)
+                };
+                if empty_secret {
                     state.set_status(s.err_enter_pw_or_rec, true);
                 } else {
+                    let secret = Zeroizing::new(std::mem::take(if use_recovery {
+                        &mut state.inspect.recovery_phrase
+                    } else {
+                        &mut state.inspect.password
+                    }));
+                    state.inspect.password.zeroize();
+                    state.inspect.recovery_phrase.zeroize();
                     let vault_path = state
                         .inspect
                         .manifest_vault
@@ -675,9 +706,11 @@ pub fn ui(
                         .unwrap_or_else(|| PathBuf::from(state.inspect.vault_path.trim()));
                     let target = VaultDiffTarget {
                         path: vault_path,
-                        use_recovery: state.inspect.use_recovery,
+                        use_recovery,
                         secret,
-                        keyfile: state.inspect.keyfile.clone(),
+                        keyfile: (!use_recovery)
+                            .then(|| state.inspect.keyfile.clone())
+                            .flatten(),
                     };
                     let (gen, scope, preview_cancel) =
                         state.begin_preview_job(s.preview_loading, cancel);
@@ -694,37 +727,35 @@ pub fn ui(
                     );
                 }
             }
-            let extract_row_h = theme::form_control_height(ui);
-            let extract_label_w = theme::form_label_width(ui, &[s.lbl_output_folder], 120.0);
-            let extract_field_w = theme::form_field_width(
-                ui.available_width(),
-                extract_label_w,
-                theme::FORM_MAX_FIELD_WIDTH,
-                ui.spacing().item_spacing.x,
-            );
-            theme::form_row(
+            let extract_form = theme::FormLayout::with_action_button(
                 ui,
-                s.lbl_output_folder,
-                extract_label_w,
-                extract_row_h,
-                |ui| {
-                    theme::form_text_edit(
-                        ui,
-                        "inspect_extract",
-                        &mut state.inspect.extract_output_dir,
-                        extract_field_w,
-                        extract_row_h,
-                        false,
-                    );
-                    if theme::form_action_button(ui, "inspect_extract", s.btn_browse, extract_row_h)
-                        .clicked()
-                    {
-                        if let Some(dir) = rfd::FileDialog::new().pick_folder() {
-                            state.inspect.extract_output_dir = dir.display().to_string();
-                        }
-                    }
-                },
+                ui.available_width(),
+                &inspect_labels,
+                120.0,
+                theme::FORM_MAX_FIELD_WIDTH,
             );
+            extract_form.row(ui, s.lbl_output_folder, |ui| {
+                theme::form_text_edit(
+                    ui,
+                    "inspect_extract",
+                    &mut state.inspect.extract_output_dir,
+                    extract_form.field_w,
+                    extract_form.row_h,
+                    false,
+                );
+                if theme::form_action_button(
+                    ui,
+                    "inspect_extract",
+                    s.btn_browse,
+                    extract_form.row_h,
+                )
+                .clicked()
+                {
+                    if let Some(dir) = rfd::FileDialog::new().pick_folder() {
+                        state.inspect.extract_output_dir = dir.display().to_string();
+                    }
+                }
+            });
 
             ui.weak(s.ins_reenter_creds_hint);
             ui.add_space(4.0);
@@ -747,14 +778,13 @@ pub fn ui(
                 } else if state.inspect.selected_paths.is_empty() {
                     state.set_status(s.err_select_manifest_files, true);
                 } else {
-                    let sec = if state.inspect.use_recovery {
-                        std::mem::take(&mut state.inspect.recovery_phrase)
+                    let use_recovery = state.inspect.use_recovery;
+                    let empty_secret = if use_recovery {
+                        is_secret_missing(&state.inspect.recovery_phrase, true)
                     } else {
-                        std::mem::take(&mut state.inspect.password)
+                        is_secret_missing(&state.inspect.password, false)
                     };
-                    state.inspect.password.zeroize();
-                    state.inspect.recovery_phrase.zeroize();
-                    if sec.trim().is_empty() {
+                    if empty_secret {
                         state.set_status(s.err_enter_pw_or_rec, true);
                     } else {
                         let out_opt = {
@@ -773,6 +803,16 @@ pub fn ui(
                         match out_opt {
                             Err(msg) => state.set_status(msg, true),
                             Ok(out_opt) => {
+                                let sec = if use_recovery {
+                                    std::mem::take(&mut state.inspect.recovery_phrase)
+                                } else {
+                                    std::mem::take(&mut state.inspect.password)
+                                };
+                                state.inspect.password.zeroize();
+                                state.inspect.recovery_phrase.zeroize();
+                                let keyfile = (!use_recovery)
+                                    .then(|| state.inspect.keyfile.clone())
+                                    .flatten();
                                 let mut chosen: Vec<String> =
                                     state.inspect.selected_paths.iter().cloned().collect();
                                 chosen.sort();
@@ -784,9 +824,9 @@ pub fn ui(
                                     job_cancel,
                                     Some(scope),
                                     vault,
-                                    state.inspect.use_recovery,
+                                    use_recovery,
                                     Zeroizing::new(sec),
-                                    state.inspect.keyfile.clone(),
+                                    keyfile,
                                     chosen,
                                     out_opt,
                                     usize::from(state.config.pipeline_threads),
@@ -901,21 +941,32 @@ pub fn ui(
             } else {
                 let use_recovery_a = state.diff.use_recovery_a;
                 let use_recovery_b = state.diff.use_recovery_b;
-                let sec_a = Zeroizing::new(if use_recovery_a {
-                    std::mem::take(&mut state.diff.recovery_phrase_a)
+                let missing_a = if use_recovery_a {
+                    is_secret_missing(&state.diff.recovery_phrase_a, true)
                 } else {
-                    std::mem::take(&mut state.diff.password_a)
-                });
-                let sec_b = Zeroizing::new(if use_recovery_b {
-                    std::mem::take(&mut state.diff.recovery_phrase_b)
+                    is_secret_missing(&state.diff.password_a, false)
+                };
+                let missing_b = if use_recovery_b {
+                    is_secret_missing(&state.diff.recovery_phrase_b, true)
                 } else {
-                    std::mem::take(&mut state.diff.password_b)
-                });
-                state.clear_diff_secrets();
+                    is_secret_missing(&state.diff.password_b, false)
+                };
 
-                if sec_a.trim().is_empty() || sec_b.trim().is_empty() {
+                if missing_a || missing_b {
                     state.set_status(s.err_diff_enter_creds, true);
                 } else {
+                    let sec_a = Zeroizing::new(if use_recovery_a {
+                        std::mem::take(&mut state.diff.recovery_phrase_a)
+                    } else {
+                        std::mem::take(&mut state.diff.password_a)
+                    });
+                    let sec_b = Zeroizing::new(if use_recovery_b {
+                        std::mem::take(&mut state.diff.recovery_phrase_b)
+                    } else {
+                        std::mem::take(&mut state.diff.password_b)
+                    });
+                    state.clear_diff_secrets();
+
                     let target_a = VaultDiffTarget {
                         path: path_a,
                         use_recovery: use_recovery_a,
@@ -980,9 +1031,9 @@ pub fn ui(
             ui.weak(s.split_tool_subtitle);
             ui.add_space(6.0);
 
-            let sj_row_h = theme::form_control_height(ui);
-            let sj_label_w = theme::form_label_width(
+            let sj_form = theme::FormLayout::with_action_button(
                 ui,
+                ui.available_width(),
                 &[
                     s.lbl_split_source,
                     s.lbl_split_part_size,
@@ -991,24 +1042,19 @@ pub fn ui(
                     s.lbl_join_output,
                 ],
                 150.0,
-            );
-            let sj_field_w = theme::form_field_width(
-                ui.available_width(),
-                sj_label_w,
                 theme::FORM_MAX_FIELD_WIDTH,
-                ui.spacing().item_spacing.x,
             );
 
-            theme::form_row(ui, s.lbl_split_source, sj_label_w, sj_row_h, |ui| {
+            sj_form.row(ui, s.lbl_split_source, |ui| {
                 theme::form_text_edit(
                     ui,
                     "inspect_split_join",
                     &mut state.split_join.split_source_path,
-                    sj_field_w,
-                    sj_row_h,
+                    sj_form.field_w,
+                    sj_form.row_h,
                     false,
                 );
-                if theme::form_action_button(ui, "inspect_split_join", s.btn_browse, sj_row_h)
+                if theme::form_action_button(ui, "inspect_split_join", s.btn_browse, sj_form.row_h)
                     .clicked()
                 {
                     if let Some(p) = rfd::FileDialog::new()
@@ -1021,39 +1067,43 @@ pub fn ui(
                 }
             });
 
-            theme::form_row(ui, s.lbl_split_part_size, sj_label_w, sj_row_h, |ui| {
-                egui::ComboBox::from_id_salt("tool_split_preset")
-                    .selected_text(state.split_join.split_preset.localized_label(s))
-                    .show_ui(ui, |ui| {
-                        for preset in SplitSizePreset::STANDALONE_ALL {
-                            ui.selectable_value(
-                                &mut state.split_join.split_preset,
-                                preset,
-                                preset.localized_label(s),
-                            );
-                        }
-                    });
-                if state.split_join.split_preset == SplitSizePreset::Custom {
-                    ui.add(
-                        egui::TextEdit::singleline(&mut state.split_join.split_custom_mb)
-                            .desired_width(80.0)
-                            .min_size(egui::vec2(80.0, sj_row_h))
-                            .align(egui::Align2::LEFT_CENTER),
-                    );
-                    ui.label("MiB");
-                }
+            sj_form.row(ui, s.lbl_split_part_size, |ui| {
+                ui.horizontal_wrapped(|ui| {
+                    egui::ComboBox::from_id_salt("tool_split_preset")
+                        .selected_text(state.split_join.split_preset.localized_label(s))
+                        .show_ui(ui, |ui| {
+                            for preset in SplitSizePreset::STANDALONE_ALL {
+                                ui.selectable_value(
+                                    &mut state.split_join.split_preset,
+                                    preset,
+                                    preset.localized_label(s),
+                                );
+                            }
+                        });
+                    if state.split_join.split_preset == SplitSizePreset::Custom {
+                        let resp = ui.add(theme::styled_singleline_edit(
+                            &mut state.split_join.split_custom_mb,
+                            80.0,
+                            sj_form.row_h,
+                        ));
+                        #[cfg(test)]
+                        theme::record_form_metric("inline_inputs", false, resp.rect);
+                        let _ = resp;
+                        ui.label("MiB");
+                    }
+                });
             });
 
-            theme::form_row(ui, s.lbl_output_folder, sj_label_w, sj_row_h, |ui| {
+            sj_form.row(ui, s.lbl_output_folder, |ui| {
                 theme::form_text_edit(
                     ui,
                     "inspect_split_join",
                     &mut state.split_join.split_output_dir,
-                    sj_field_w,
-                    sj_row_h,
+                    sj_form.field_w,
+                    sj_form.row_h,
                     false,
                 );
-                if theme::form_action_button(ui, "inspect_split_join", s.btn_browse, sj_row_h)
+                if theme::form_action_button(ui, "inspect_split_join", s.btn_browse, sj_form.row_h)
                     .clicked()
                 {
                     if let Some(dir) = rfd::FileDialog::new().pick_folder() {
@@ -1122,16 +1172,16 @@ pub fn ui(
             ui.separator();
             ui.add_space(8.0);
 
-            theme::form_row(ui, s.lbl_join_part, sj_label_w, sj_row_h, |ui| {
+            sj_form.row(ui, s.lbl_join_part, |ui| {
                 theme::form_text_edit(
                     ui,
                     "inspect_split_join",
                     &mut state.split_join.join_part_path,
-                    sj_field_w,
-                    sj_row_h,
+                    sj_form.field_w,
+                    sj_form.row_h,
                     false,
                 );
-                if theme::form_action_button(ui, "inspect_split_join", s.btn_browse, sj_row_h)
+                if theme::form_action_button(ui, "inspect_split_join", s.btn_browse, sj_form.row_h)
                     .clicked()
                 {
                     if let Some(p) = rfd::FileDialog::new()
@@ -1144,16 +1194,16 @@ pub fn ui(
                 }
             });
 
-            theme::form_row(ui, s.lbl_join_output, sj_label_w, sj_row_h, |ui| {
+            sj_form.row(ui, s.lbl_join_output, |ui| {
                 theme::form_text_edit(
                     ui,
                     "inspect_split_join",
                     &mut state.split_join.join_output_path,
-                    sj_field_w,
-                    sj_row_h,
+                    sj_form.field_w,
+                    sj_form.row_h,
                     false,
                 );
-                if theme::form_action_button(ui, "inspect_split_join", s.btn_browse, sj_row_h)
+                if theme::form_action_button(ui, "inspect_split_join", s.btn_browse, sj_form.row_h)
                     .clicked()
                 {
                     if let Some(p) = rfd::FileDialog::new()
@@ -1196,5 +1246,20 @@ pub fn ui(
         if preview.show(ctx, s) {
             state.inspect.clear_preview();
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::is_secret_missing;
+
+    #[test]
+    fn secret_missing_check_allows_whitespace_password_but_rejects_whitespace_recovery() {
+        assert!(is_secret_missing("", false));
+        assert!(!is_secret_missing("   ", false));
+        assert!(!is_secret_missing("pw", false));
+        assert!(is_secret_missing("", true));
+        assert!(is_secret_missing("   \t\n ", true));
+        assert!(!is_secret_missing("abandon", true));
     }
 }

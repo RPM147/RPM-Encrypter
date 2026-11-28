@@ -114,6 +114,30 @@ impl EncryptProfile {
     }
 }
 
+/// Canonical case-insensitive lookup key for saved encryption profile names.
+///
+/// Folds Unicode lowercase plus Turkish `İ` (`U+0130`), dotless `ı` (`U+0131`), and NFD
+/// combining dot above (`U+0307`) so variants such as `"İş Yedek"` / `"iş yedek"` and
+/// `"Iğdır"` / `"ığdır"` deduplicate consistently in memory and after `config.json` reload.
+pub fn normalize_profile_name_key(name: &str) -> String {
+    let trimmed = name.trim();
+    let mut out = String::with_capacity(trimmed.len());
+    for ch in trimmed.chars() {
+        match ch {
+            'İ' | 'ı' => out.push('i'),
+            '\u{0307}' => {}
+            other => {
+                for lc in other.to_lowercase() {
+                    if lc != '\u{0307}' {
+                        out.push(lc);
+                    }
+                }
+            }
+        }
+    }
+    out
+}
+
 fn sanitize_profiles(profiles: &mut Vec<EncryptProfile>) {
     let mut seen = HashSet::new();
     let mut cleaned = Vec::with_capacity(profiles.len().min(MAX_ENCRYPT_PROFILES));
@@ -121,7 +145,7 @@ fn sanitize_profiles(profiles: &mut Vec<EncryptProfile>) {
         if !profile.sanitize() {
             continue;
         }
-        let key = profile.name.to_lowercase();
+        let key = normalize_profile_name_key(&profile.name);
         if seen.insert(key) {
             cleaned.push(profile);
             if cleaned.len() >= MAX_ENCRYPT_PROFILES {
@@ -342,5 +366,55 @@ mod config_loading_tests {
         };
         save_config_to(&path, &explicit).unwrap();
         assert_eq!(load_config_from(&path).pipeline_threads, 4);
+    }
+
+    #[test]
+    fn normalize_profile_name_key_deduplicates_turkish_dotted_and_dotless_i() {
+        assert_eq!(
+            normalize_profile_name_key("İş Yedek"),
+            normalize_profile_name_key("iş yedek")
+        );
+        assert_eq!(
+            normalize_profile_name_key("İŞ YEDEK"),
+            normalize_profile_name_key("iş yedek")
+        );
+        assert_eq!(
+            normalize_profile_name_key("Iğdır"),
+            normalize_profile_name_key("ığdır")
+        );
+        assert_eq!(
+            normalize_profile_name_key("i\u{0307}ş"),
+            normalize_profile_name_key("iş")
+        );
+
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("tr_profiles.json");
+        let cfg = AppConfig {
+            encrypt_profiles: vec![
+                EncryptProfile {
+                    name: "İş Yedek".into(),
+                    ..EncryptProfile::default()
+                },
+                EncryptProfile {
+                    name: "iş yedek".into(),
+                    compress: false,
+                    ..EncryptProfile::default()
+                },
+                EncryptProfile {
+                    name: "Iğdır".into(),
+                    ..EncryptProfile::default()
+                },
+                EncryptProfile {
+                    name: "ığdır".into(),
+                    ..EncryptProfile::default()
+                },
+            ],
+            ..AppConfig::default()
+        };
+        save_config_to(&path, &cfg).unwrap();
+        let loaded = load_config_from(&path);
+        assert_eq!(loaded.encrypt_profiles.len(), 2);
+        assert_eq!(loaded.encrypt_profiles[0].name, "İş Yedek");
+        assert_eq!(loaded.encrypt_profiles[1].name, "Iğdır");
     }
 }

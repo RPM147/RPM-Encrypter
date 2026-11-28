@@ -3103,3 +3103,208 @@ fn turkish_unicode_manifest_filter_profiles_language_placeholders_and_preflight_
     }
     assert!(saw_fresh_scan, "expected fresh preflight SourceScanDone");
 }
+
+#[test]
+fn recovery_ignores_missing_keyfile_turkish_profiles_preview_and_preflight_clear() {
+    use rpm_gui::explorer::build_manifest_tree;
+    use rpm_gui::preview::{compute_text_pages, find_text_matches};
+    use rpm_gui::state::WorkerUpdate;
+    use zeroize::Zeroizing;
+
+    let dir = tempfile::tempdir().unwrap();
+
+    // 1. Recovery phrase unlock must NOT fail when a previously selected keyfile is missing on disk.
+    let src = dir.path().join("secret.txt");
+    fs::write(&src, b"emergency recovery payload").unwrap();
+    let keyfile = dir.path().join("usb_lost.key");
+    fs::write(&keyfile, b"usb-keyfile-material-32-bytes!!").unwrap();
+    let vault = dir.path().join("bound.vault");
+    let rec_entropy = rpm_core::generate_recovery_entropy();
+    let rec_phrase = rpm_core::entropy_to_mnemonic(&rec_entropy).unwrap();
+    let kf_hash = rpm_core::hash_keyfile_reader(&mut fs::File::open(&keyfile).unwrap()).unwrap();
+    let opts = rpm_core::EncryptOptions {
+        kdf: rpm_core::KdfParams::fast_test(),
+        recovery_key: Some(rec_entropy),
+        keyfile_hash: Some(kf_hash),
+        compressed: false,
+        ..Default::default()
+    };
+    rpm_storage::encrypt_sources_v5(
+        std::slice::from_ref(&src),
+        &vault,
+        b"BoundPass!1",
+        &opts,
+        Arc::new(|_, _| {}),
+        Arc::new(AtomicBool::new(false)),
+        |_| {},
+    )
+    .unwrap();
+    // Simulate lost USB stick containing the keyfile
+    fs::remove_file(&keyfile).unwrap();
+    assert!(!keyfile.exists());
+
+    let ctx = egui::Context::default();
+    let recv_final = |rx: &std::sync::mpsc::Receiver<WorkerUpdate>| -> WorkerUpdate {
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while Instant::now() < deadline {
+            if let Ok(msg) = rx.recv_timeout(Duration::from_millis(50)) {
+                match msg {
+                    WorkerUpdate::Progress(_) | WorkerUpdate::Log(_) => continue,
+                    other => return other,
+                }
+            }
+        }
+        panic!("worker timed out");
+    };
+
+    // 1a. spawn_decrypt with use_recovery=true and stale missing keyfile
+    let dec_out = dir.path().join("dec_rec_out");
+    fs::create_dir(&dec_out).unwrap();
+    let (tx, rx) = std::sync::mpsc::channel();
+    worker::spawn_decrypt(
+        ctx.clone(),
+        tx,
+        Arc::new(AtomicBool::new(false)),
+        vec![vault.clone()],
+        true,
+        Zeroizing::new(rec_phrase.to_string()),
+        Some(keyfile.clone()),
+        Some(dec_out.clone()),
+        AppLanguage::En,
+    );
+    match recv_final(&rx) {
+        WorkerUpdate::DecryptDone { .. } => {}
+        other => panic!("spawn_decrypt failed with stale keyfile under recovery: {other:?}"),
+    }
+    assert_eq!(
+        fs::read(dec_out.join("secret.txt")).unwrap(),
+        b"emergency recovery payload"
+    );
+
+    // 1b. spawn_inspect with use_recovery=true and stale missing keyfile
+    let (tx, rx) = std::sync::mpsc::channel();
+    worker::spawn_inspect(
+        ctx.clone(),
+        tx,
+        vault.clone(),
+        true,
+        Zeroizing::new(rec_phrase.to_string()),
+        Some(keyfile.clone()),
+        AppLanguage::En,
+    );
+    match recv_final(&rx) {
+        WorkerUpdate::InspectDone { manifest, .. } => {
+            assert_eq!(manifest.len(), 1);
+            assert_eq!(manifest[0].path, "secret.txt");
+        }
+        other => panic!("spawn_inspect failed with stale keyfile under recovery: {other:?}"),
+    }
+
+    // 1c. spawn_selective_extract with use_recovery=true and stale missing keyfile
+    let sel_out = dir.path().join("sel_rec_out");
+    fs::create_dir(&sel_out).unwrap();
+    let (tx, rx) = std::sync::mpsc::channel();
+    worker::spawn_selective_extract(
+        ctx.clone(),
+        tx,
+        Arc::new(AtomicBool::new(false)),
+        vault.clone(),
+        true,
+        Zeroizing::new(rec_phrase.to_string()),
+        Some(keyfile.clone()),
+        vec!["secret.txt".into()],
+        Some(sel_out.clone()),
+        AppLanguage::En,
+    );
+    match recv_final(&rx) {
+        WorkerUpdate::DecryptDone { .. } => {}
+        other => {
+            panic!("spawn_selective_extract failed with stale keyfile under recovery: {other:?}")
+        }
+    }
+    assert_eq!(
+        fs::read(sel_out.join("secret.txt")).unwrap(),
+        b"emergency recovery payload"
+    );
+
+    // 2. Turkish dotted İ / dotless ı profile name deduplication (save, overwrite, reload, delete)
+    let cfg_path = dir.path().join("tr_i_profiles.json");
+    let mut st_prof = AppState::from_config(AppConfig::default(), Some(cfg_path.clone()));
+    st_prof.encrypt.compress = true;
+    st_prof.save_current_encrypt_profile("İş Yedek").unwrap();
+    st_prof.encrypt.compress = false;
+    st_prof.save_current_encrypt_profile("iş yedek").unwrap();
+    assert_eq!(
+        st_prof.config.encrypt_profiles.len(),
+        1,
+        "Turkish İ/i profile variants must deduplicate: {:?}",
+        st_prof
+            .config
+            .encrypt_profiles
+            .iter()
+            .map(|p| &p.name)
+            .collect::<Vec<_>>()
+    );
+    assert!(!st_prof.config.encrypt_profiles[0].compress);
+    let reloaded = load_config_from(&cfg_path);
+    assert_eq!(reloaded.encrypt_profiles.len(), 1);
+    assert!(st_prof.delete_encrypt_profile("İŞ YEDEK"));
+    assert!(st_prof.config.encrypt_profiles.is_empty());
+
+    // 3. RAM text preview Ctrl+F search folds Turkish I/ı and İ/i symmetrically
+    let sample = "Iğdır ÇALIŞMA raporu\nİSTANBUL istatistik";
+    let pages = compute_text_pages(sample, 4096);
+    for query in [
+        "ığdır",
+        "IĞDIR",
+        "çalışma",
+        "ÇALIŞMA",
+        "istanbul",
+        "İSTANBUL",
+    ] {
+        let (matches, _) = find_text_matches(sample, query, &pages, 100);
+        assert_eq!(
+            matches.len(),
+            1,
+            "RAM preview search failed for Turkish query {query:?}: {matches:?}"
+        );
+    }
+
+    // 4. clear_sensitive_session scrubs stale preflight file count & raw bytes
+    let mut st_clear = fresh_state();
+    st_clear.encrypt.preflight_outer.file_count = 7;
+    st_clear.encrypt.preflight_outer.raw_bytes = 99_999;
+    st_clear.encrypt.preflight_hidden.file_count = 3;
+    st_clear.encrypt.preflight_hidden.raw_bytes = 12_345;
+    st_clear.clear_sensitive_session(SessionClearReason::ManualPanic);
+    assert_eq!(st_clear.encrypt.preflight_outer.file_count, 0);
+    assert_eq!(st_clear.encrypt.preflight_outer.raw_bytes, 0);
+    assert_eq!(st_clear.encrypt.preflight_hidden.file_count, 0);
+    assert_eq!(st_clear.encrypt.preflight_hidden.raw_bytes, 0);
+
+    // 5. Vault Explorer tree sorts Turkish Unicode basenames case-insensitively
+    let manifest = vec![
+        rpm_core::FileManifestEntry {
+            path: "şubat.txt".into(),
+            size: 10,
+            modified_unix: 0,
+        },
+        rpm_core::FileManifestEntry {
+            path: "İstatistik.txt".into(),
+            size: 10,
+            modified_unix: 0,
+        },
+        rpm_core::FileManifestEntry {
+            path: "alpha.txt".into(),
+            size: 10,
+            modified_unix: 0,
+        },
+    ];
+    let tree = build_manifest_tree(&manifest, &[0, 1, 2]);
+    let ordered: Vec<&str> = tree
+        .files
+        .iter()
+        .map(|&i| manifest[i].path.as_str())
+        .collect();
+    assert_eq!(ordered, vec!["alpha.txt", "İstatistik.txt", "şubat.txt"]);
+}

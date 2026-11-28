@@ -25,6 +25,8 @@ pub struct RpmApp {
     last_central_width: f32,
     #[cfg(test)]
     last_content_width: f32,
+    #[cfg(test)]
+    last_status_bar_width: f32,
 }
 
 impl RpmApp {
@@ -44,6 +46,8 @@ impl RpmApp {
             last_central_width: 0.0,
             #[cfg(test)]
             last_content_width: 0.0,
+            #[cfg(test)]
+            last_status_bar_width: 0.0,
         }
     }
 
@@ -583,7 +587,7 @@ impl RpmApp {
         let style = ctx.global_style();
         let accent = theme::accent_color(&style.visuals);
 
-        egui::Panel::bottom("status_bar")
+        let status_resp = egui::Panel::bottom("status_bar")
             .frame(
                 egui::Frame::NONE
                     .fill(theme::sidebar_fill(&style.visuals))
@@ -640,52 +644,54 @@ impl RpmApp {
                     ui.separator();
                 }
 
-                ui.horizontal(|ui| {
-                    let dot_color = if self.state.is_error {
-                        theme::semantic_err(&style.visuals)
-                    } else if self.state.busy {
-                        accent
-                    } else {
-                        style.visuals.weak_text_color()
-                    };
-                    let (dot_rect, _) =
-                        ui.allocate_exact_size(egui::vec2(8.0, 14.0), egui::Sense::hover());
-                    ui.painter()
-                        .circle_filled(dot_rect.center(), 3.5, dot_color);
-                    if self.state.is_error {
-                        ui.colored_label(theme::semantic_err(&style.visuals), &self.state.status);
-                    } else {
-                        ui.label(&self.state.status);
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    if self.state.busy && ui.button(s.btn_cancel).clicked() {
+                        self.request_cancel();
                     }
-                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                        if self.state.busy && ui.button(s.btn_cancel).clicked() {
-                            self.request_cancel();
-                        }
-                        if self.state.busy || self.state.progress > 0.0 {
-                            let bar_resp = theme::slim_progress_bar(
-                                ui,
-                                self.state.progress,
-                                170.0,
-                                accent,
-                                true,
-                            );
-                            if let Some(snap) = self.state.transfer {
-                                let tip =
-                                    format_transfer_tooltip(&snap, self.state.config.language);
-                                bar_resp.on_hover_text(tip);
-                                if self.state.busy {
-                                    if let Some(summary) =
-                                        format_transfer_summary(&snap, self.state.config.language)
-                                    {
-                                        ui.add_space(6.0);
-                                        ui.small(summary);
-                                    }
+                    if self.state.busy || self.state.progress > 0.0 {
+                        let bar_resp =
+                            theme::slim_progress_bar(ui, self.state.progress, 170.0, accent, true);
+                        if let Some(snap) = self.state.transfer {
+                            let tip = format_transfer_tooltip(&snap, self.state.config.language);
+                            bar_resp.on_hover_text(tip);
+                            if self.state.busy {
+                                if let Some(summary) =
+                                    format_transfer_summary(&snap, self.state.config.language)
+                                {
+                                    ui.add_space(6.0);
+                                    ui.small(summary);
                                 }
                             }
                         }
+                    }
+                    ui.with_layout(egui::Layout::left_to_right(egui::Align::Center), |ui| {
+                        let dot_color = if self.state.is_error {
+                            theme::semantic_err(&style.visuals)
+                        } else if self.state.busy {
+                            accent
+                        } else {
+                            style.visuals.weak_text_color()
+                        };
+                        let (dot_rect, _) =
+                            ui.allocate_exact_size(egui::vec2(8.0, 14.0), egui::Sense::hover());
+                        ui.painter()
+                            .circle_filled(dot_rect.center(), 3.5, dot_color);
+                        let status_text = if self.state.is_error {
+                            egui::RichText::new(&self.state.status)
+                                .color(theme::semantic_err(&style.visuals))
+                        } else {
+                            egui::RichText::new(&self.state.status)
+                        };
+                        ui.add(egui::Label::new(status_text).truncate())
+                            .on_hover_text(&self.state.status);
                     });
                 });
             });
+        #[cfg(test)]
+        {
+            self.last_status_bar_width = status_resp.response.rect.width();
+        }
+        let _ = status_resp;
 
         let sidebar_resp = egui::Panel::left("sidebar")
             .resizable(false)
@@ -965,6 +971,7 @@ mod preview_tests {
             last_sidebar_width: 0.0,
             last_central_width: 0.0,
             last_content_width: 0.0,
+            last_status_bar_width: 0.0,
         }
     }
 
@@ -2430,11 +2437,24 @@ mod preview_tests {
                     }
                 }
 
-                // Panel & content containment check (even with populated/expanded states)
-                if app.last_content_width > app.last_central_width - 24.0 {
+                // Panel & content containment check against true viewport budget (even with populated/expanded states)
+                let expected_central = logical_w - 214.0;
+                if app.last_central_width > expected_central + 4.0 {
                     failures.push(format!(
-                        "content overflow on {tab:?} ({lang:?}/{theme_mode:?} @{viewport_w} scale={scale_pct}%): content={:.1} central={:.1}",
-                        app.last_content_width, app.last_central_width
+                        "central panel expanded on {tab:?} ({lang:?}/{theme_mode:?} @{viewport_w} scale={scale_pct}%): central={:.1} > expected={expected_central:.1}",
+                        app.last_central_width
+                    ));
+                }
+                if app.last_content_width > expected_central - 24.0 {
+                    failures.push(format!(
+                        "content overflow on {tab:?} ({lang:?}/{theme_mode:?} @{viewport_w} scale={scale_pct}%): content={:.1} expected_central={expected_central:.1}",
+                        app.last_content_width
+                    ));
+                }
+                if app.last_status_bar_width > logical_w + 2.0 {
+                    failures.push(format!(
+                        "status bar overflow on {tab:?} ({lang:?}/{theme_mode:?} @{viewport_w} scale={scale_pct}%): status_w={:.1} logical_w={logical_w:.1}",
+                        app.last_status_bar_width
                     ));
                 }
 
@@ -2575,6 +2595,70 @@ mod preview_tests {
                         }
                     }
                 }
+                // Verify aligned control columns on Encrypt (Container Size vs Split Volume)
+                // and Settings (Appearance vs Crypto cards), plus uniform inline input heights.
+                if let Some(opt_ctrls) = grouped.get("encrypt_opt_controls") {
+                    if opt_ctrls.len() == 2 {
+                        let a = opt_ctrls[0].rect;
+                        let b = opt_ctrls[1].rect;
+                        if (a.min.x - b.min.x).abs() > 0.5 {
+                            failures.push(format!(
+                                "Encrypt Container/Split ComboBoxes misaligned ({lang:?} @{viewport_w} scale={scale_pct}%): {:.1} vs {:.1}",
+                                a.min.x, b.min.x
+                            ));
+                        }
+                    } else {
+                        failures.push(format!(
+                            "Encrypt expected 2 encrypt_opt_controls, got {} ({lang:?} @{viewport_w} scale={scale_pct}%)",
+                            opt_ctrls.len()
+                        ));
+                    }
+                }
+                if tab == Tab::Settings {
+                    let ctrls = grouped
+                        .get("settings_controls")
+                        .map(Vec::as_slice)
+                        .unwrap_or(&[]);
+                    if ctrls.len() != 9 {
+                        failures.push(format!(
+                            "Settings expected 9 aligned controls, got {} ({lang:?} @{viewport_w} scale={scale_pct}%)",
+                            ctrls.len()
+                        ));
+                    } else {
+                        let base_x = ctrls[0].rect.min.x;
+                        for (idx, m) in ctrls.iter().enumerate() {
+                            if (m.rect.min.x - base_x).abs() > 0.5 {
+                                failures.push(format!(
+                                    "Settings control[{idx}] misaligned ({lang:?} @{viewport_w} scale={scale_pct}%): min_x={:.1} != base={base_x:.1}",
+                                    m.rect.min.x
+                                ));
+                            }
+                            if m.rect.max.x > logical_w - 8.0 {
+                                failures.push(format!(
+                                    "Settings control[{idx}] overflows viewport ({lang:?} @{viewport_w} scale={scale_pct}%): max_x={:.1} > logical_w={logical_w:.1}",
+                                    m.rect.max.x
+                                ));
+                            }
+                        }
+                    }
+                }
+                if let Some(inline_edits) = grouped.get("inline_inputs") {
+                    let expected_h = inline_edits[0].rect.height();
+                    for (idx, m) in inline_edits.iter().enumerate() {
+                        if m.rect.height() < 27.5 || (m.rect.height() - expected_h).abs() > 1.0 {
+                            failures.push(format!(
+                                "{tab:?} inline_input[{idx}] height {:.1} not uniform/control-sized (expected ~{expected_h:.1}, >=28) ({lang:?} @{viewport_w} scale={scale_pct}%)",
+                                m.rect.height()
+                            ));
+                        }
+                        if m.rect.max.x > logical_w - 8.0 {
+                            failures.push(format!(
+                                "{tab:?} inline_input[{idx}] overflows viewport ({lang:?} @{viewport_w} scale={scale_pct}%): max_x={:.1} > logical_w={logical_w:.1}",
+                                m.rect.max.x
+                            ));
+                        }
+                    }
+                }
             }
         }
 
@@ -2583,6 +2667,257 @@ mod preview_tests {
             "form symmetry/layout regressions ({}):\n{}",
             failures.len(),
             failures.into_iter().take(25).collect::<Vec<_>>().join("\n")
+        );
+    }
+
+    #[test]
+    fn narrow_scaled_hidpi_long_inputs_recovery_and_tree_manifest_stay_contained_and_symmetric() {
+        use std::collections::BTreeMap;
+
+        let mut failures = Vec::new();
+        let long_unbreakable_path = PathBuf::from(format!(
+            r"C:\Users\furak\Desktop\{}\archive_2026_final.vault",
+            "VeryLongSingleFolderSegmentWithoutSpaces_0123456789".repeat(4)
+        ));
+        let long_manifest_folder = "VeryLongFolderSegmentWithoutSpaces_0123456789".repeat(3);
+        let long_manifest_path = format!(
+            "{long_manifest_folder}/{}_report_2026.txt",
+            "LongManifestFileWithoutSpaces".repeat(4)
+        );
+
+        let configs: &[(AppLanguage, ThemeMode, f32, u16, f32, bool)] = &[
+            (AppLanguage::Tr, ThemeMode::Dark, 1080.0, 150, 1.0, false),
+            (AppLanguage::En, ThemeMode::Dark, 1080.0, 150, 1.25, true),
+            (AppLanguage::Tr, ThemeMode::Dark, 860.0, 120, 1.0, false),
+            (AppLanguage::Tr, ThemeMode::Dark, 860.0, 150, 1.5, false),
+            (AppLanguage::En, ThemeMode::Light, 860.0, 150, 2.0, true),
+            (AppLanguage::Tr, ThemeMode::Dark, 860.0, 100, 1.25, false),
+        ];
+
+        for (cfg_idx, &(lang, theme_mode, viewport_w, scale_pct, native_dpi, use_recovery)) in
+            configs.iter().enumerate()
+        {
+            let ctx = egui::Context::default();
+            crate::fonts::configure_fonts(&ctx);
+            let mut app = isolated_app();
+            app.state.set_language(lang);
+            app.state.config.theme = theme_mode;
+            app.state.config.ui_scale_percent = scale_pct;
+
+            app.state.encrypt.save_next_to_source = false;
+            app.state.encrypt.output_dir = long_unbreakable_path.display().to_string();
+            app.state.encrypt.password = "A".repeat(220);
+            app.state.encrypt.sources = vec![long_unbreakable_path.clone()];
+            app.state.encrypt.set_hidden_enabled(true);
+            app.state.encrypt.hidden_sources = vec![long_unbreakable_path.clone()];
+            app.state.encrypt.container_preset = crate::state::ContainerSizePreset::Custom;
+            app.state.encrypt.split_preset = crate::state::SplitSizePreset::Custom;
+            app.state.encrypt.keyfile = Some(long_unbreakable_path.clone());
+
+            app.state.decrypt.use_recovery = use_recovery;
+            app.state.decrypt.vaults = vec![long_unbreakable_path.clone()];
+            app.state.decrypt.output_dir = long_unbreakable_path.display().to_string();
+            app.state.decrypt.keyfile = Some(long_unbreakable_path.clone());
+
+            app.state.inspect.use_recovery = use_recovery;
+            app.state.inspect.vault_path = long_unbreakable_path.display().to_string();
+            app.state.inspect.keyfile = Some(long_unbreakable_path.clone());
+            app.state.inspect.set_manifest(
+                long_unbreakable_path.clone(),
+                vec![rpm_core::FileManifestEntry {
+                    path: long_manifest_path.clone(),
+                    size: 4096,
+                    modified_unix: 1_700_000_000,
+                }],
+            );
+            app.state.inspect.view_mode = if cfg_idx % 2 == 0 {
+                crate::explorer::ManifestViewMode::Flat
+            } else {
+                crate::explorer::ManifestViewMode::Tree
+            };
+            app.state.diff.use_recovery_a = use_recovery;
+            app.state.diff.use_recovery_b = !use_recovery;
+            app.state.diff.vault_a_path = long_unbreakable_path.display().to_string();
+            app.state.diff.vault_b_path = long_unbreakable_path.display().to_string();
+            app.state.split_join.force_open_for_test = true;
+            app.state.split_join.split_preset = crate::state::SplitSizePreset::Custom;
+
+            app.state.rekey.vault_path = long_unbreakable_path.display().to_string();
+            app.state.rekey.current_keyfile = Some(long_unbreakable_path.clone());
+            app.state.rekey.keep_same_keyfile = false;
+            app.state.rekey.new_keyfile = Some(long_unbreakable_path.clone());
+
+            // Simulate active busy transfer in status bar
+            app.state.busy = true;
+            app.state.progress = 0.42;
+            app.state.status = app.state.strings().status_enc_running.to_string();
+            app.state.transfer = Some(crate::progress::TransferSnapshot {
+                fraction: 0.42,
+                bytes_done: 42 * 1024 * 1024,
+                bytes_total: 100 * 1024 * 1024,
+                bytes_per_sec: Some(125.0 * 1024.0 * 1024.0),
+                eta: Some(Duration::from_secs(12)),
+                item_index: Some((2, 5)),
+            });
+
+            let zoom = crate::state::ui_scale_zoom_factor(scale_pct);
+            let logical_w = viewport_w / zoom;
+
+            for tab in Tab::ALL {
+                app.state.select_tab(tab);
+                let mut final_metrics = Vec::new();
+                for frame in 0..4 {
+                    let mut raw = egui::RawInput {
+                        screen_rect: Some(egui::Rect::from_min_size(
+                            egui::Pos2::ZERO,
+                            egui::vec2(logical_w, 900.0),
+                        )),
+                        ..Default::default()
+                    };
+                    raw.viewports
+                        .entry(egui::ViewportId::ROOT)
+                        .or_default()
+                        .native_pixels_per_point = Some(native_dpi);
+                    let (mut out, metrics) = theme::capture_form_metrics(|| {
+                        ctx.run_ui(raw, |ui| {
+                            app.render_ui(ui);
+                        })
+                    });
+                    out.textures_delta.clear();
+                    if frame == 3 {
+                        final_metrics = metrics;
+                    }
+                }
+
+                let expected_central = logical_w - 214.0;
+                if app.last_central_width > expected_central + 4.0 {
+                    failures.push(format!(
+                        "CENTRAL EXPANDED on {tab:?} ({lang:?} @{viewport_w} scale={scale_pct}% dpi={native_dpi} rec={use_recovery}): central={:.1} > expected={expected_central:.1} (content={:.1})",
+                        app.last_central_width, app.last_content_width
+                    ));
+                }
+                if app.last_content_width > expected_central - 24.0 {
+                    failures.push(format!(
+                        "OVERFLOW on {tab:?} ({lang:?} @{viewport_w} scale={scale_pct}% dpi={native_dpi} rec={use_recovery}): content={:.1} > max_content={:.1}",
+                        app.last_content_width, expected_central - 24.0
+                    ));
+                }
+                if app.last_status_bar_width > logical_w + 2.0 {
+                    failures.push(format!(
+                        "STATUS BAR OVERFLOW on {tab:?} ({lang:?} @{viewport_w} scale={scale_pct}% dpi={native_dpi}): status_w={:.1} > logical_w={logical_w:.1}",
+                        app.last_status_bar_width
+                    ));
+                }
+
+                let mut grouped: BTreeMap<&'static str, Vec<theme::FormWidgetMetric>> =
+                    BTreeMap::new();
+                for m in final_metrics {
+                    if m.rect.max.x > logical_w - 8.0 {
+                        failures.push(format!(
+                            "WIDGET OVERFLOW on {tab:?}/{} ({lang:?} @{viewport_w} scale={scale_pct}% dpi={native_dpi}): max_x={:.1} > logical_w={logical_w:.1}",
+                            m.group, m.rect.max.x
+                        ));
+                    }
+                    grouped.entry(m.group).or_default().push(m);
+                }
+
+                // Every form group must remain symmetric even when stacked on narrow/scaled viewports
+                for group in [
+                    "encrypt_creds",
+                    "encrypt_hidden_creds",
+                    "decrypt_creds",
+                    "inspect_top",
+                    "inspect_extract",
+                    "diff_vault_a",
+                    "diff_vault_b",
+                    "inspect_split_join",
+                    "rekey_form",
+                ] {
+                    if let Some(items) = grouped.get(group) {
+                        let inputs: Vec<egui::Rect> = items
+                            .iter()
+                            .filter(|m| !m.is_button)
+                            .map(|m| m.rect)
+                            .collect();
+                        let buttons: Vec<egui::Rect> = items
+                            .iter()
+                            .filter(|m| m.is_button)
+                            .map(|m| m.rect)
+                            .collect();
+                        if let Some(&base_in) = inputs.first() {
+                            for (idx, r) in inputs.iter().enumerate() {
+                                if (r.min.x - base_in.min.x).abs() > 0.5
+                                    || (r.width() - base_in.width()).abs() > 0.5
+                                    || (r.height() - base_in.height()).abs() > 0.5
+                                {
+                                    failures.push(format!(
+                                        "{tab:?}/{group} input[{idx}] asymmetric ({lang:?} @{viewport_w} scale={scale_pct}%): {r:?} vs {base_in:?}"
+                                    ));
+                                }
+                            }
+                            if let Some(&base_btn) = buttons.first() {
+                                for (idx, b) in buttons.iter().enumerate() {
+                                    if (b.min.x - base_btn.min.x).abs() > 0.5
+                                        || (b.width() - base_btn.width()).abs() > 0.5
+                                        || (b.height() - base_in.height()).abs() > 0.5
+                                    {
+                                        failures.push(format!(
+                                            "{tab:?}/{group} button[{idx}] asymmetric ({lang:?} @{viewport_w} scale={scale_pct}%): {b:?} vs {base_btn:?}"
+                                        ));
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+
+            // Toggle use_recovery back to false across Inspect/Decrypt/Diff and verify recovery->password
+            // return transition restores symmetric password + action button layout cleanly.
+            if use_recovery {
+                app.state.inspect.use_recovery = false;
+                app.state.decrypt.use_recovery = false;
+                app.state.diff.use_recovery_a = false;
+                app.state.diff.use_recovery_b = false;
+                app.state.select_tab(Tab::Inspect);
+                let mut raw = egui::RawInput {
+                    screen_rect: Some(egui::Rect::from_min_size(
+                        egui::Pos2::ZERO,
+                        egui::vec2(logical_w, 900.0),
+                    )),
+                    ..Default::default()
+                };
+                raw.viewports
+                    .entry(egui::ViewportId::ROOT)
+                    .or_default()
+                    .native_pixels_per_point = Some(native_dpi);
+                let (mut out, metrics) = theme::capture_form_metrics(|| {
+                    ctx.run_ui(raw, |ui| {
+                        app.render_ui(ui);
+                    })
+                });
+                out.textures_delta.clear();
+                let top_inputs: Vec<egui::Rect> = metrics
+                    .iter()
+                    .filter(|m| m.group == "inspect_top" && !m.is_button)
+                    .map(|m| m.rect)
+                    .collect();
+                if top_inputs.len() != 2
+                    || (top_inputs[0].min.x - top_inputs[1].min.x).abs() > 0.5
+                    || (top_inputs[0].width() - top_inputs[1].width()).abs() > 0.5
+                {
+                    failures.push(format!(
+                        "Inspect recovery->password toggle broke symmetry ({lang:?} @{viewport_w} scale={scale_pct}%): {top_inputs:?}"
+                    ));
+                }
+            }
+        }
+
+        assert!(
+            failures.is_empty(),
+            "narrow/scaled/long-input layout failures ({}):\n{}",
+            failures.len(),
+            failures.into_iter().take(40).collect::<Vec<_>>().join("\n")
         );
     }
 }

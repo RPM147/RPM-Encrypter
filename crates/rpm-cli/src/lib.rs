@@ -110,7 +110,7 @@ pub enum Commands {
         vaults: Vec<PathBuf>,
         #[arg(short, long)]
         output_dir: Option<PathBuf>,
-        #[arg(long)]
+        #[arg(long, conflicts_with_all = ["recovery", "recovery_stdin"])]
         keyfile: Option<PathBuf>,
         /// Extract only matching archive paths or folder prefixes (repeatable).
         #[arg(long = "only", value_name = "PATH")]
@@ -135,7 +135,7 @@ pub enum Commands {
         integrity_only: bool,
         #[arg(long)]
         json: bool,
-        #[arg(long)]
+        #[arg(long, conflicts_with_all = ["recovery", "recovery_stdin"])]
         keyfile: Option<PathBuf>,
         #[arg(long, conflicts_with_all = ["recovery", "recovery_stdin"])]
         password_stdin: bool,
@@ -869,11 +869,15 @@ where
                 }
             }
 
-            let keyfile_hash = match load_keyfile(keyfile.as_deref()) {
-                Ok(k) => k,
-                Err(e) => {
-                    let _ = writeln!(stderr, "Error: {e}");
-                    return 1;
+            let keyfile_hash = if recovery || recovery_stdin {
+                None
+            } else {
+                match load_keyfile(keyfile.as_deref()) {
+                    Ok(k) => k,
+                    Err(e) => {
+                        let _ = writeln!(stderr, "Error: {e}");
+                        return 1;
+                    }
                 }
             };
 
@@ -1053,11 +1057,15 @@ where
             };
             let split_parts = reader.is_split().then_some(reader.part_count());
 
-            let keyfile_hash = match load_keyfile(keyfile.as_deref()) {
-                Ok(k) => k,
-                Err(e) => {
-                    let _ = writeln!(stderr, "Error: {e}");
-                    return 1;
+            let keyfile_hash = if recovery || recovery_stdin {
+                None
+            } else {
+                match load_keyfile(keyfile.as_deref()) {
+                    Ok(k) => k,
+                    Err(e) => {
+                        let _ = writeln!(stderr, "Error: {e}");
+                        return 1;
+                    }
                 }
             };
 

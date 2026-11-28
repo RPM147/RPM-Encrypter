@@ -124,16 +124,23 @@ fn compute_page_first_lines(text: &str, pages: &[(usize, usize)]) -> Vec<usize> 
 }
 
 fn push_folded_char(ch: char, out: &mut String, push_byte: &mut impl FnMut()) {
-    if ch == 'İ' {
-        out.push('i');
-        push_byte();
-    } else {
-        for lc in ch.to_lowercase() {
-            let mut buf = [0u8; 4];
-            let encoded = lc.encode_utf8(&mut buf);
-            out.push_str(encoded);
-            for _ in 0..encoded.len() {
-                push_byte();
+    match ch {
+        'İ' | 'ı' => {
+            out.push('i');
+            push_byte();
+        }
+        '\u{0307}' => {}
+        _ => {
+            for lc in ch.to_lowercase() {
+                if lc == '\u{0307}' {
+                    continue;
+                }
+                let mut buf = [0u8; 4];
+                let encoded = lc.encode_utf8(&mut buf);
+                out.push_str(encoded);
+                for _ in 0..encoded.len() {
+                    push_byte();
+                }
             }
         }
     }
@@ -703,11 +710,16 @@ impl PreviewState {
                 ui.add_space(4.0);
                 match &mut self.content {
                     Content::Text(tp) => {
+                        let search_row_h = crate::theme::form_control_height(ui);
                         ui.horizontal_wrapped(|ui| {
+                            let search_w = ui.available_width().clamp(80.0, 210.0);
                             let search_resp = ui.add(
-                                egui::TextEdit::singleline(&mut tp.search_query)
-                                    .hint_text(s.preview_search_hint)
-                                    .desired_width(210.0),
+                                crate::theme::styled_singleline_edit(
+                                    &mut tp.search_query,
+                                    search_w,
+                                    search_row_h,
+                                )
+                                .hint_text(s.preview_search_hint),
                             );
                             if focus_search {
                                 search_resp.request_focus();

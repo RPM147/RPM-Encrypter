@@ -413,6 +413,8 @@ pub const FORM_COL_GAP: f32 = 12.0;
 pub const FORM_ACTION_BTN_WIDTH: f32 = 96.0;
 /// Standard maximum width for single-line form input fields.
 pub const FORM_MAX_FIELD_WIDTH: f32 = 440.0;
+/// Minimum inline single-line input width before a form group cleanly stacks labels above controls.
+pub const FORM_MIN_INLINE_FIELD_WIDTH: f32 = 90.0;
 
 #[cfg(test)]
 #[derive(Clone, Debug)]
@@ -437,7 +439,7 @@ pub fn capture_form_metrics<R>(f: impl FnOnce() -> R) -> (R, Vec<FormWidgetMetri
 }
 
 #[cfg(test)]
-fn record_form_metric(group: &'static str, is_button: bool, rect: egui::Rect) {
+pub(crate) fn record_form_metric(group: &'static str, is_button: bool, rect: egui::Rect) {
     FORM_METRICS.with(|slot| {
         if let Some(ref mut vec) = *slot.borrow_mut() {
             vec.push(FormWidgetMetric {
@@ -481,11 +483,115 @@ pub fn form_field_width(avail_w: f32, label_w: f32, max_field_w: f32, item_spaci
     } else {
         item_spacing_x + FORM_ACTION_BTN_WIDTH
     };
-    let available = (avail_w - reserved).floor().max(0.0);
-    if available <= 60.0 {
-        available.max(48.0)
-    } else {
-        available.min(max_field_w)
+    let available = (avail_w - reserved).floor().max(24.0);
+    available.min(max_field_w)
+}
+
+/// Adaptive form geometry that keeps every row in a form group aligned on identical left/right
+/// edges at normal widths and stacks labels cleanly above controls on narrow/scaled viewports so
+/// inputs never overflow or collapse below a usable width.
+#[derive(Clone, Copy, Debug)]
+pub struct FormLayout {
+    pub label_w: f32,
+    pub field_w: f32,
+    pub row_h: f32,
+    pub stacked: bool,
+}
+
+impl FormLayout {
+    /// Compute uniform geometry for a group of text-input rows paired with a trailing action button.
+    pub fn with_action_button(
+        ui: &egui::Ui,
+        avail_w: f32,
+        labels: &[&str],
+        min_label_w: f32,
+        max_field_w: f32,
+    ) -> Self {
+        let row_h = form_control_height(ui);
+        let label_w = form_label_width(ui, labels, min_label_w);
+        let spacing_x = ui.spacing().item_spacing.x;
+        let inline_avail =
+            (avail_w - (label_w + FORM_COL_GAP + spacing_x + FORM_ACTION_BTN_WIDTH)).floor();
+        if inline_avail >= FORM_MIN_INLINE_FIELD_WIDTH {
+            Self {
+                label_w,
+                field_w: inline_avail.min(max_field_w),
+                row_h,
+                stacked: false,
+            }
+        } else {
+            let stacked_field = (avail_w - (spacing_x + FORM_ACTION_BTN_WIDTH))
+                .floor()
+                .max(24.0)
+                .min(max_field_w);
+            Self {
+                label_w,
+                field_w: stacked_field,
+                row_h,
+                stacked: true,
+            }
+        }
+    }
+
+    /// Compute uniform geometry for a group of labeled control rows (e.g. ComboBox/Slider/Radio)
+    /// without a fixed-width trailing action button.
+    pub fn for_controls(
+        ui: &egui::Ui,
+        avail_w: f32,
+        labels: &[&str],
+        min_label_w: f32,
+        min_control_w: f32,
+    ) -> Self {
+        let row_h = form_control_height(ui);
+        let label_w = form_label_width(ui, labels, min_label_w);
+        let inline_avail = (avail_w - (label_w + FORM_COL_GAP)).floor();
+        if inline_avail >= min_control_w {
+            Self {
+                label_w,
+                field_w: inline_avail,
+                row_h,
+                stacked: false,
+            }
+        } else {
+            Self {
+                label_w,
+                field_w: avail_w.floor().max(80.0),
+                row_h,
+                stacked: true,
+            }
+        }
+    }
+
+    /// Render a single labeled row using this group's inline or stacked geometry.
+    pub fn row<R>(
+        self,
+        ui: &mut egui::Ui,
+        label: &str,
+        add_control: impl FnOnce(&mut egui::Ui) -> R,
+    ) -> R {
+        self.row_with_height(ui, label, self.row_h, add_control)
+    }
+
+    /// Render a single labeled row with an explicit row height (e.g. `18.0` for strength meter).
+    pub fn row_with_height<R>(
+        self,
+        ui: &mut egui::Ui,
+        label: &str,
+        row_h: f32,
+        add_control: impl FnOnce(&mut egui::Ui) -> R,
+    ) -> R {
+        if !self.stacked {
+            form_row(ui, label, self.label_w, row_h, add_control)
+        } else {
+            ui.vertical(|ui| {
+                ui.spacing_mut().item_spacing.y = 3.0;
+                ui.weak(label);
+                let out = ui.horizontal(|ui| add_control(ui)).inner;
+                ui.add_space(2.0);
+                out
+            })
+            .inner
+        }
     }
 }
 
@@ -516,6 +622,18 @@ pub fn form_row<R>(
     .inner
 }
 
+/// Single-line inline text input styled to match standard form control height and vertical centering.
+pub fn styled_singleline_edit<'a>(
+    text: &'a mut String,
+    width: f32,
+    row_h: f32,
+) -> egui::TextEdit<'a> {
+    egui::TextEdit::singleline(text)
+        .desired_width(width)
+        .min_size(egui::vec2(width, row_h))
+        .align(egui::Align2::LEFT_CENTER)
+}
+
 /// Single-line form text input sized to exact `(field_w, row_h)` and vertically centered.
 pub fn form_text_edit(
     ui: &mut egui::Ui,
@@ -525,13 +643,7 @@ pub fn form_text_edit(
     row_h: f32,
     password: bool,
 ) -> egui::Response {
-    let resp = ui.add(
-        egui::TextEdit::singleline(text)
-            .password(password)
-            .desired_width(field_w)
-            .min_size(egui::vec2(field_w, row_h))
-            .align(egui::Align2::LEFT_CENTER),
-    );
+    let resp = ui.add(styled_singleline_edit(text, field_w, row_h).password(password));
     #[cfg(test)]
     record_form_metric(_group, false, resp.rect);
     resp
@@ -548,4 +660,50 @@ pub fn form_action_button(
     #[cfg(test)]
     record_form_metric(_group, true, resp.rect);
     resp
+}
+
+/// Compact, overflow-safe optional keyfile selector row with truncated hover-tooltip display.
+pub fn keyfile_row(
+    ui: &mut egui::Ui,
+    label: &str,
+    weak_label: bool,
+    select_label: &str,
+    clear_label: &str,
+    keyfile: &mut Option<std::path::PathBuf>,
+) {
+    if let Some(kf_display) = keyfile.as_ref().map(|p| p.display().to_string()) {
+        let mut clear_clicked = false;
+        ui.horizontal_wrapped(|ui| {
+            if weak_label {
+                ui.weak(label);
+            } else {
+                ui.label(label);
+            }
+        });
+        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+            if ui.small_button(clear_label).clicked() {
+                clear_clicked = true;
+            }
+            ui.with_layout(egui::Layout::left_to_right(egui::Align::Center), |ui| {
+                ui.add(egui::Label::new(&kf_display).truncate())
+                    .on_hover_text(&kf_display);
+            });
+        });
+        if clear_clicked {
+            *keyfile = None;
+        }
+    } else {
+        ui.horizontal_wrapped(|ui| {
+            if weak_label {
+                ui.weak(label);
+            } else {
+                ui.label(label);
+            }
+            if ui.button(select_label).clicked() {
+                if let Some(kf) = rfd::FileDialog::new().pick_file() {
+                    *keyfile = Some(kf);
+                }
+            }
+        });
+    }
 }

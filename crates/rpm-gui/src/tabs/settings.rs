@@ -49,16 +49,28 @@ pub fn ui(ui: &mut egui::Ui, ctx: &egui::Context, state: &mut AppState) {
     let s = state.strings();
     theme::page_header(ui, s.set_heading, None);
 
+    // Compute a single shared form layout across Appearance and Crypto cards so both sections
+    // align on the same vertical axis and gracefully stack on narrow/scaled viewports.
+    let card_inner_w = (ui.available_width() - 28.0).floor().max(0.0);
+    let settings_labels = [
+        s.lbl_theme,
+        s.lbl_language,
+        s.lbl_ui_scale,
+        s.lbl_idle_clear,
+        s.lbl_argon_mem,
+        s.lbl_argon_iterations,
+        s.lbl_argon_parallelism,
+        s.lbl_pipeline_threads,
+        s.lbl_wipe_passes,
+    ];
+    let form = theme::FormLayout::for_controls(ui, card_inner_w, &settings_labels, 180.0, 210.0);
+
     theme::section_card(ui, |ui| {
         theme::section_title(ui, s.set_section_appearance);
 
-        egui::Grid::new("set_appearance_grid")
-            .num_columns(2)
-            .spacing([14.0, 8.0])
-            .min_col_width(180.0)
-            .show(ui, |ui| {
-                ui.label(s.lbl_theme);
-                ui.horizontal(|ui| {
+        form.row(ui, s.lbl_theme, |ui| {
+            let resp = ui
+                .horizontal_wrapped(|ui| {
                     if ui
                         .radio_value(&mut state.config.theme, ThemeMode::Dark, s.theme_dark)
                         .clicked()
@@ -68,11 +80,16 @@ pub fn ui(ui: &mut egui::Ui, ctx: &egui::Context, state: &mut AppState) {
                     {
                         state.apply_theme_visuals(ctx);
                     }
-                });
-                ui.end_row();
+                })
+                .response;
+            #[cfg(test)]
+            theme::record_form_metric("settings_controls", false, resp.rect);
+            let _ = resp;
+        });
 
-                ui.label(s.lbl_language);
-                ui.horizontal(|ui| {
+        form.row(ui, s.lbl_language, |ui| {
+            let resp = ui
+                .horizontal_wrapped(|ui| {
                     let mut selected_lang = state.config.language;
                     let mut lang_changed = false;
                     lang_changed |= ui
@@ -84,12 +101,17 @@ pub fn ui(ui: &mut egui::Ui, ctx: &egui::Context, state: &mut AppState) {
                     if lang_changed {
                         state.set_language(selected_lang);
                     }
-                });
-                ui.end_row();
+                })
+                .response;
+            #[cfg(test)]
+            theme::record_form_metric("settings_controls", false, resp.rect);
+            let _ = resp;
+        });
 
-                let s = state.strings();
-                ui.label(s.lbl_ui_scale);
-                ui.horizontal_wrapped(|ui| {
+        let s = state.strings();
+        form.row(ui, s.lbl_ui_scale, |ui| {
+            let resp = ui
+                .horizontal_wrapped(|ui| {
                     let mut selected_scale = state.config.ui_scale_percent;
                     let mut scale_changed = false;
                     for pct in UI_SCALE_PRESETS {
@@ -106,22 +128,29 @@ pub fn ui(ui: &mut egui::Ui, ctx: &egui::Context, state: &mut AppState) {
                     if scale_changed {
                         state.set_ui_scale_percent(selected_scale, ctx);
                     }
-                });
-                ui.end_row();
+                })
+                .response;
+            #[cfg(test)]
+            theme::record_form_metric("settings_controls", false, resp.rect);
+            let _ = resp;
+        });
 
-                ui.label(s.lbl_idle_clear);
-                let selected_lbl =
-                    idle_clear_label(state.config.idle_clear_minutes, s, state.config.language);
-                egui::ComboBox::from_id_salt("set_idle_clear_minutes")
-                    .selected_text(selected_lbl)
-                    .show_ui(ui, |ui| {
-                        for mins in IDLE_CLEAR_PRESET_MINUTES {
-                            let lbl = idle_clear_label(mins, s, state.config.language);
-                            ui.selectable_value(&mut state.config.idle_clear_minutes, mins, lbl);
-                        }
-                    });
-                ui.end_row();
-            });
+        form.row(ui, s.lbl_idle_clear, |ui| {
+            let selected_lbl =
+                idle_clear_label(state.config.idle_clear_minutes, s, state.config.language);
+            let resp = egui::ComboBox::from_id_salt("set_idle_clear_minutes")
+                .selected_text(selected_lbl)
+                .show_ui(ui, |ui| {
+                    for mins in IDLE_CLEAR_PRESET_MINUTES {
+                        let lbl = idle_clear_label(mins, s, state.config.language);
+                        ui.selectable_value(&mut state.config.idle_clear_minutes, mins, lbl);
+                    }
+                })
+                .response;
+            #[cfg(test)]
+            theme::record_form_metric("settings_controls", false, resp.rect);
+            let _ = resp;
+        });
 
         let s = state.strings();
         ui.add_space(4.0);
@@ -136,51 +165,62 @@ pub fn ui(ui: &mut egui::Ui, ctx: &egui::Context, state: &mut AppState) {
         let mut argon_iters = state.config.argon_iterations;
         let mut argon_par = state.config.argon_parallelism;
 
-        egui::Grid::new("set_crypto_grid")
-            .num_columns(2)
-            .spacing([14.0, 8.0])
-            .min_col_width(180.0)
-            .show(ui, |ui| {
-                ui.label(s.lbl_argon_mem);
-                egui::ComboBox::from_id_salt("argon_mem")
-                    .selected_text(format!("{} MiB", argon_mem / 1024))
-                    .show_ui(ui, |ui| {
-                        for (kib, label) in [
-                            (16_384, s.argon_16),
-                            (65_536, s.argon_64),
-                            (131_072, s.argon_128),
-                            (262_144, s.argon_256),
-                        ] {
-                            ui.selectable_value(&mut argon_mem, kib, label);
-                        }
-                    });
-                ui.end_row();
+        form.row(ui, s.lbl_argon_mem, |ui| {
+            let resp = egui::ComboBox::from_id_salt("argon_mem")
+                .selected_text(format!("{} MiB", argon_mem / 1024))
+                .show_ui(ui, |ui| {
+                    for (kib, label) in [
+                        (16_384, s.argon_16),
+                        (65_536, s.argon_64),
+                        (131_072, s.argon_128),
+                        (262_144, s.argon_256),
+                    ] {
+                        ui.selectable_value(&mut argon_mem, kib, label);
+                    }
+                })
+                .response;
+            #[cfg(test)]
+            theme::record_form_metric("settings_controls", false, resp.rect);
+            let _ = resp;
+        });
 
-                ui.label(s.lbl_argon_iterations);
-                ui.add(egui::Slider::new(&mut argon_iters, ARGON_ITERATIONS_RANGE));
-                ui.end_row();
+        form.row(ui, s.lbl_argon_iterations, |ui| {
+            let resp = ui.add(egui::Slider::new(&mut argon_iters, ARGON_ITERATIONS_RANGE));
+            #[cfg(test)]
+            theme::record_form_metric("settings_controls", false, resp.rect);
+            let _ = resp;
+        });
 
-                ui.label(s.lbl_argon_parallelism);
-                ui.add(egui::Slider::new(&mut argon_par, ARGON_PARALLELISM_RANGE));
-                ui.end_row();
+        form.row(ui, s.lbl_argon_parallelism, |ui| {
+            let resp = ui.add(egui::Slider::new(&mut argon_par, ARGON_PARALLELISM_RANGE));
+            #[cfg(test)]
+            theme::record_form_metric("settings_controls", false, resp.rect);
+            let _ = resp;
+        });
 
-                ui.label(s.lbl_pipeline_threads);
-                let selected_lbl =
-                    pipeline_threads_label(state.config.pipeline_threads, s, state.config.language);
-                egui::ComboBox::from_id_salt("set_pipeline_threads")
-                    .selected_text(selected_lbl)
-                    .show_ui(ui, |ui| {
-                        for threads in PIPELINE_THREADS_PRESETS {
-                            let lbl = pipeline_threads_label(threads, s, state.config.language);
-                            ui.selectable_value(&mut state.config.pipeline_threads, threads, lbl);
-                        }
-                    });
-                ui.end_row();
+        form.row(ui, s.lbl_pipeline_threads, |ui| {
+            let selected_lbl =
+                pipeline_threads_label(state.config.pipeline_threads, s, state.config.language);
+            let resp = egui::ComboBox::from_id_salt("set_pipeline_threads")
+                .selected_text(selected_lbl)
+                .show_ui(ui, |ui| {
+                    for threads in PIPELINE_THREADS_PRESETS {
+                        let lbl = pipeline_threads_label(threads, s, state.config.language);
+                        ui.selectable_value(&mut state.config.pipeline_threads, threads, lbl);
+                    }
+                })
+                .response;
+            #[cfg(test)]
+            theme::record_form_metric("settings_controls", false, resp.rect);
+            let _ = resp;
+        });
 
-                ui.label(s.lbl_wipe_passes);
-                ui.add(egui::Slider::new(&mut state.config.wipe_passes, 1..=5));
-                ui.end_row();
-            });
+        form.row(ui, s.lbl_wipe_passes, |ui| {
+            let resp = ui.add(egui::Slider::new(&mut state.config.wipe_passes, 1..=5));
+            #[cfg(test)]
+            theme::record_form_metric("settings_controls", false, resp.rect);
+            let _ = resp;
+        });
 
         if argon_mem != state.config.argon_memory_kib
             || argon_iters != state.config.argon_iterations
@@ -229,7 +269,7 @@ pub fn ui(ui: &mut egui::Ui, ctx: &egui::Context, state: &mut AppState) {
             };
             ui.label(status_str);
             ui.add_space(4.0);
-            ui.horizontal(|ui| {
+            ui.horizontal_wrapped(|ui| {
                 if ui.button(s.btn_install_shell).clicked() {
                     state.show_shell_install_modal = true;
                 }

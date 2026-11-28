@@ -1484,16 +1484,20 @@ pub(crate) fn spawn_decrypt_scoped(
             );
             return;
         }
-        let keyfile_hash = match load_optional_keyfile(keyfile.as_deref()) {
-            Ok(k) => k,
-            Err(e) => {
-                send_scoped(
-                    &tx,
-                    &ctx,
-                    scope,
-                    WorkerUpdate::Error(keyfile_error_msg(&e, lang)),
-                );
-                return;
+        let keyfile_hash = if use_recovery {
+            None
+        } else {
+            match load_optional_keyfile(keyfile.as_deref()) {
+                Ok(k) => k,
+                Err(e) => {
+                    send_scoped(
+                        &tx,
+                        &ctx,
+                        scope,
+                        WorkerUpdate::Error(keyfile_error_msg(&e, lang)),
+                    );
+                    return;
+                }
             }
         };
 
@@ -1771,16 +1775,20 @@ pub(crate) fn spawn_inspect_scoped(
             );
             return;
         }
-        let keyfile_hash = match load_optional_keyfile(keyfile.as_deref()) {
-            Ok(k) => k,
-            Err(e) => {
-                send_scoped(
-                    &tx,
-                    &ctx,
-                    scope,
-                    WorkerUpdate::Error(keyfile_error_msg(&e, lang)),
-                );
-                return;
+        let keyfile_hash = if use_recovery {
+            None
+        } else {
+            match load_optional_keyfile(keyfile.as_deref()) {
+                Ok(k) => k,
+                Err(e) => {
+                    send_scoped(
+                        &tx,
+                        &ctx,
+                        scope,
+                        WorkerUpdate::Error(keyfile_error_msg(&e, lang)),
+                    );
+                    return;
+                }
             }
         };
         let recovery_key = if use_recovery {
@@ -2150,16 +2158,20 @@ pub(crate) fn spawn_selective_extract_scoped(
             );
             return;
         }
-        let keyfile_hash = match load_optional_keyfile(keyfile.as_deref()) {
-            Ok(k) => k,
-            Err(e) => {
-                send_scoped(
-                    &tx,
-                    &ctx,
-                    scope,
-                    WorkerUpdate::Error(keyfile_error_msg(&e, lang)),
-                );
-                return;
+        let keyfile_hash = if use_recovery {
+            None
+        } else {
+            match load_optional_keyfile(keyfile.as_deref()) {
+                Ok(k) => k,
+                Err(e) => {
+                    send_scoped(
+                        &tx,
+                        &ctx,
+                        scope,
+                        WorkerUpdate::Error(keyfile_error_msg(&e, lang)),
+                    );
+                    return;
+                }
             }
         };
         let recovery_key = if use_recovery {

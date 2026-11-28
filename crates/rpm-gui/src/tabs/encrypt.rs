@@ -6,7 +6,7 @@ use std::sync::{mpsc, Arc};
 
 use eframe::egui;
 use rpm_core::{entropy_to_mnemonic, generate_recovery_entropy};
-use rpm_storage::config::AppLanguage;
+use rpm_storage::config::{normalize_profile_name_key, AppLanguage};
 use rpm_storage::{
     check_compartment_sources, check_wipe_targets, suggested_recovery_sheet_filename,
     write_recovery_sheet_html, RecoverySheetInfo, StorageError, MAX_SPLIT_PARTS,
@@ -240,6 +240,7 @@ fn format_scan_summary(
 
 fn render_profile_card(ui: &mut egui::Ui, state: &mut AppState, s: &'static Strings) {
     theme::section_card(ui, |ui| {
+        let row_h = theme::form_control_height(ui);
         ui.horizontal_wrapped(|ui| {
             ui.label(s.lbl_profile);
             let selected_text = state
@@ -262,11 +263,12 @@ fn render_profile_card(ui: &mut egui::Ui, state: &mut AppState, s: &'static Stri
                     if !state.config.encrypt_profiles.is_empty() {
                         ui.separator();
                         for prof in &state.config.encrypt_profiles {
+                            let prof_key = normalize_profile_name_key(&prof.name);
                             let is_selected = state
                                 .encrypt
                                 .selected_profile_name
                                 .as_deref()
-                                .is_some_and(|n| n.to_lowercase() == prof.name.to_lowercase());
+                                .is_some_and(|n| normalize_profile_name_key(n) == prof_key);
                             if ui.selectable_label(is_selected, &prof.name).clicked() {
                                 apply_profile = Some(prof.clone());
                             }
@@ -277,12 +279,19 @@ fn render_profile_card(ui: &mut egui::Ui, state: &mut AppState, s: &'static Stri
                 state.apply_encrypt_profile(&prof);
             }
 
-            ui.add(
-                egui::TextEdit::singleline(&mut state.encrypt.profile_name_input)
-                    .hint_text(s.profile_name_hint)
-                    .desired_width(160.0),
+            let name_w = ui.available_width().clamp(80.0, 160.0);
+            let name_resp = ui.add(
+                theme::styled_singleline_edit(&mut state.encrypt.profile_name_input, name_w, row_h)
+                    .hint_text(s.profile_name_hint),
             );
-            if ui.button(s.btn_save_profile).clicked() {
+            #[cfg(test)]
+            theme::record_form_metric("inline_inputs", false, name_resp.rect);
+            let _ = name_resp;
+
+            if ui
+                .add(egui::Button::new(s.btn_save_profile).min_size(egui::vec2(0.0, row_h)))
+                .clicked()
+            {
                 let name = state.encrypt.profile_name_input.clone();
                 let _ = state.save_current_encrypt_profile(&name);
             }
@@ -292,14 +301,18 @@ fn render_profile_card(ui: &mut egui::Ui, state: &mut AppState, s: &'static Stri
                     .selected_profile_name
                     .as_deref()
                     .is_some_and(|sel| {
-                        let sel_lower = sel.to_lowercase();
+                        let sel_key = normalize_profile_name_key(sel);
                         state
                             .config
                             .encrypt_profiles
                             .iter()
-                            .any(|p| p.name.to_lowercase() == sel_lower)
+                            .any(|p| normalize_profile_name_key(&p.name) == sel_key)
                     });
-            if selected_is_user && ui.button(s.btn_delete_profile).clicked() {
+            if selected_is_user
+                && ui
+                    .add(egui::Button::new(s.btn_delete_profile).min_size(egui::vec2(0.0, row_h)))
+                    .clicked()
+            {
                 if let Some(name) = state.encrypt.selected_profile_name.clone() {
                     state.delete_encrypt_profile(&name);
                 }
@@ -545,9 +558,9 @@ fn render_sources_and_credentials(ui: &mut egui::Ui, state: &mut AppState, s: &'
 
     ui.add_space(12.0);
     theme::section_card(ui, |ui| {
-        let row_h = theme::form_control_height(ui);
-        let label_w = theme::form_label_width(
+        let form = theme::FormLayout::with_action_button(
             ui,
+            ui.available_width(),
             &[
                 s.lbl_password,
                 s.lbl_strength,
@@ -555,23 +568,18 @@ fn render_sources_and_credentials(ui: &mut egui::Ui, state: &mut AppState, s: &'
                 s.lbl_output_dir,
             ],
             105.0,
-        );
-        let field_w = theme::form_field_width(
-            ui.available_width(),
-            label_w,
             theme::FORM_MAX_FIELD_WIDTH,
-            ui.spacing().item_spacing.x,
         );
 
         let (label, frac, color) =
             strength_label_and_color_for(&state.encrypt.password, state.config.language);
-        theme::form_row(ui, s.lbl_password, label_w, row_h, |ui| {
+        form.row(ui, s.lbl_password, |ui| {
             theme::form_text_edit(
                 ui,
                 "encrypt_creds",
                 &mut state.encrypt.password,
-                field_w,
-                row_h,
+                form.field_w,
+                form.row_h,
                 !state.encrypt.show_password,
             );
             let toggle_lbl = if state.encrypt.show_password {
@@ -579,40 +587,35 @@ fn render_sources_and_credentials(ui: &mut egui::Ui, state: &mut AppState, s: &'
             } else {
                 s.btn_show
             };
-            if theme::form_action_button(ui, "encrypt_creds", toggle_lbl, row_h).clicked() {
+            if theme::form_action_button(ui, "encrypt_creds", toggle_lbl, form.row_h).clicked() {
                 state.encrypt.show_password = !state.encrypt.show_password;
             }
         });
 
-        theme::form_row(ui, s.lbl_strength, label_w, 18.0, |ui| {
+        form.row_with_height(ui, s.lbl_strength, 18.0, |ui| {
             theme::strength_meter(ui, frac, color, label);
         });
 
-        theme::form_row(ui, s.lbl_confirm, label_w, row_h, |ui| {
+        form.row(ui, s.lbl_confirm, |ui| {
             theme::form_text_edit(
                 ui,
                 "encrypt_creds",
                 &mut state.encrypt.confirm_password,
-                field_w,
-                row_h,
+                form.field_w,
+                form.row_h,
                 !state.encrypt.show_password,
             );
         });
 
         ui.add_space(6.0);
-        ui.horizontal_wrapped(|ui| {
-            ui.label(s.lbl_keyfile_opt);
-            if let Some(ref kf) = state.encrypt.keyfile {
-                ui.label(kf.display().to_string());
-                if ui.small_button(s.btn_clear).clicked() {
-                    state.encrypt.keyfile = None;
-                }
-            } else if ui.button(s.btn_select_keyfile).clicked() {
-                if let Some(kf) = rfd::FileDialog::new().pick_file() {
-                    state.encrypt.keyfile = Some(kf);
-                }
-            }
-        });
+        theme::keyfile_row(
+            ui,
+            s.lbl_keyfile_opt,
+            false,
+            s.btn_select_keyfile,
+            s.btn_clear,
+            &mut state.encrypt.keyfile,
+        );
 
         ui.add_space(6.0);
         ui.separator();
@@ -624,16 +627,18 @@ fn render_sources_and_credentials(ui: &mut egui::Ui, state: &mut AppState, s: &'
         );
         if !state.encrypt.save_next_to_source {
             ui.add_space(4.0);
-            theme::form_row(ui, s.lbl_output_dir, label_w, row_h, |ui| {
+            form.row(ui, s.lbl_output_dir, |ui| {
                 theme::form_text_edit(
                     ui,
                     "encrypt_creds",
                     &mut state.encrypt.output_dir,
-                    field_w,
-                    row_h,
+                    form.field_w,
+                    form.row_h,
                     false,
                 );
-                if theme::form_action_button(ui, "encrypt_creds", s.btn_browse, row_h).clicked() {
+                if theme::form_action_button(ui, "encrypt_creds", s.btn_browse, form.row_h)
+                    .clicked()
+                {
                     if let Some(dir) = rfd::FileDialog::new().pick_folder() {
                         state.encrypt.output_dir = dir.display().to_string();
                     }
@@ -687,51 +692,75 @@ fn render_protection_and_actions(ui: &mut egui::Ui, state: &mut AppState, s: &'s
         ui.separator();
         ui.add_space(6.0);
 
-        ui.horizontal_wrapped(|ui| {
-            ui.label(s.lbl_container_size);
-            egui::ComboBox::from_id_salt("enc_container_preset")
-                .selected_text(state.encrypt.container_preset.localized_label(s))
-                .show_ui(ui, |ui| {
-                    for preset in ContainerSizePreset::ALL {
-                        if state.encrypt.enable_hidden && preset == ContainerSizePreset::Auto {
-                            continue;
+        let opt_form = theme::FormLayout::for_controls(
+            ui,
+            ui.available_width(),
+            &[s.lbl_container_size, s.lbl_split_volume],
+            140.0,
+            170.0,
+        );
+        opt_form.row(ui, s.lbl_container_size, |ui| {
+            let wrap = ui.horizontal_wrapped(|ui| {
+                let combo = egui::ComboBox::from_id_salt("enc_container_preset")
+                    .selected_text(state.encrypt.container_preset.localized_label(s))
+                    .show_ui(ui, |ui| {
+                        for preset in ContainerSizePreset::ALL {
+                            if state.encrypt.enable_hidden && preset == ContainerSizePreset::Auto {
+                                continue;
+                            }
+                            ui.selectable_value(
+                                &mut state.encrypt.container_preset,
+                                preset,
+                                preset.localized_label(s),
+                            );
                         }
-                        ui.selectable_value(
-                            &mut state.encrypt.container_preset,
-                            preset,
-                            preset.localized_label(s),
-                        );
-                    }
-                });
-            if state.encrypt.container_preset == ContainerSizePreset::Custom {
-                ui.add(
-                    egui::TextEdit::singleline(&mut state.encrypt.container_custom_mb)
-                        .desired_width(72.0),
-                );
-                ui.label("MiB");
-            }
+                    });
+                #[cfg(test)]
+                theme::record_form_metric("encrypt_opt_controls", false, combo.response.rect);
+                let _ = combo;
+                if state.encrypt.container_preset == ContainerSizePreset::Custom {
+                    let resp = ui.add(theme::styled_singleline_edit(
+                        &mut state.encrypt.container_custom_mb,
+                        72.0,
+                        opt_form.row_h,
+                    ));
+                    #[cfg(test)]
+                    theme::record_form_metric("inline_inputs", false, resp.rect);
+                    let _ = resp;
+                    ui.label("MiB");
+                }
+            });
+            let _ = wrap;
         });
-        ui.add_space(4.0);
-        ui.horizontal_wrapped(|ui| {
-            ui.label(s.lbl_split_volume);
-            egui::ComboBox::from_id_salt("enc_split_preset")
-                .selected_text(state.encrypt.split_preset.localized_label(s))
-                .show_ui(ui, |ui| {
-                    for preset in SplitSizePreset::ALL {
-                        ui.selectable_value(
-                            &mut state.encrypt.split_preset,
-                            preset,
-                            preset.localized_label(s),
-                        );
-                    }
-                });
-            if state.encrypt.split_preset == SplitSizePreset::Custom {
-                ui.add(
-                    egui::TextEdit::singleline(&mut state.encrypt.split_custom_mb)
-                        .desired_width(72.0),
-                );
-                ui.label("MiB");
-            }
+        opt_form.row(ui, s.lbl_split_volume, |ui| {
+            let wrap = ui.horizontal_wrapped(|ui| {
+                let combo = egui::ComboBox::from_id_salt("enc_split_preset")
+                    .selected_text(state.encrypt.split_preset.localized_label(s))
+                    .show_ui(ui, |ui| {
+                        for preset in SplitSizePreset::ALL {
+                            ui.selectable_value(
+                                &mut state.encrypt.split_preset,
+                                preset,
+                                preset.localized_label(s),
+                            );
+                        }
+                    });
+                #[cfg(test)]
+                theme::record_form_metric("encrypt_opt_controls", false, combo.response.rect);
+                let _ = combo;
+                if state.encrypt.split_preset == SplitSizePreset::Custom {
+                    let resp = ui.add(theme::styled_singleline_edit(
+                        &mut state.encrypt.split_custom_mb,
+                        72.0,
+                        opt_form.row_h,
+                    ));
+                    #[cfg(test)]
+                    theme::record_form_metric("inline_inputs", false, resp.rect);
+                    let _ = resp;
+                    ui.label("MiB");
+                }
+            });
+            let _ = wrap;
         });
 
         if state.encrypt.container_preset != ContainerSizePreset::Auto {
@@ -790,29 +819,24 @@ fn render_protection_and_actions(ui: &mut egui::Ui, state: &mut AppState, s: &'s
                     );
 
                     ui.add_space(6.0);
-                    let h_row_h = theme::form_control_height(ui);
-                    let h_label_w = theme::form_label_width(
+                    let h_form = theme::FormLayout::with_action_button(
                         ui,
+                        ui.available_width(),
                         &[s.lbl_hidden_password, s.lbl_strength, s.lbl_hidden_confirm],
                         105.0,
-                    );
-                    let h_field_w = theme::form_field_width(
-                        ui.available_width(),
-                        h_label_w,
                         theme::FORM_MAX_FIELD_WIDTH,
-                        ui.spacing().item_spacing.x,
                     );
                     let (h_label, h_frac, h_color) = strength_label_and_color_for(
                         &state.encrypt.hidden_password,
                         state.config.language,
                     );
-                    theme::form_row(ui, s.lbl_hidden_password, h_label_w, h_row_h, |ui| {
+                    h_form.row(ui, s.lbl_hidden_password, |ui| {
                         theme::form_text_edit(
                             ui,
                             "encrypt_hidden_creds",
                             &mut state.encrypt.hidden_password,
-                            h_field_w,
-                            h_row_h,
+                            h_form.field_w,
+                            h_form.row_h,
                             !state.encrypt.show_hidden_password,
                         );
                         let toggle_lbl = if state.encrypt.show_hidden_password {
@@ -824,7 +848,7 @@ fn render_protection_and_actions(ui: &mut egui::Ui, state: &mut AppState, s: &'s
                             ui,
                             "encrypt_hidden_creds",
                             toggle_lbl,
-                            h_row_h,
+                            h_form.row_h,
                         )
                         .clicked()
                         {
@@ -833,35 +857,30 @@ fn render_protection_and_actions(ui: &mut egui::Ui, state: &mut AppState, s: &'s
                         }
                     });
 
-                    theme::form_row(ui, s.lbl_strength, h_label_w, 18.0, |ui| {
+                    h_form.row_with_height(ui, s.lbl_strength, 18.0, |ui| {
                         theme::strength_meter(ui, h_frac, h_color, h_label);
                     });
 
-                    theme::form_row(ui, s.lbl_hidden_confirm, h_label_w, h_row_h, |ui| {
+                    h_form.row(ui, s.lbl_hidden_confirm, |ui| {
                         theme::form_text_edit(
                             ui,
                             "encrypt_hidden_creds",
                             &mut state.encrypt.hidden_confirm_password,
-                            h_field_w,
-                            h_row_h,
+                            h_form.field_w,
+                            h_form.row_h,
                             !state.encrypt.show_hidden_password,
                         );
                     });
 
                     ui.add_space(4.0);
-                    ui.horizontal_wrapped(|ui| {
-                        ui.label(s.lbl_hidden_keyfile_opt);
-                        if let Some(ref kf) = state.encrypt.hidden_keyfile {
-                            ui.label(kf.display().to_string());
-                            if ui.small_button(s.btn_clear).clicked() {
-                                state.encrypt.hidden_keyfile = None;
-                            }
-                        } else if ui.button(s.btn_select_keyfile).clicked() {
-                            if let Some(kf) = rfd::FileDialog::new().pick_file() {
-                                state.encrypt.hidden_keyfile = Some(kf);
-                            }
-                        }
-                    });
+                    theme::keyfile_row(
+                        ui,
+                        s.lbl_hidden_keyfile_opt,
+                        false,
+                        s.btn_select_keyfile,
+                        s.btn_clear,
+                        &mut state.encrypt.hidden_keyfile,
+                    );
 
                     ui.add_space(4.0);
                     ui.checkbox(&mut state.encrypt.hidden_compress, s.chk_hidden_compress);
@@ -963,9 +982,10 @@ pub fn ui(
                 }
                 ui.add_space(6.0);
                 let mut view = prompt.phrase.as_str();
+                let modal_w = (ctx.content_rect().width() - 64.0).clamp(260.0, 500.0);
                 ui.add(
                     egui::TextEdit::multiline(&mut view)
-                        .desired_width(500.0)
+                        .desired_width(modal_w)
                         .desired_rows(3)
                         .font(egui::TextStyle::Monospace),
                 );

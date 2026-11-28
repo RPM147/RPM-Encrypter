@@ -944,3 +944,56 @@ fn cli_threads_flag_works_across_encrypt_decrypt_inspect_and_repair() {
         assert_eq!(bad_code, 2);
     }
 }
+
+#[test]
+fn cli_rejects_conflicting_keyfile_with_recovery_on_decrypt_and_inspect() {
+    for args in [
+        vec![
+            "rpm-encrypter-cli",
+            "decrypt",
+            "dummy.vault",
+            "--recovery-stdin",
+            "--keyfile",
+            "missing.key",
+        ],
+        vec![
+            "rpm-encrypter-cli",
+            "decrypt",
+            "dummy.vault",
+            "--recovery",
+            "--keyfile",
+            "missing.key",
+        ],
+        vec![
+            "rpm-encrypter-cli",
+            "inspect",
+            "dummy.vault",
+            "--recovery-stdin",
+            "--keyfile",
+            "missing.key",
+        ],
+        vec![
+            "rpm-encrypter-cli",
+            "inspect",
+            "dummy.vault",
+            "--recovery",
+            "--keyfile",
+            "missing.key",
+        ],
+    ] {
+        let mut stderr = Vec::new();
+        let code = run_cli_args(
+            args,
+            &mut Cursor::new(Vec::<u8>::new()),
+            &mut Vec::new(),
+            &mut stderr,
+            Some(KdfParams::fast_test()),
+        );
+        assert_eq!(
+            code,
+            2,
+            "expected clap conflict exit 2, got stderr: {}",
+            String::from_utf8_lossy(&stderr)
+        );
+    }
+}

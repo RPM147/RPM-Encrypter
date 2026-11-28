@@ -12,15 +12,15 @@ use crate::queue::QueuedJobKind;
 use crate::state::{AppState, Tab, WorkerUpdate};
 use crate::{theme, worker};
 
-struct ValidatedDecryptRequest {
-    vaults: Vec<PathBuf>,
-    use_recovery: bool,
-    secret: Zeroizing<String>,
-    keyfile: Option<PathBuf>,
-    output_dir: Option<PathBuf>,
+pub(crate) struct ValidatedDecryptRequest {
+    pub vaults: Vec<PathBuf>,
+    pub use_recovery: bool,
+    pub secret: Zeroizing<String>,
+    pub keyfile: Option<PathBuf>,
+    pub output_dir: Option<PathBuf>,
 }
 
-fn take_validated_decrypt_request(
+pub(crate) fn take_validated_decrypt_request(
     state: &mut AppState,
     s: &'static Strings,
 ) -> Option<ValidatedDecryptRequest> {
@@ -31,7 +31,7 @@ fn take_validated_decrypt_request(
     let empty_secret = if state.decrypt.use_recovery {
         state.decrypt.recovery_phrase.trim().is_empty()
     } else {
-        state.decrypt.password.trim().is_empty()
+        state.decrypt.password.is_empty()
     };
     if empty_secret {
         state.set_status(s.err_enter_pw_or_rec, true);
@@ -56,7 +56,9 @@ fn take_validated_decrypt_request(
         std::mem::take(&mut state.decrypt.password)
     };
     let use_recovery = state.decrypt.use_recovery;
-    let keyfile = state.decrypt.keyfile.clone();
+    let keyfile = (!use_recovery)
+        .then(|| state.decrypt.keyfile.clone())
+        .flatten();
     let vaults = state.decrypt.vaults.clone();
     state.clear_decrypt_secrets();
     Some(ValidatedDecryptRequest {
@@ -155,23 +157,22 @@ pub fn ui(
             ui.add_space(6.0);
         }
 
-        let row_h = theme::form_control_height(ui);
-        let label_w = theme::form_label_width(ui, &[s.lbl_password, s.lbl_output_folder], 120.0);
-        let field_w = theme::form_field_width(
+        let form = theme::FormLayout::with_action_button(
+            ui,
             ui.available_width(),
-            label_w,
+            &[s.lbl_password, s.lbl_output_folder],
+            120.0,
             theme::FORM_MAX_FIELD_WIDTH,
-            ui.spacing().item_spacing.x,
         );
 
         if !state.decrypt.use_recovery {
-            theme::form_row(ui, s.lbl_password, label_w, row_h, |ui| {
+            form.row(ui, s.lbl_password, |ui| {
                 theme::form_text_edit(
                     ui,
                     "decrypt_creds",
                     &mut state.decrypt.password,
-                    field_w,
-                    row_h,
+                    form.field_w,
+                    form.row_h,
                     !state.decrypt.show_password,
                 );
                 let toggle_lbl = if state.decrypt.show_password {
@@ -179,22 +180,23 @@ pub fn ui(
                 } else {
                     s.btn_show
                 };
-                if theme::form_action_button(ui, "decrypt_creds", toggle_lbl, row_h).clicked() {
+                if theme::form_action_button(ui, "decrypt_creds", toggle_lbl, form.row_h).clicked()
+                {
                     state.decrypt.show_password = !state.decrypt.show_password;
                 }
             });
         }
 
-        theme::form_row(ui, s.lbl_output_folder, label_w, row_h, |ui| {
+        form.row(ui, s.lbl_output_folder, |ui| {
             theme::form_text_edit(
                 ui,
                 "decrypt_creds",
                 &mut state.decrypt.output_dir,
-                field_w,
-                row_h,
+                form.field_w,
+                form.row_h,
                 false,
             );
-            if theme::form_action_button(ui, "decrypt_creds", s.btn_browse, row_h).clicked() {
+            if theme::form_action_button(ui, "decrypt_creds", s.btn_browse, form.row_h).clicked() {
                 if let Some(dir) = rfd::FileDialog::new().pick_folder() {
                     state.decrypt.output_dir = dir.display().to_string();
                 }
@@ -203,24 +205,19 @@ pub fn ui(
 
         if !state.decrypt.use_recovery {
             ui.add_space(4.0);
-            ui.horizontal_wrapped(|ui| {
-                ui.label(s.lbl_keyfile_if_bound);
-                if let Some(ref kf) = state.decrypt.keyfile {
-                    ui.label(kf.display().to_string());
-                    if ui.small_button(s.btn_clear).clicked() {
-                        state.decrypt.keyfile = None;
-                    }
-                } else if ui.button(s.btn_select_keyfile).clicked() {
-                    if let Some(kf) = rfd::FileDialog::new().pick_file() {
-                        state.decrypt.keyfile = Some(kf);
-                    }
-                }
-            });
+            theme::keyfile_row(
+                ui,
+                s.lbl_keyfile_if_bound,
+                false,
+                s.btn_select_keyfile,
+                s.btn_clear,
+                &mut state.decrypt.keyfile,
+            );
         }
     });
 
     ui.add_space(12.0);
-    ui.horizontal(|ui| {
+    ui.horizontal_wrapped(|ui| {
         if ui
             .add_enabled(
                 !state.busy,
@@ -261,4 +258,46 @@ pub fn ui(
             }
         }
     });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use rpm_storage::config::AppConfig;
+
+    #[test]
+    fn decrypt_validation_accepts_whitespace_password_and_strips_keyfile_for_recovery() {
+        let mut st = AppState::from_config(AppConfig::default(), None);
+        st.decrypt.vaults = vec![PathBuf::from("sample.vault")];
+        st.decrypt.keyfile = Some(PathBuf::from("missing_usb.key"));
+
+        // 1. Whitespace-only password is accepted (matching Encrypt, Re-Key, and CLI).
+        st.decrypt.use_recovery = false;
+        st.decrypt.password = "   ".into();
+        let s = st.strings();
+        let req = take_validated_decrypt_request(&mut st, s)
+            .expect("whitespace-only password must match Encrypt/CLI acceptance");
+        assert!(!req.use_recovery);
+        assert_eq!(req.secret.as_str(), "   ");
+        assert_eq!(req.keyfile, Some(PathBuf::from("missing_usb.key")));
+        assert!(st.decrypt.password.is_empty());
+
+        // 2. Empty password is still rejected.
+        st.decrypt.password.clear();
+        assert!(take_validated_decrypt_request(&mut st, s).is_none());
+
+        // 3. Whitespace-only recovery phrase is rejected, while valid recovery phrase strips keyfile.
+        st.decrypt.use_recovery = true;
+        st.decrypt.recovery_phrase = "   ".into();
+        assert!(take_validated_decrypt_request(&mut st, s).is_none());
+
+        st.decrypt.recovery_phrase = "abandon ".repeat(24);
+        let rec_req = take_validated_decrypt_request(&mut st, s)
+            .expect("recovery phrase request should validate");
+        assert!(rec_req.use_recovery);
+        assert!(
+            rec_req.keyfile.is_none(),
+            "recovery mode must strip hidden/stale keyfile path"
+        );
+    }
 }

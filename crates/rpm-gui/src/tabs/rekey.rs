@@ -49,10 +49,11 @@ pub fn ui(
 
                 ui.label(s.lbl_current_pw);
                 ui.horizontal(|ui| {
+                    let pw_w = (ui.available_width() - 88.0).clamp(140.0, 280.0);
                     ui.add(
                         egui::TextEdit::singleline(&mut state.rekey.current_password)
                             .password(!state.rekey.show_password)
-                            .desired_width(280.0),
+                            .desired_width(pw_w),
                     );
                     let toggle_lbl = if state.rekey.show_password {
                         s.btn_hide
@@ -64,22 +65,22 @@ pub fn ui(
                     }
                 });
                 ui.end_row();
-
-                ui.label(s.lbl_current_kf);
-                ui.horizontal(|ui| {
-                    if let Some(ref kf) = state.rekey.current_keyfile {
-                        ui.label(kf.display().to_string());
-                        if ui.small_button(s.btn_clear).clicked() {
-                            state.rekey.current_keyfile = None;
-                        }
-                    } else if ui.button(s.btn_select_keyfile).clicked() {
-                        if let Some(kf) = rfd::FileDialog::new().pick_file() {
-                            state.rekey.current_keyfile = Some(kf);
-                        }
-                    }
-                });
-                ui.end_row();
             });
+
+        ui.add_space(4.0);
+        ui.horizontal_wrapped(|ui| {
+            ui.label(s.lbl_current_kf);
+            if let Some(ref kf) = state.rekey.current_keyfile {
+                ui.label(kf.display().to_string());
+                if ui.small_button(s.btn_clear).clicked() {
+                    state.rekey.current_keyfile = None;
+                }
+            } else if ui.button(s.btn_select_keyfile).clicked() {
+                if let Some(kf) = rfd::FileDialog::new().pick_file() {
+                    state.rekey.current_keyfile = Some(kf);
+                }
+            }
+        });
 
         ui.add_space(6.0);
         ui.separator();
@@ -141,46 +142,47 @@ pub fn ui(
     });
 
     ui.add_space(12.0);
-    ui.add_enabled_ui(!state.busy, |ui| {
-        if ui
-            .add(theme::primary_button(s.btn_rekey_now, ui.visuals()))
-            .clicked()
-        {
-            let p = PathBuf::from(state.rekey.vault_path.trim());
-            if !p.is_file() {
-                state.set_status(s.err_select_vault, true);
-                return;
-            }
-            if state.rekey.current_password.is_empty() || state.rekey.new_password.is_empty() {
-                state.set_status(s.err_enter_both_pw, true);
-                return;
-            }
-            if state.rekey.new_password != state.rekey.confirm_password {
-                state.set_status(s.err_new_pw_mismatch, true);
-                return;
-            }
-            let old_pw = Zeroizing::new(std::mem::take(&mut state.rekey.current_password));
-            let new_pw = Zeroizing::new(std::mem::take(&mut state.rekey.new_password));
-            let new_kf = if state.rekey.keep_same_keyfile {
-                state.rekey.current_keyfile.clone()
-            } else {
-                state.rekey.new_keyfile.clone()
-            };
-            state.clear_rekey_secrets();
-            let (scope, job_cancel) = state.begin_busy_job(s.status_rekeying, cancel);
-            worker::spawn_rekey_scoped(
-                ctx.clone(),
-                tx.clone(),
-                job_cancel,
-                Some(scope),
-                p,
-                old_pw,
-                new_pw,
-                state.rekey.current_keyfile.clone(),
-                new_kf,
-                state.config.kdf_params(),
-                state.config.language,
-            );
+    if ui
+        .add_enabled(
+            !state.busy,
+            theme::primary_button(s.btn_rekey_now, ui.visuals()),
+        )
+        .clicked()
+    {
+        let p = PathBuf::from(state.rekey.vault_path.trim());
+        if !p.is_file() {
+            state.set_status(s.err_select_vault, true);
+            return;
         }
-    });
+        if state.rekey.current_password.is_empty() || state.rekey.new_password.is_empty() {
+            state.set_status(s.err_enter_both_pw, true);
+            return;
+        }
+        if state.rekey.new_password != state.rekey.confirm_password {
+            state.set_status(s.err_new_pw_mismatch, true);
+            return;
+        }
+        let old_pw = Zeroizing::new(std::mem::take(&mut state.rekey.current_password));
+        let new_pw = Zeroizing::new(std::mem::take(&mut state.rekey.new_password));
+        let new_kf = if state.rekey.keep_same_keyfile {
+            state.rekey.current_keyfile.clone()
+        } else {
+            state.rekey.new_keyfile.clone()
+        };
+        state.clear_rekey_secrets();
+        let (scope, job_cancel) = state.begin_busy_job(s.status_rekeying, cancel);
+        worker::spawn_rekey_scoped(
+            ctx.clone(),
+            tx.clone(),
+            job_cancel,
+            Some(scope),
+            p,
+            old_pw,
+            new_pw,
+            state.rekey.current_keyfile.clone(),
+            new_kf,
+            state.config.kdf_params(),
+            state.config.language,
+        );
+    }
 }

@@ -152,11 +152,11 @@ pub fn card_frame(visuals: &Visuals) -> egui::Frame {
 
 /// Render a full-width card whose right edge stays flush with the parent column/container.
 pub fn section_card<R>(ui: &mut egui::Ui, add_contents: impl FnOnce(&mut egui::Ui) -> R) -> R {
-    let width = ui.available_width();
     card_frame(ui.visuals())
         .show(ui, |ui| {
-            let inner = (width - 28.0).max(0.0);
+            let inner = ui.available_width().floor().max(0.0);
             ui.set_min_width(inner);
+            ui.set_max_width(inner);
             add_contents(ui)
         })
         .inner
@@ -249,7 +249,7 @@ pub fn nav_button(
     shortcut_num: usize,
     selected: bool,
 ) -> egui::Response {
-    let desired = egui::vec2(ui.available_width(), 34.0);
+    let desired = egui::vec2(ui.available_width().floor().max(0.0), 34.0);
     let (rect, response) = ui.allocate_exact_size(desired, Sense::click());
     if ui.is_rect_visible(rect) {
         let dark = ui.visuals().dark_mode;
@@ -340,7 +340,7 @@ pub fn strength_meter(ui: &mut egui::Ui, frac: f32, color: Color32, label: &str)
     };
 
     ui.horizontal(|ui| {
-        let total_w = 160.0_f32;
+        let total_w = (ui.available_width() - 76.0).clamp(96.0, 160.0);
         let height = 6.0_f32;
         let gap = 4.0_f32;
         let (rect, _) = ui.allocate_exact_size(egui::vec2(total_w, 14.0), Sense::hover());

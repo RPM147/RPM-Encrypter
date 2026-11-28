@@ -198,77 +198,72 @@ fn diff_vault_side_ui(
     s: &'static Strings,
 ) {
     ui.push_id(id_salt, |ui| {
-        egui::Grid::new(format!("{id_salt}_grid"))
-            .num_columns(2)
-            .spacing([10.0, 6.0])
-            .min_col_width(115.0)
-            .show(ui, |ui| {
-                ui.label(vault_label);
+        theme::dropzone_frame(ui.visuals()).show(ui, |ui| {
+            let inner = ui.available_width().floor().max(0.0);
+            ui.set_min_width(inner);
+            ui.set_max_width(inner);
+
+            ui.strong(vault_label);
+            ui.add_space(4.0);
+            ui.horizontal(|ui| {
+                let w = (ui.available_width() - 96.0).clamp(100.0, 420.0);
+                ui.add(egui::TextEdit::singleline(vault_path).desired_width(w));
+                if ui.button(s.btn_browse).clicked() {
+                    if let Some(p) = rfd::FileDialog::new()
+                        .add_filter("RPM Vault", &["vault", "001"])
+                        .add_filter("All Files", &["*"])
+                        .pick_file()
+                    {
+                        *vault_path = p.display().to_string();
+                    }
+                }
+            });
+
+            ui.add_space(4.0);
+            ui.checkbox(use_recovery, s.chk_unlock_rec);
+            if *use_recovery {
+                ui.add(
+                    egui::TextEdit::multiline(recovery_phrase)
+                        .desired_width(f32::INFINITY)
+                        .desired_rows(2)
+                        .font(egui::TextStyle::Monospace),
+                );
+            } else {
+                ui.add_space(2.0);
+                ui.weak(s.lbl_password);
                 ui.horizontal(|ui| {
-                    let w = (ui.available_width() - 90.0).clamp(120.0, 320.0);
-                    ui.add(egui::TextEdit::singleline(vault_path).desired_width(w));
-                    if ui.button(s.btn_browse).clicked() {
-                        if let Some(p) = rfd::FileDialog::new()
-                            .add_filter("RPM Vault", &["vault", "001"])
-                            .add_filter("All Files", &["*"])
-                            .pick_file()
-                        {
-                            *vault_path = p.display().to_string();
+                    let w = (ui.available_width() - 88.0).clamp(100.0, 280.0);
+                    ui.add(
+                        egui::TextEdit::singleline(password)
+                            .password(!*show_password)
+                            .desired_width(w),
+                    );
+                    let toggle_lbl = if *show_password {
+                        s.btn_hide
+                    } else {
+                        s.btn_show
+                    };
+                    if ui.small_button(toggle_lbl).clicked() {
+                        *show_password = !*show_password;
+                    }
+                });
+
+                ui.add_space(4.0);
+                ui.horizontal_wrapped(|ui| {
+                    ui.weak(s.lbl_keyfile_opt);
+                    if let Some(ref kf) = *keyfile {
+                        ui.label(kf.display().to_string());
+                        if ui.small_button(s.btn_clear).clicked() {
+                            *keyfile = None;
+                        }
+                    } else if ui.button(s.btn_select_keyfile).clicked() {
+                        if let Some(kf) = rfd::FileDialog::new().pick_file() {
+                            *keyfile = Some(kf);
                         }
                     }
                 });
-                ui.end_row();
-            });
-
-        ui.checkbox(use_recovery, s.chk_unlock_rec);
-        if *use_recovery {
-            ui.add(
-                egui::TextEdit::multiline(recovery_phrase)
-                    .desired_width(f32::INFINITY)
-                    .desired_rows(2)
-                    .font(egui::TextStyle::Monospace),
-            );
-        } else {
-            egui::Grid::new(format!("{id_salt}_pw_grid"))
-                .num_columns(2)
-                .spacing([10.0, 6.0])
-                .min_col_width(115.0)
-                .show(ui, |ui| {
-                    ui.label(s.lbl_password);
-                    ui.horizontal(|ui| {
-                        let w = (ui.available_width() - 68.0).clamp(120.0, 240.0);
-                        ui.add(
-                            egui::TextEdit::singleline(password)
-                                .password(!*show_password)
-                                .desired_width(w),
-                        );
-                        let toggle_lbl = if *show_password {
-                            s.btn_hide
-                        } else {
-                            s.btn_show
-                        };
-                        if ui.small_button(toggle_lbl).clicked() {
-                            *show_password = !*show_password;
-                        }
-                    });
-                    ui.end_row();
-
-                    ui.label(s.lbl_keyfile_opt);
-                    ui.horizontal_wrapped(|ui| {
-                        if let Some(ref kf) = *keyfile {
-                            ui.label(kf.display().to_string());
-                            if ui.small_button(s.btn_clear).clicked() {
-                                *keyfile = None;
-                            }
-                        } else if ui.button(s.btn_select_keyfile).clicked() {
-                            if let Some(kf) = rfd::FileDialog::new().pick_file() {
-                                *keyfile = Some(kf);
-                            }
-                        }
-                    });
-                    ui.end_row();
-                });
-        }
+            }
+        });
     });
 }
 
@@ -340,14 +335,15 @@ pub fn ui(
             egui::Grid::new("ins_creds_grid")
                 .num_columns(2)
                 .spacing([14.0, 8.0])
-                .min_col_width(140.0)
+                .min_col_width(120.0)
                 .show(ui, |ui| {
                     ui.label(s.lbl_password);
                     ui.horizontal(|ui| {
+                        let pw_w = (ui.available_width() - 88.0).clamp(140.0, 280.0);
                         ui.add(
                             egui::TextEdit::singleline(&mut state.inspect.password)
                                 .password(!state.inspect.show_password)
-                                .desired_width(280.0),
+                                .desired_width(pw_w),
                         );
                         let toggle_lbl = if state.inspect.show_password {
                             s.btn_hide
@@ -359,36 +355,37 @@ pub fn ui(
                         }
                     });
                     ui.end_row();
-
-                    ui.label(s.lbl_keyfile_opt);
-                    ui.horizontal_wrapped(|ui| {
-                        if let Some(ref kf) = state.inspect.keyfile {
-                            ui.label(kf.display().to_string());
-                            if ui.small_button(s.btn_clear).clicked() {
-                                state.inspect.keyfile = None;
-                            }
-                        } else if ui.button(s.btn_select_keyfile).clicked() {
-                            if let Some(kf) = rfd::FileDialog::new().pick_file() {
-                                state.inspect.keyfile = Some(kf);
-                            }
-                        }
-                    });
-                    ui.end_row();
                 });
+
+            ui.add_space(4.0);
+            ui.horizontal_wrapped(|ui| {
+                ui.label(s.lbl_keyfile_opt);
+                if let Some(ref kf) = state.inspect.keyfile {
+                    ui.label(kf.display().to_string());
+                    if ui.small_button(s.btn_clear).clicked() {
+                        state.inspect.keyfile = None;
+                    }
+                } else if ui.button(s.btn_select_keyfile).clicked() {
+                    if let Some(kf) = rfd::FileDialog::new().pick_file() {
+                        state.inspect.keyfile = Some(kf);
+                    }
+                }
+            });
         }
 
         ui.add_space(8.0);
         ui.horizontal_wrapped(|ui| {
-            ui.add_enabled_ui(!state.busy, |ui| {
-                if ui
-                    .add(theme::primary_button(s.btn_inspect_meta, ui.visuals()))
-                    .clicked()
-                {
-                    let p = PathBuf::from(state.inspect.vault_path.trim());
-                    if !p.is_file() {
-                        state.set_status(s.err_select_vault, true);
-                        return;
-                    }
+            if ui
+                .add_enabled(
+                    !state.busy,
+                    theme::primary_button(s.btn_inspect_meta, ui.visuals()),
+                )
+                .clicked()
+            {
+                let p = PathBuf::from(state.inspect.vault_path.trim());
+                if !p.is_file() {
+                    state.set_status(s.err_select_vault, true);
+                } else {
                     let sec = if state.inspect.use_recovery {
                         std::mem::take(&mut state.inspect.recovery_phrase)
                     } else {
@@ -398,47 +395,51 @@ pub fn ui(
                     state.inspect.recovery_phrase.zeroize();
                     if sec.trim().is_empty() {
                         state.set_status(s.err_enter_pw_or_rec, true);
-                        return;
-                    }
-                    let (scope, job_cancel) = state.begin_busy_job(s.status_inspecting, cancel);
-                    worker::spawn_inspect_scoped(
-                        ctx.clone(),
-                        tx.clone(),
-                        job_cancel,
-                        Some(scope),
-                        p,
-                        state.inspect.use_recovery,
-                        Zeroizing::new(sec),
-                        state.inspect.keyfile.clone(),
-                        usize::from(state.config.pipeline_threads),
-                        state.config.language,
-                    );
-                }
-            });
-            ui.add_enabled_ui(!state.busy, |ui| {
-                if ui
-                    .add(egui::Button::new(s.btn_integrity_check).min_size(egui::vec2(0.0, 34.0)))
-                    .clicked()
-                {
-                    let p = PathBuf::from(state.inspect.vault_path.trim());
-                    if !p.is_file() {
-                        state.set_status(s.err_select_vault, true);
                     } else {
-                        let (scope, job_cancel) =
-                            state.begin_busy_job(s.status_checking_integrity, cancel);
-                        worker::spawn_integrity_check_scoped(
+                        let (scope, job_cancel) = state.begin_busy_job(s.status_inspecting, cancel);
+                        worker::spawn_inspect_scoped(
                             ctx.clone(),
                             tx.clone(),
                             job_cancel,
                             Some(scope),
                             p,
+                            state.inspect.use_recovery,
+                            Zeroizing::new(sec),
+                            state.inspect.keyfile.clone(),
                             usize::from(state.config.pipeline_threads),
                             state.config.language,
                         );
                     }
                 }
-            });
-            if ui.small_button(s.btn_queue_short).clicked() {
+            }
+            if ui
+                .add_enabled(
+                    !state.busy,
+                    egui::Button::new(s.btn_integrity_check).min_size(egui::vec2(0.0, 34.0)),
+                )
+                .clicked()
+            {
+                let p = PathBuf::from(state.inspect.vault_path.trim());
+                if !p.is_file() {
+                    state.set_status(s.err_select_vault, true);
+                } else {
+                    let (scope, job_cancel) =
+                        state.begin_busy_job(s.status_checking_integrity, cancel);
+                    worker::spawn_integrity_check_scoped(
+                        ctx.clone(),
+                        tx.clone(),
+                        job_cancel,
+                        Some(scope),
+                        p,
+                        usize::from(state.config.pipeline_threads),
+                        state.config.language,
+                    );
+                }
+            }
+            if ui
+                .add(egui::Button::new(s.btn_queue_short).min_size(egui::vec2(0.0, 34.0)))
+                .clicked()
+            {
                 let path = PathBuf::from(state.inspect.vault_path.trim());
                 if path.is_file() {
                     state.enqueue_job(QueuedJobKind::IntegrityCheck { path });
@@ -446,29 +447,33 @@ pub fn ui(
                     state.set_status(s.err_select_vault, true);
                 }
             }
-            ui.add_enabled_ui(!state.busy, |ui| {
-                if ui
-                    .add(egui::Button::new(s.btn_repair).min_size(egui::vec2(0.0, 34.0)))
-                    .clicked()
-                {
-                    let path = PathBuf::from(state.inspect.vault_path.trim());
-                    if path.is_file() {
-                        let (scope, job_cancel) = state.begin_busy_job(s.repair_running, cancel);
-                        worker::spawn_repair_scoped(
-                            ctx.clone(),
-                            tx.clone(),
-                            path,
-                            job_cancel,
-                            Some(scope),
-                            usize::from(state.config.pipeline_threads),
-                            state.config.language,
-                        );
-                    } else {
-                        state.set_status(s.err_select_vault, true);
-                    }
+            if ui
+                .add_enabled(
+                    !state.busy,
+                    egui::Button::new(s.btn_repair).min_size(egui::vec2(0.0, 34.0)),
+                )
+                .clicked()
+            {
+                let path = PathBuf::from(state.inspect.vault_path.trim());
+                if path.is_file() {
+                    let (scope, job_cancel) = state.begin_busy_job(s.repair_running, cancel);
+                    worker::spawn_repair_scoped(
+                        ctx.clone(),
+                        tx.clone(),
+                        path,
+                        job_cancel,
+                        Some(scope),
+                        usize::from(state.config.pipeline_threads),
+                        state.config.language,
+                    );
+                } else {
+                    state.set_status(s.err_select_vault, true);
                 }
-            });
-            if ui.small_button(s.btn_queue_short).clicked() {
+            }
+            if ui
+                .add(egui::Button::new(s.btn_queue_short).min_size(egui::vec2(0.0, 34.0)))
+                .clicked()
+            {
                 let path = PathBuf::from(state.inspect.vault_path.trim());
                 if path.is_file() {
                     state.enqueue_job(QueuedJobKind::Repair { path });
@@ -586,7 +591,9 @@ pub fn ui(
 
             let mut requested = None;
             theme::dropzone_frame(ui.visuals()).show(ui, |ui| {
-                ui.set_min_width((ui.available_width() - 4.0).max(0.0));
+                let inner = ui.available_width().floor().max(0.0);
+                ui.set_min_width(inner);
+                ui.set_max_width(inner);
                 egui::ScrollArea::vertical()
                     .id_salt("inspect_manifest_list")
                     .auto_shrink([false, true])
@@ -706,24 +713,23 @@ pub fn ui(
             ui.add_space(4.0);
 
             let can_extract = !state.busy && !state.inspect.selected_paths.is_empty();
-            ui.add_enabled_ui(can_extract, |ui| {
-                if ui
-                    .add(theme::primary_button(s.btn_extract_selected, ui.visuals()))
-                    .clicked()
-                {
-                    let vault = state
-                        .inspect
-                        .manifest_vault
-                        .clone()
-                        .unwrap_or_else(|| PathBuf::from(state.inspect.vault_path.trim()));
-                    if !vault.is_file() {
-                        state.set_status(s.err_select_vault, true);
-                        return;
-                    }
-                    if state.inspect.selected_paths.is_empty() {
-                        state.set_status(s.err_select_manifest_files, true);
-                        return;
-                    }
+            if ui
+                .add_enabled(
+                    can_extract,
+                    theme::primary_button(s.btn_extract_selected, ui.visuals()),
+                )
+                .clicked()
+            {
+                let vault = state
+                    .inspect
+                    .manifest_vault
+                    .clone()
+                    .unwrap_or_else(|| PathBuf::from(state.inspect.vault_path.trim()));
+                if !vault.is_file() {
+                    state.set_status(s.err_select_vault, true);
+                } else if state.inspect.selected_paths.is_empty() {
+                    state.set_status(s.err_select_manifest_files, true);
+                } else {
                     let sec = if state.inspect.use_recovery {
                         std::mem::take(&mut state.inspect.recovery_phrase)
                     } else {
@@ -733,42 +739,47 @@ pub fn ui(
                     state.inspect.recovery_phrase.zeroize();
                     if sec.trim().is_empty() {
                         state.set_status(s.err_enter_pw_or_rec, true);
-                        return;
-                    }
-                    let out_opt = {
-                        let trimmed = state.inspect.extract_output_dir.trim();
-                        if trimmed.is_empty() {
-                            None
-                        } else {
-                            let p = PathBuf::from(trimmed);
-                            if !p.is_dir() {
-                                state.set_status(s.err_invalid_out_dir, true);
-                                return;
+                    } else {
+                        let out_opt = {
+                            let trimmed = state.inspect.extract_output_dir.trim();
+                            if trimmed.is_empty() {
+                                Ok(None)
+                            } else {
+                                let p = PathBuf::from(trimmed);
+                                if !p.is_dir() {
+                                    Err(s.err_invalid_out_dir)
+                                } else {
+                                    Ok(Some(p))
+                                }
                             }
-                            Some(p)
+                        };
+                        match out_opt {
+                            Err(msg) => state.set_status(msg, true),
+                            Ok(out_opt) => {
+                                let mut chosen: Vec<String> =
+                                    state.inspect.selected_paths.iter().cloned().collect();
+                                chosen.sort();
+                                let (scope, job_cancel) =
+                                    state.begin_transfer_job(s.status_extracting_selected, cancel);
+                                worker::spawn_selective_extract_scoped(
+                                    ctx.clone(),
+                                    tx.clone(),
+                                    job_cancel,
+                                    Some(scope),
+                                    vault,
+                                    state.inspect.use_recovery,
+                                    Zeroizing::new(sec),
+                                    state.inspect.keyfile.clone(),
+                                    chosen,
+                                    out_opt,
+                                    usize::from(state.config.pipeline_threads),
+                                    state.config.language,
+                                );
+                            }
                         }
-                    };
-                    let mut chosen: Vec<String> =
-                        state.inspect.selected_paths.iter().cloned().collect();
-                    chosen.sort();
-                    let (scope, job_cancel) =
-                        state.begin_transfer_job(s.status_extracting_selected, cancel);
-                    worker::spawn_selective_extract_scoped(
-                        ctx.clone(),
-                        tx.clone(),
-                        job_cancel,
-                        Some(scope),
-                        vault,
-                        state.inspect.use_recovery,
-                        Zeroizing::new(sec),
-                        state.inspect.keyfile.clone(),
-                        chosen,
-                        out_opt,
-                        usize::from(state.config.pipeline_threads),
-                        state.config.language,
-                    );
+                    }
                 }
-            });
+            }
         });
     }
 
@@ -778,16 +789,20 @@ pub fn ui(
         ui.weak(s.diff_subtitle);
         ui.add_space(6.0);
 
-        let diff_w = ui.available_width();
+        let diff_w = ui.available_width().floor();
         if diff_w >= 760.0 {
             let gap = 16.0_f32;
             let col_w = ((diff_w - gap) * 0.5).floor();
+            let orig_spacing_x = ui.spacing().item_spacing.x;
             ui.horizontal_top(|ui| {
+                ui.spacing_mut().item_spacing.x = gap;
                 ui.allocate_ui_with_layout(
                     egui::vec2(col_w, 0.0),
                     egui::Layout::top_down(egui::Align::Min),
                     |ui| {
+                        ui.spacing_mut().item_spacing.x = orig_spacing_x;
                         ui.set_width(col_w);
+                        ui.set_max_width(col_w);
                         diff_vault_side_ui(
                             ui,
                             "diff_vault_a",
@@ -802,12 +817,13 @@ pub fn ui(
                         );
                     },
                 );
-                ui.add_space(gap);
                 ui.allocate_ui_with_layout(
                     egui::vec2(col_w, 0.0),
                     egui::Layout::top_down(egui::Align::Min),
                     |ui| {
+                        ui.spacing_mut().item_spacing.x = orig_spacing_x;
                         ui.set_width(col_w);
+                        ui.set_max_width(col_w);
                         diff_vault_side_ui(
                             ui,
                             "diff_vault_b",
@@ -854,18 +870,18 @@ pub fn ui(
         }
 
         ui.add_space(8.0);
-        ui.add_enabled_ui(!state.busy, |ui| {
-            if ui
-                .add(theme::primary_button(s.btn_compare_vaults, ui.visuals()))
-                .clicked()
-            {
-                let path_a = PathBuf::from(state.diff.vault_a_path.trim());
-                let path_b = PathBuf::from(state.diff.vault_b_path.trim());
-                if !path_a.is_file() || !path_b.is_file() {
-                    state.set_status(s.err_diff_select_vaults, true);
-                    return;
-                }
-
+        if ui
+            .add_enabled(
+                !state.busy,
+                theme::primary_button(s.btn_compare_vaults, ui.visuals()),
+            )
+            .clicked()
+        {
+            let path_a = PathBuf::from(state.diff.vault_a_path.trim());
+            let path_b = PathBuf::from(state.diff.vault_b_path.trim());
+            if !path_a.is_file() || !path_b.is_file() {
+                state.set_status(s.err_diff_select_vaults, true);
+            } else {
                 let use_recovery_a = state.diff.use_recovery_a;
                 let use_recovery_b = state.diff.use_recovery_b;
                 let sec_a = Zeroizing::new(if use_recovery_a {
@@ -882,39 +898,39 @@ pub fn ui(
 
                 if sec_a.trim().is_empty() || sec_b.trim().is_empty() {
                     state.set_status(s.err_diff_enter_creds, true);
-                    return;
+                } else {
+                    let target_a = VaultDiffTarget {
+                        path: path_a,
+                        use_recovery: use_recovery_a,
+                        secret: sec_a,
+                        keyfile: (!use_recovery_a)
+                            .then(|| state.diff.keyfile_a.clone())
+                            .flatten(),
+                    };
+                    let target_b = VaultDiffTarget {
+                        path: path_b,
+                        use_recovery: use_recovery_b,
+                        secret: sec_b,
+                        keyfile: (!use_recovery_b)
+                            .then(|| state.diff.keyfile_b.clone())
+                            .flatten(),
+                    };
+
+                    let (scope, job_cancel) =
+                        state.begin_busy_job(s.status_comparing_vaults, cancel);
+                    worker::spawn_vault_diff_scoped(
+                        ctx.clone(),
+                        tx.clone(),
+                        job_cancel,
+                        Some(scope),
+                        target_a,
+                        target_b,
+                        usize::from(state.config.pipeline_threads),
+                        state.config.language,
+                    );
                 }
-
-                let target_a = VaultDiffTarget {
-                    path: path_a,
-                    use_recovery: use_recovery_a,
-                    secret: sec_a,
-                    keyfile: (!use_recovery_a)
-                        .then(|| state.diff.keyfile_a.clone())
-                        .flatten(),
-                };
-                let target_b = VaultDiffTarget {
-                    path: path_b,
-                    use_recovery: use_recovery_b,
-                    secret: sec_b,
-                    keyfile: (!use_recovery_b)
-                        .then(|| state.diff.keyfile_b.clone())
-                        .flatten(),
-                };
-
-                let (scope, job_cancel) = state.begin_busy_job(s.status_comparing_vaults, cancel);
-                worker::spawn_vault_diff_scoped(
-                    ctx.clone(),
-                    tx.clone(),
-                    job_cancel,
-                    Some(scope),
-                    target_a,
-                    target_b,
-                    usize::from(state.config.pipeline_threads),
-                    state.config.language,
-                );
             }
-        });
+        }
 
         ui.add_space(8.0);
         egui::ScrollArea::vertical()
@@ -1006,60 +1022,61 @@ pub fn ui(
                         ui.end_row();
                     });
                 ui.add_space(4.0);
-                ui.add_enabled_ui(!state.busy, |ui| {
-                    if ui.button(s.btn_split_now).clicked() {
-                        let src = PathBuf::from(state.split_join.split_source_path.trim());
-                        if !src.is_file() {
-                            state.set_status(s.err_split_select_vault, true);
-                        } else {
-                            let part_res = state
-                                .split_join
-                                .split_preset
-                                .resolve_bytes(&state.split_join.split_custom_mb);
-                            let out_dir_res = {
-                                let trimmed = state.split_join.split_output_dir.trim();
-                                if trimmed.is_empty() {
-                                    Ok(None)
+                if ui
+                    .add_enabled(!state.busy, egui::Button::new(s.btn_split_now))
+                    .clicked()
+                {
+                    let src = PathBuf::from(state.split_join.split_source_path.trim());
+                    if !src.is_file() {
+                        state.set_status(s.err_split_select_vault, true);
+                    } else {
+                        let part_res = state
+                            .split_join
+                            .split_preset
+                            .resolve_bytes(&state.split_join.split_custom_mb);
+                        let out_dir_res = {
+                            let trimmed = state.split_join.split_output_dir.trim();
+                            if trimmed.is_empty() {
+                                Ok(None)
+                            } else {
+                                let d = PathBuf::from(trimmed);
+                                if d.is_dir() {
+                                    Ok(Some(d))
                                 } else {
-                                    let d = PathBuf::from(trimmed);
-                                    if d.is_dir() {
-                                        Ok(Some(d))
-                                    } else {
-                                        Err(s.err_invalid_out_dir)
-                                    }
+                                    Err(s.err_invalid_out_dir)
                                 }
-                            };
-                            match (part_res, out_dir_res) {
-                                (Ok(Some(part_bytes)), Ok(out_dir)) => {
-                                    let (scope, job_cancel) =
-                                        state.begin_transfer_job(s.status_splitting, cancel);
-                                    worker::spawn_split_vault_scoped(
-                                        ctx.clone(),
-                                        tx.clone(),
-                                        job_cancel,
-                                        Some(scope),
-                                        src,
-                                        out_dir,
-                                        part_bytes,
-                                        state.config.language,
-                                    );
-                                }
-                                (Ok(None) | Err(SplitSizeError::InvalidCustomValue), _) => {
-                                    state.set_status(s.err_split_invalid_mb, true);
-                                }
-                                (Err(SplitSizeError::OutOfRange), _) => {
-                                    state.set_status(s.err_split_out_of_range, true);
-                                }
-                                (Err(SplitSizeError::TooManyParts), _) => {
-                                    state.set_status(s.err_split_too_many_parts, true);
-                                }
-                                (_, Err(msg)) => {
-                                    state.set_status(msg, true);
-                                }
+                            }
+                        };
+                        match (part_res, out_dir_res) {
+                            (Ok(Some(part_bytes)), Ok(out_dir)) => {
+                                let (scope, job_cancel) =
+                                    state.begin_transfer_job(s.status_splitting, cancel);
+                                worker::spawn_split_vault_scoped(
+                                    ctx.clone(),
+                                    tx.clone(),
+                                    job_cancel,
+                                    Some(scope),
+                                    src,
+                                    out_dir,
+                                    part_bytes,
+                                    state.config.language,
+                                );
+                            }
+                            (Ok(None) | Err(SplitSizeError::InvalidCustomValue), _) => {
+                                state.set_status(s.err_split_invalid_mb, true);
+                            }
+                            (Err(SplitSizeError::OutOfRange), _) => {
+                                state.set_status(s.err_split_out_of_range, true);
+                            }
+                            (Err(SplitSizeError::TooManyParts), _) => {
+                                state.set_status(s.err_split_too_many_parts, true);
+                            }
+                            (_, Err(msg)) => {
+                                state.set_status(msg, true);
                             }
                         }
                     }
-                });
+                }
 
                 ui.add_space(8.0);
                 ui.separator();
@@ -1109,30 +1126,31 @@ pub fn ui(
                         ui.end_row();
                     });
                 ui.add_space(4.0);
-                ui.add_enabled_ui(!state.busy, |ui| {
-                    if ui.button(s.btn_join_now).clicked() {
-                        let part = PathBuf::from(state.split_join.join_part_path.trim());
-                        if !part.is_file() {
-                            state.set_status(s.err_join_select_part, true);
-                        } else {
-                            let out_opt = {
-                                let trimmed = state.split_join.join_output_path.trim();
-                                (!trimmed.is_empty()).then(|| PathBuf::from(trimmed))
-                            };
-                            let (scope, job_cancel) =
-                                state.begin_transfer_job(s.status_joining, cancel);
-                            worker::spawn_join_vault_scoped(
-                                ctx.clone(),
-                                tx.clone(),
-                                job_cancel,
-                                Some(scope),
-                                part,
-                                out_opt,
-                                state.config.language,
-                            );
-                        }
+                if ui
+                    .add_enabled(!state.busy, egui::Button::new(s.btn_join_now))
+                    .clicked()
+                {
+                    let part = PathBuf::from(state.split_join.join_part_path.trim());
+                    if !part.is_file() {
+                        state.set_status(s.err_join_select_part, true);
+                    } else {
+                        let out_opt = {
+                            let trimmed = state.split_join.join_output_path.trim();
+                            (!trimmed.is_empty()).then(|| PathBuf::from(trimmed))
+                        };
+                        let (scope, job_cancel) =
+                            state.begin_transfer_job(s.status_joining, cancel);
+                        worker::spawn_join_vault_scoped(
+                            ctx.clone(),
+                            tx.clone(),
+                            job_cancel,
+                            Some(scope),
+                            part,
+                            out_opt,
+                            state.config.language,
+                        );
                     }
-                });
+                }
             });
     });
     if let Some(preview) = &mut state.inspect.preview {

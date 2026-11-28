@@ -170,7 +170,9 @@ fn render_source_list(
 ) {
     let mut remove_idx = None;
     theme::dropzone_frame(ui.visuals()).show(ui, |ui| {
-        ui.set_min_width((ui.available_width() - 4.0).max(0.0));
+        let inner = ui.available_width().floor().max(0.0);
+        ui.set_min_width(inner);
+        ui.set_max_width(inner);
         egui::ScrollArea::vertical()
             .id_salt(id_salt)
             .auto_shrink([false, true])
@@ -544,12 +546,12 @@ fn render_sources_and_credentials(ui: &mut egui::Ui, state: &mut AppState, s: &'
             strength_label_and_color_for(&state.encrypt.password, state.config.language);
         egui::Grid::new("enc_creds_grid")
             .num_columns(2)
-            .spacing([12.0, 8.0])
-            .min_col_width(120.0)
+            .spacing([10.0, 8.0])
+            .min_col_width(105.0)
             .show(ui, |ui| {
                 ui.label(s.lbl_password);
                 ui.horizontal(|ui| {
-                    let pw_w = (ui.available_width() - 68.0).clamp(150.0, 290.0);
+                    let pw_w = (ui.available_width() - 88.0).clamp(110.0, 280.0);
                     ui.add(
                         egui::TextEdit::singleline(&mut state.encrypt.password)
                             .password(!state.encrypt.show_password)
@@ -571,29 +573,29 @@ fn render_sources_and_credentials(ui: &mut egui::Ui, state: &mut AppState, s: &'
                 ui.end_row();
 
                 ui.label(s.lbl_confirm);
-                let confirm_w = (ui.available_width() - 68.0).clamp(150.0, 290.0);
+                let confirm_w = (ui.available_width() - 88.0).clamp(110.0, 280.0);
                 ui.add(
                     egui::TextEdit::singleline(&mut state.encrypt.confirm_password)
                         .password(!state.encrypt.show_password)
                         .desired_width(confirm_w),
                 );
                 ui.end_row();
-
-                ui.label(s.lbl_keyfile_opt);
-                ui.horizontal_wrapped(|ui| {
-                    if let Some(ref kf) = state.encrypt.keyfile {
-                        ui.label(kf.display().to_string());
-                        if ui.small_button(s.btn_clear).clicked() {
-                            state.encrypt.keyfile = None;
-                        }
-                    } else if ui.button(s.btn_select_keyfile).clicked() {
-                        if let Some(kf) = rfd::FileDialog::new().pick_file() {
-                            state.encrypt.keyfile = Some(kf);
-                        }
-                    }
-                });
-                ui.end_row();
             });
+
+        ui.add_space(6.0);
+        ui.horizontal_wrapped(|ui| {
+            ui.label(s.lbl_keyfile_opt);
+            if let Some(ref kf) = state.encrypt.keyfile {
+                ui.label(kf.display().to_string());
+                if ui.small_button(s.btn_clear).clicked() {
+                    state.encrypt.keyfile = None;
+                }
+            } else if ui.button(s.btn_select_keyfile).clicked() {
+                if let Some(kf) = rfd::FileDialog::new().pick_file() {
+                    state.encrypt.keyfile = Some(kf);
+                }
+            }
+        });
 
         ui.add_space(6.0);
         ui.separator();
@@ -607,7 +609,7 @@ fn render_sources_and_credentials(ui: &mut egui::Ui, state: &mut AppState, s: &'
             ui.add_space(4.0);
             ui.horizontal(|ui| {
                 ui.label(s.lbl_output_dir);
-                let dir_w = (ui.available_width() - 96.0).clamp(130.0, 320.0);
+                let dir_w = (ui.available_width() - 108.0).clamp(120.0, 320.0);
                 ui.add(
                     egui::TextEdit::singleline(&mut state.encrypt.output_dir).desired_width(dir_w),
                 );
@@ -665,62 +667,52 @@ fn render_protection_and_actions(ui: &mut egui::Ui, state: &mut AppState, s: &'s
         ui.separator();
         ui.add_space(6.0);
 
-        egui::Grid::new("enc_format_grid")
-            .num_columns(2)
-            .spacing([12.0, 8.0])
-            .min_col_width(130.0)
-            .show(ui, |ui| {
-                ui.label(s.lbl_container_size);
-                ui.horizontal(|ui| {
-                    egui::ComboBox::from_id_salt("enc_container_preset")
-                        .selected_text(state.encrypt.container_preset.localized_label(s))
-                        .show_ui(ui, |ui| {
-                            for preset in ContainerSizePreset::ALL {
-                                if state.encrypt.enable_hidden
-                                    && preset == ContainerSizePreset::Auto
-                                {
-                                    continue;
-                                }
-                                ui.selectable_value(
-                                    &mut state.encrypt.container_preset,
-                                    preset,
-                                    preset.localized_label(s),
-                                );
-                            }
-                        });
-                    if state.encrypt.container_preset == ContainerSizePreset::Custom {
-                        ui.add(
-                            egui::TextEdit::singleline(&mut state.encrypt.container_custom_mb)
-                                .desired_width(72.0),
+        ui.horizontal_wrapped(|ui| {
+            ui.label(s.lbl_container_size);
+            egui::ComboBox::from_id_salt("enc_container_preset")
+                .selected_text(state.encrypt.container_preset.localized_label(s))
+                .show_ui(ui, |ui| {
+                    for preset in ContainerSizePreset::ALL {
+                        if state.encrypt.enable_hidden && preset == ContainerSizePreset::Auto {
+                            continue;
+                        }
+                        ui.selectable_value(
+                            &mut state.encrypt.container_preset,
+                            preset,
+                            preset.localized_label(s),
                         );
-                        ui.label("MiB");
                     }
                 });
-                ui.end_row();
-
-                ui.label(s.lbl_split_volume);
-                ui.horizontal(|ui| {
-                    egui::ComboBox::from_id_salt("enc_split_preset")
-                        .selected_text(state.encrypt.split_preset.localized_label(s))
-                        .show_ui(ui, |ui| {
-                            for preset in SplitSizePreset::ALL {
-                                ui.selectable_value(
-                                    &mut state.encrypt.split_preset,
-                                    preset,
-                                    preset.localized_label(s),
-                                );
-                            }
-                        });
-                    if state.encrypt.split_preset == SplitSizePreset::Custom {
-                        ui.add(
-                            egui::TextEdit::singleline(&mut state.encrypt.split_custom_mb)
-                                .desired_width(72.0),
+            if state.encrypt.container_preset == ContainerSizePreset::Custom {
+                ui.add(
+                    egui::TextEdit::singleline(&mut state.encrypt.container_custom_mb)
+                        .desired_width(72.0),
+                );
+                ui.label("MiB");
+            }
+        });
+        ui.add_space(4.0);
+        ui.horizontal_wrapped(|ui| {
+            ui.label(s.lbl_split_volume);
+            egui::ComboBox::from_id_salt("enc_split_preset")
+                .selected_text(state.encrypt.split_preset.localized_label(s))
+                .show_ui(ui, |ui| {
+                    for preset in SplitSizePreset::ALL {
+                        ui.selectable_value(
+                            &mut state.encrypt.split_preset,
+                            preset,
+                            preset.localized_label(s),
                         );
-                        ui.label("MiB");
                     }
                 });
-                ui.end_row();
-            });
+            if state.encrypt.split_preset == SplitSizePreset::Custom {
+                ui.add(
+                    egui::TextEdit::singleline(&mut state.encrypt.split_custom_mb)
+                        .desired_width(72.0),
+                );
+                ui.label("MiB");
+            }
+        });
 
         if state.encrypt.container_preset != ContainerSizePreset::Auto {
             ui.add_space(2.0);
@@ -784,12 +776,12 @@ fn render_protection_and_actions(ui: &mut egui::Ui, state: &mut AppState, s: &'s
                     );
                     egui::Grid::new("enc_hidden_creds_grid")
                         .num_columns(2)
-                        .spacing([12.0, 8.0])
-                        .min_col_width(115.0)
+                        .spacing([10.0, 8.0])
+                        .min_col_width(100.0)
                         .show(ui, |ui| {
                             ui.label(s.lbl_hidden_password);
                             ui.horizontal(|ui| {
-                                let pw_w = (ui.available_width() - 68.0).clamp(120.0, 240.0);
+                                let pw_w = (ui.available_width() - 88.0).clamp(90.0, 220.0);
                                 ui.add(
                                     egui::TextEdit::singleline(&mut state.encrypt.hidden_password)
                                         .password(!state.encrypt.show_hidden_password)
@@ -812,7 +804,7 @@ fn render_protection_and_actions(ui: &mut egui::Ui, state: &mut AppState, s: &'s
                             ui.end_row();
 
                             ui.label(s.lbl_hidden_confirm);
-                            let confirm_w = (ui.available_width() - 68.0).clamp(120.0, 240.0);
+                            let confirm_w = (ui.available_width() - 88.0).clamp(90.0, 220.0);
                             ui.add(
                                 egui::TextEdit::singleline(
                                     &mut state.encrypt.hidden_confirm_password,
@@ -821,22 +813,22 @@ fn render_protection_and_actions(ui: &mut egui::Ui, state: &mut AppState, s: &'s
                                 .desired_width(confirm_w),
                             );
                             ui.end_row();
-
-                            ui.label(s.lbl_hidden_keyfile_opt);
-                            ui.horizontal_wrapped(|ui| {
-                                if let Some(ref kf) = state.encrypt.hidden_keyfile {
-                                    ui.label(kf.display().to_string());
-                                    if ui.small_button(s.btn_clear).clicked() {
-                                        state.encrypt.hidden_keyfile = None;
-                                    }
-                                } else if ui.button(s.btn_select_keyfile).clicked() {
-                                    if let Some(kf) = rfd::FileDialog::new().pick_file() {
-                                        state.encrypt.hidden_keyfile = Some(kf);
-                                    }
-                                }
-                            });
-                            ui.end_row();
                         });
+
+                    ui.add_space(4.0);
+                    ui.horizontal_wrapped(|ui| {
+                        ui.label(s.lbl_hidden_keyfile_opt);
+                        if let Some(ref kf) = state.encrypt.hidden_keyfile {
+                            ui.label(kf.display().to_string());
+                            if ui.small_button(s.btn_clear).clicked() {
+                                state.encrypt.hidden_keyfile = None;
+                            }
+                        } else if ui.button(s.btn_select_keyfile).clicked() {
+                            if let Some(kf) = rfd::FileDialog::new().pick_file() {
+                                state.encrypt.hidden_keyfile = Some(kf);
+                            }
+                        }
+                    });
 
                     ui.add_space(4.0);
                     ui.checkbox(&mut state.encrypt.hidden_compress, s.chk_hidden_compress);
@@ -850,14 +842,15 @@ fn render_protection_and_actions(ui: &mut egui::Ui, state: &mut AppState, s: &'s
     theme::section_card(ui, |ui| {
         render_preflight_summary(ui, state, s);
         ui.horizontal_wrapped(|ui| {
-            ui.add_enabled_ui(!state.busy, |ui| {
-                if ui
-                    .add(theme::primary_button(s.btn_encrypt_now, ui.visuals()))
-                    .clicked()
-                {
-                    open_recovery_prompt(state, s, false);
-                }
-            });
+            if ui
+                .add_enabled(
+                    !state.busy,
+                    theme::primary_button(s.btn_encrypt_now, ui.visuals()),
+                )
+                .clicked()
+            {
+                open_recovery_prompt(state, s, false);
+            }
             if ui
                 .add(egui::Button::new(s.btn_add_to_queue).min_size(egui::vec2(120.0, 34.0)))
                 .clicked()
@@ -882,26 +875,31 @@ pub fn ui(
     render_profile_card(ui, state, s);
     ui.add_space(12.0);
 
-    let avail_w = ui.available_width();
+    let avail_w = ui.available_width().floor();
     if avail_w >= 780.0 {
         let gap = 12.0_f32;
-        let left_w = ((avail_w - gap) * 0.54).floor();
-        let right_w = (avail_w - gap - left_w).max(260.0);
+        let left_w = ((avail_w - gap) * 0.51).floor();
+        let right_w = (avail_w - gap - left_w).floor().max(260.0);
+        let orig_spacing_x = ui.spacing().item_spacing.x;
         ui.horizontal_top(|ui| {
+            ui.spacing_mut().item_spacing.x = gap;
             ui.allocate_ui_with_layout(
                 egui::vec2(left_w, 0.0),
                 egui::Layout::top_down(egui::Align::Min),
                 |ui| {
+                    ui.spacing_mut().item_spacing.x = orig_spacing_x;
                     ui.set_width(left_w);
+                    ui.set_max_width(left_w);
                     render_sources_and_credentials(ui, state, s);
                 },
             );
-            ui.add_space(gap);
             ui.allocate_ui_with_layout(
                 egui::vec2(right_w, 0.0),
                 egui::Layout::top_down(egui::Align::Min),
                 |ui| {
+                    ui.spacing_mut().item_spacing.x = orig_spacing_x;
                     ui.set_width(right_w);
+                    ui.set_max_width(right_w);
                     render_protection_and_actions(ui, state, s);
                 },
             );
@@ -953,14 +951,15 @@ pub fn ui(
                     if ui.button(s.btn_save_recovery_sheet).clicked() {
                         save_sheet_phrase = Some(Zeroizing::new(prompt.phrase.clone()));
                     }
-                    ui.add_enabled_ui(can_launch_recovery_prompt(prompt, busy_now), |ui| {
-                        if ui
-                            .add(theme::primary_button(s.btn_continue_encrypt, ui.visuals()))
-                            .clicked()
-                        {
-                            launch = true;
-                        }
-                    });
+                    if ui
+                        .add_enabled(
+                            can_launch_recovery_prompt(prompt, busy_now),
+                            theme::primary_button(s.btn_continue_encrypt, ui.visuals()),
+                        )
+                        .clicked()
+                    {
+                        launch = true;
+                    }
                 });
             });
     }

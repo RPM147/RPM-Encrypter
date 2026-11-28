@@ -19,6 +19,12 @@ pub struct RpmApp {
     rx: mpsc::Receiver<WorkerUpdate>,
     cancel: Arc<AtomicBool>,
     theme_initialized: bool,
+    #[cfg(test)]
+    last_sidebar_width: f32,
+    #[cfg(test)]
+    last_central_width: f32,
+    #[cfg(test)]
+    last_content_width: f32,
 }
 
 impl RpmApp {
@@ -32,6 +38,12 @@ impl RpmApp {
             rx,
             cancel: Arc::new(AtomicBool::new(false)),
             theme_initialized: false,
+            #[cfg(test)]
+            last_sidebar_width: 0.0,
+            #[cfg(test)]
+            last_central_width: 0.0,
+            #[cfg(test)]
+            last_content_width: 0.0,
         }
     }
 
@@ -673,9 +685,9 @@ impl RpmApp {
                 });
             });
 
-        egui::Panel::left("sidebar")
+        let sidebar_resp = egui::Panel::left("sidebar")
             .resizable(false)
-            .default_size(214.0)
+            .exact_size(214.0)
             .frame(
                 egui::Frame::NONE
                     .fill(theme::sidebar_fill(&style.visuals))
@@ -699,7 +711,9 @@ impl RpmApp {
 
                 ui.with_layout(egui::Layout::bottom_up(egui::Align::Min), |ui| {
                     ui.add_space(4.0);
-                    let half_w = ((ui.available_width() - 6.0) * 0.5).max(60.0);
+                    let inner_w = ui.available_width().floor().max(120.0);
+                    let spacing_x = ui.spacing().item_spacing.x;
+                    let half_w = ((inner_w - spacing_x) * 0.5).floor().max(56.0);
                     ui.horizontal(|ui| {
                         if ui
                             .add_sized(
@@ -734,7 +748,7 @@ impl RpmApp {
                         .add_enabled(
                             has_session_data,
                             egui::Button::new(s.btn_clear_session)
-                                .min_size(egui::vec2(ui.available_width(), 30.0))
+                                .min_size(egui::vec2(inner_w, 30.0))
                                 .corner_radius(egui::CornerRadius::same(6)),
                         )
                         .on_hover_text(s.clear_session_tip)
@@ -744,8 +758,13 @@ impl RpmApp {
                     }
                 });
             });
+        #[cfg(test)]
+        {
+            self.last_sidebar_width = sidebar_resp.response.rect.width();
+        }
+        let _ = sidebar_resp;
 
-        egui::CentralPanel::default()
+        let central_resp = egui::CentralPanel::default()
             .frame(
                 egui::Frame::NONE
                     .fill(style.visuals.panel_fill)
@@ -759,7 +778,7 @@ impl RpmApp {
                         .corner_radius(8.0)
                         .inner_margin(12.0)
                         .show(ui, |ui| {
-                            ui.set_min_width((ui.available_width() - 24.0).max(0.0));
+                            ui.set_min_width(ui.available_width().floor().max(0.0));
                             ui.centered_and_justified(|ui| {
                                 ui.strong(s.drop_banner);
                             });
@@ -767,7 +786,7 @@ impl RpmApp {
                     ui.add_space(10.0);
                 }
 
-                egui::ScrollArea::vertical()
+                let scroll_out = egui::ScrollArea::vertical()
                     .auto_shrink([false, false])
                     .show(ui, |ui| {
                         match self.state.active_tab {
@@ -900,7 +919,17 @@ impl RpmApp {
                             });
                         }
                     });
+                #[cfg(test)]
+                {
+                    self.last_content_width = scroll_out.content_size.x;
+                }
+                let _ = scroll_out;
             });
+        #[cfg(test)]
+        {
+            self.last_central_width = central_resp.response.rect.width();
+        }
+        let _ = central_resp;
 
         self.maybe_start_next_queued_job(ctx);
     }
@@ -926,6 +955,9 @@ mod preview_tests {
             rx,
             cancel: Arc::new(AtomicBool::new(false)),
             theme_initialized: false,
+            last_sidebar_width: 0.0,
+            last_central_width: 0.0,
+            last_content_width: 0.0,
         }
     }
 
@@ -2202,5 +2234,65 @@ mod preview_tests {
                 p.display()
             );
         }
+    }
+
+    #[test]
+    fn sidebar_and_central_panel_widths_stay_stable_across_frames_and_tabs() {
+        let mut failures = Vec::new();
+        for (lang, theme_mode, viewport_w) in [
+            (AppLanguage::Tr, ThemeMode::Dark, 1080.0_f32),
+            (AppLanguage::Tr, ThemeMode::Dark, 1280.0_f32),
+            (AppLanguage::En, ThemeMode::Light, 1280.0_f32),
+            (AppLanguage::En, ThemeMode::Dark, 1920.0_f32),
+            (AppLanguage::Tr, ThemeMode::Dark, 860.0_f32),
+        ] {
+            let ctx = egui::Context::default();
+            let mut app = isolated_app();
+            app.state.config.language = lang;
+            app.state.config.theme = theme_mode;
+            app.state.encrypt.set_hidden_enabled(true);
+
+            for tab in Tab::ALL {
+                app.state.select_tab(tab);
+                for frame in 0..15 {
+                    let raw = egui::RawInput {
+                        screen_rect: Some(egui::Rect::from_min_size(
+                            egui::Pos2::ZERO,
+                            egui::vec2(viewport_w, 800.0),
+                        )),
+                        ..Default::default()
+                    };
+                    let mut out = ctx.run_ui(raw, |ui| {
+                        app.render_ui(ui);
+                    });
+                    out.textures_delta.clear();
+                    let expected_central = viewport_w - 214.0;
+                    if (app.last_sidebar_width - 214.0).abs() > 2.0 {
+                        failures.push(format!(
+                            "sidebar drifted on {tab:?} ({lang:?}/{theme_mode:?} @{viewport_w}) frame {frame}: width={}",
+                            app.last_sidebar_width
+                        ));
+                    }
+                    if (app.last_central_width - expected_central).abs() > 4.0 {
+                        failures.push(format!(
+                            "central panel overflowed/squeezed on {tab:?} ({lang:?}/{theme_mode:?} @{viewport_w}) frame {frame}: width={} expected={expected_central}",
+                            app.last_central_width
+                        ));
+                    }
+                    if app.last_content_width > app.last_central_width - 30.0 {
+                        failures.push(format!(
+                            "content overflowed central panel on {tab:?} ({lang:?}/{theme_mode:?} @{viewport_w}) frame {frame}: content={} central={}",
+                            app.last_content_width, app.last_central_width
+                        ));
+                    }
+                }
+            }
+        }
+        assert!(
+            failures.is_empty(),
+            "layout regressions ({}):\n{}",
+            failures.len(),
+            failures.into_iter().take(20).collect::<Vec<_>>().join("\n")
+        );
     }
 }

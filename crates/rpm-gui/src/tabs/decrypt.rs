@@ -97,7 +97,9 @@ pub fn ui(
 
         let mut remove_idx = None;
         theme::dropzone_frame(ui.visuals()).show(ui, |ui| {
-            ui.set_min_width((ui.available_width() - 4.0).max(0.0));
+            let inner = ui.available_width().floor().max(0.0);
+            ui.set_min_width(inner);
+            ui.set_max_width(inner);
             egui::ScrollArea::vertical()
                 .id_salt("dec_sources")
                 .auto_shrink([false, true])
@@ -151,15 +153,16 @@ pub fn ui(
         egui::Grid::new("dec_creds_grid")
             .num_columns(2)
             .spacing([14.0, 8.0])
-            .min_col_width(140.0)
+            .min_col_width(120.0)
             .show(ui, |ui| {
                 if !state.decrypt.use_recovery {
                     ui.label(s.lbl_password);
                     ui.horizontal(|ui| {
+                        let pw_w = (ui.available_width() - 88.0).clamp(140.0, 300.0);
                         ui.add(
                             egui::TextEdit::singleline(&mut state.decrypt.password)
                                 .password(!state.decrypt.show_password)
-                                .desired_width(300.0),
+                                .desired_width(pw_w),
                         );
                         let toggle_lbl = if state.decrypt.show_password {
                             s.btn_hide
@@ -171,26 +174,11 @@ pub fn ui(
                         }
                     });
                     ui.end_row();
-
-                    ui.label(s.lbl_keyfile_if_bound);
-                    ui.horizontal(|ui| {
-                        if let Some(ref kf) = state.decrypt.keyfile {
-                            ui.label(kf.display().to_string());
-                            if ui.small_button(s.btn_clear).clicked() {
-                                state.decrypt.keyfile = None;
-                            }
-                        } else if ui.button(s.btn_select_keyfile).clicked() {
-                            if let Some(kf) = rfd::FileDialog::new().pick_file() {
-                                state.decrypt.keyfile = Some(kf);
-                            }
-                        }
-                    });
-                    ui.end_row();
                 }
 
                 ui.label(s.lbl_output_folder);
                 ui.horizontal(|ui| {
-                    let field_w = (ui.available_width() - 96.0).clamp(180.0, 440.0);
+                    let field_w = (ui.available_width() - 96.0).clamp(140.0, 440.0);
                     ui.add(
                         egui::TextEdit::singleline(&mut state.decrypt.output_dir)
                             .desired_width(field_w),
@@ -203,34 +191,51 @@ pub fn ui(
                 });
                 ui.end_row();
             });
+
+        if !state.decrypt.use_recovery {
+            ui.add_space(4.0);
+            ui.horizontal_wrapped(|ui| {
+                ui.label(s.lbl_keyfile_if_bound);
+                if let Some(ref kf) = state.decrypt.keyfile {
+                    ui.label(kf.display().to_string());
+                    if ui.small_button(s.btn_clear).clicked() {
+                        state.decrypt.keyfile = None;
+                    }
+                } else if ui.button(s.btn_select_keyfile).clicked() {
+                    if let Some(kf) = rfd::FileDialog::new().pick_file() {
+                        state.decrypt.keyfile = Some(kf);
+                    }
+                }
+            });
+        }
     });
 
     ui.add_space(12.0);
     ui.horizontal(|ui| {
-        ui.add_enabled_ui(!state.busy, |ui| {
-            if ui
-                .add(theme::primary_button(s.btn_decrypt_now, ui.visuals()))
-                .clicked()
-            {
-                if let Some(req) = take_validated_decrypt_request(state, s) {
-                    let (scope, job_cancel) =
-                        state.begin_transfer_job(s.status_dec_running, cancel);
-                    worker::spawn_decrypt_scoped(
-                        ctx.clone(),
-                        tx.clone(),
-                        job_cancel,
-                        Some(scope),
-                        req.vaults,
-                        req.use_recovery,
-                        req.secret,
-                        req.keyfile,
-                        req.output_dir,
-                        usize::from(state.config.pipeline_threads),
-                        state.config.language,
-                    );
-                }
+        if ui
+            .add_enabled(
+                !state.busy,
+                theme::primary_button(s.btn_decrypt_now, ui.visuals()),
+            )
+            .clicked()
+        {
+            if let Some(req) = take_validated_decrypt_request(state, s) {
+                let (scope, job_cancel) = state.begin_transfer_job(s.status_dec_running, cancel);
+                worker::spawn_decrypt_scoped(
+                    ctx.clone(),
+                    tx.clone(),
+                    job_cancel,
+                    Some(scope),
+                    req.vaults,
+                    req.use_recovery,
+                    req.secret,
+                    req.keyfile,
+                    req.output_dir,
+                    usize::from(state.config.pipeline_threads),
+                    state.config.language,
+                );
             }
-        });
+        }
         if ui
             .add(egui::Button::new(s.btn_add_to_queue).min_size(egui::vec2(120.0, 34.0)))
             .clicked()

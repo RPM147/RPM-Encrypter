@@ -2,6 +2,12 @@
 
 > **English** (default) · [Türkçe](CHANGELOG.tr.md)
 
+## v4.7.3
+
+- **Fixed Sidebar Runaway Expansion & Rightward Drift (`rpm-gui`):** Locked the left sidebar to an exact `214 px` width (`Panel::exact_size(214.0)`) and fixed the bottom `TR/EN` + `Light/Dark` button spacing calculation so the sidebar can no longer grow `+2 px` per frame and push the central workspace off the right edge of the window.
+- **Fixed Action Row Wrapping & Horizontal Overflow Across All Tabs (`rpm-gui`):** Replaced nested `add_enabled_ui` scopes inside `horizontal_wrapped` rows (which caused vertical gaps on **Inspect**) with direct `ui.add_enabled` widgets; enforced exact `min_width` and `max_width` inside `section_card` and `dropzone_frame`; removed double-gap spacing in 2-column **Encrypt** and **Vault Diff** layouts; tightened `TextEdit + Show/Hide` margins and responsive strength meter width so all six tabs render with zero horizontal overflow in both Turkish and English from `860 px` to `1920 px`.
+- **Multi-Frame Headless Layout Regression Guard (`rpm-gui`):** Added a 15-frame-per-tab headless layout test across all six tabs, Dark/Light themes, TR/EN locales, expanded Hidden Vault mode, and `860 / 1080 / 1280 / 1920 px` viewports asserting pinned sidebar width and zero content overflow.
+
 ## v4.7.2
 
 - **Pure-Rust UI Restoration — Black, Graphite Grey & Cobalt Blue Theme (`rpm-gui`):** Replaced the legacy neon teal-green palette with a cohesive matte obsidian (`#0B0D10`), graphite grey (`#161A22`), and cobalt blue (`#3B82F6` dark / `#2563EB` light) theme across both Dark and Light modes with zero new crates and zero changes to Vault Format v5 or cryptographic/storage layers.

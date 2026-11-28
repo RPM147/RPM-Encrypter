@@ -2,6 +2,12 @@
 
 > [English](CHANGELOG.md) (varsayılan) · **Türkçe**
 
+## v4.7.3
+
+- **Kenar Çubuğu Genişleme ve Arayüzün Sağa Kayma Hatası Düzeltildi (`rpm-gui`):** Sol kenar çubuğu tam `214 px` genişliğe kilitlendi (`Panel::exact_size(214.0)`) ve alt `TR/EN` + `Açık/Koyu` düğme genişlik hesabı düzeltilerek kenar çubuğunun her karede `+2 px` büyüyüp orta içerik alanını pencerenin sağına itmesi giderildi.
+- **Tüm Sekmelerde Düğme Satırı ve Yatay Taşma Düzeltmeleri (`rpm-gui`):** **İncele** sekmesindeki büyük dikey boşluğa yol açan `horizontal_wrapped` içi iç içe `add_enabled_ui` blokları doğrudan `ui.add_enabled` çağrılarıyla değiştirildi; `section_card` ve `dropzone_frame` için hem `min_width` hem `max_width` sınırlandı; iki sütunlu **Şifrele** ve **Kasa Karşılaştırma** düzenlerindeki çift boşluk taşması ve Türkçe `Parola + Göster` genişlik marjları giderilerek `860 px–1920 px` aralığında tüm sekmeler sıfır yatay taşmayla hizalandı.
+- **Çok Kareli Başsız (Headless) Düzen Regresyon Testi (`rpm-gui`):** Altı sekmenin tamamı, Koyu/Açık tema, TR/EN dil, açık Gizli Kasa paneli ve `860 / 1080 / 1280 / 1920 px` çözünürlüklerde her sekme için 15 kare boyunca kenar çubuğu sabitliğini ve sıfır taşmayı doğrulayan test eklendi.
+
 ## v4.7.2
 
 - **Saf Rust Arayüz Restorasyonu — Siyah, Grafit Gri ve Kobalt Mavi Tema (`rpm-gui`):** Eski neon yeşil-turkuaz renk paleti, hiçbir yeni harici kütüphane eklenmeden ve Vault Format v5 ya da kriptografi/depolama katmanlarına dokunulmadan hem Koyu hem Açık modda tutarlı mat siyah (`#0B0D10`), grafit gri (`#161A22`) ve kobalt mavi (`#3B82F6` koyu / `#2563EB` açık) temayla yenilendi.

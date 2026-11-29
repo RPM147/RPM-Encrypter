@@ -2,6 +2,13 @@
 
 > **English** (default) · [Türkçe](CHANGELOG.tr.md)
 
+## v4.7.7
+
+- **Inspect-First Read-Only Wipe Verification & Concurrent-Writer Classification (`rpm-storage`, `rpm-cli`, `rpm-gui`):** Refactored `SecureWiper` (`wipe_file_detailed`, `wipe_packed_plan`) to inspect file identity, length, and `nlink` read-only with read+write+delete sharing before requesting write access, preventing sharing/permission errors on peer-read-locked Windows hard links and Unix `0o444` hard links, and classifying live concurrent same-size modifications as `Preserved (ContentChanged)` rather than wipe errors.
+- **Source-Directory Recovery Overwrite Guard & Private Atomic Recovery Creation (`rpm-storage`, `rpm-cli`):** Extended `check_encrypt_output_conflicts` to check directory containment (`path_is_within_dir`) across all source and hidden source directories even when `--wipe` is disabled; added `atomic_write_private` creating staging files with `0o600` on Unix before writing secret recovery phrases or HTML sheets.
+- **Windows Symlink/Reparse-Point & Relative Long-Path Hardening (`rpm-storage`):** Added `FILE_FLAG_OPEN_REPARSE_POINT` + reparse-tag verification (`open_regular_file` / `open_regular_nofollow_readonly`) and Unix `O_NOFOLLOW` across packager and wiper; resolved Windows relative paths before applying `\\?\` extended-length prefixing in `long_fs_path` and resolved NTFS junction reparse points in `resolve_path_best_effort`; fixed non-Windows `clippy::needless_bool` in `split::is_link_metadata`.
+- **Hidden-Vault Progress Timer & GUI Wipe Status Polish (`rpm-cli`, `rpm-gui`):** Started `CliProgressReporter` after hidden password/keyfile prompts so interactive input time does not skew throughput/ETA; aligned GUI `is_final` check for 0-byte transfers and refined localized TR/EN wipe notice suffixes to distinguish preserved sources, hard-link-only overwrite skips, and wipe warnings.
+
 ## v4.7.6
 
 - **Enforced Pack/Unpack Archive Path & Limit Parity (`rpm-storage`, `rpm-cli`, `rpm-gui`):** Enforced `UnpackLimits::default()` (`max_path_depth = 128`, `max_file_count = 500_000`, `max_total_bytes = 64 GiB`) and `sanitize_archive_path` in both `collect_manifest` and the live tar packer (`append_recursive`) so encryption can never succeed and publish a vault (or wipe sources) for an archive that extraction would reject. Added Windows extended-length (`\\?\`) path handling so valid 128-component trees pack, unpack, and clean up reliably regardless of `LongPathsEnabled`.

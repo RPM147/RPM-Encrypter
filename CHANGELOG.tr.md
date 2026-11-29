@@ -2,6 +2,13 @@
 
 > [English](CHANGELOG.md) (varsayılan) · **Türkçe**
 
+## v4.7.7
+
+- **Önce Salt-Okunur İncelemeli Silme Doğrulaması ve Eşzamanlı Yazıcı Sınıflandırması (`rpm-storage`, `rpm-cli`, `rpm-gui`):** `SecureWiper` (`wipe_file_detailed`, `wipe_packed_plan`) yazma erişimi istemeden önce dosya kimliğini, uzunluğunu ve `nlink` sayısını okuma+yazma+silme paylaşımıyla salt-okunur inceleyecek şekilde yenilendi; böylece kilitli Windows sabit bağlantıları ile Unix `0o444` sabit bağlantılarında paylaşım/izin hatası önlendi ve paketleme ile silme arasında başka bir sürecin yaptığı aynı boyutlu canlı değişiklikler silme hatası yerine `Korundu (ContentChanged)` olarak sınıflandırıldı.
+- **Kaynak Klasörü İçi Kurtarma Çakışma Koruması ve Özel Atomik Kurtarma Yazımı (`rpm-storage`, `rpm-cli`):** `check_encrypt_output_conflicts`, `--wipe` kapalıyken bile tüm kaynak ve gizli kaynak klasörleri için dizin kapsama denetimi (`path_is_within_dir`) yapacak şekilde genişletildi; kurtarma metinleri ve HTML kartları için Unix’te gizli baytlar yazılmadan önce `0o600` izinli geçici dosya oluşturan `atomic_write_private` eklendi.
+- **Windows Sembolik Bağ / Reparse-Point ve Göreli Uzun Yol Sertleştirmesi (`rpm-storage`):** Paketleyici ve silicide `FILE_FLAG_OPEN_REPARSE_POINT` + reparse-etiketi doğrulaması (`open_regular_file` / `open_regular_nofollow_readonly`) ile Unix `O_NOFOLLOW` eklendi; Windows’ta `long_fs_path` işlevinin `\\?\` öneki öncesi göreli yolları mutlak yola çözmesi ve `resolve_path_best_effort` işlevinin NTFS junction noktalarını çözmesi sağlandı; `split::is_link_metadata` içindeki Windows dışı `clippy::needless_bool` uyarısı giderildi.
+- **Gizli Kasa İlerleme Zamanlayıcısı ve GUI Silme Durum İyileştirmeleri (`rpm-cli`, `rpm-gui`):** Etkileşimli gizli parola/keyfile giriş süresinin aktarım hızını ve ETA’yı bozmaması için `CliProgressReporter` gizli kimlik doğrulaması sonrasına alındı; GUI’de `0` baytlı aktarımlar için `is_final` kontrolü hizalandı ve korunan kaynaklar, yalnızca sabit bağlantı atlamaları ile silme uyarılarını ayırt eden Türkçe/İngilizce silme özetleri eklendi.
+
 ## v4.7.6
 
 - **Paketleme ve Çıkarma Yol/Sınır Eşitliği Sağlandı (`rpm-storage`, `rpm-cli`, `rpm-gui`):** `UnpackLimits::default()` (`max_path_depth = 128`, `max_file_count = 500_000`, `max_total_bytes = 64 GiB`) ve `sanitize_archive_path` denetimleri hem `collect_manifest` hem de canlı tar paketleyicisine (`append_recursive`) uygulandı; böylece geri açarken reddedilecek 129+ derinlikli bir yapı için tamamlanmış kasa yayımlanması veya kaynakların silinmesi önlendi. Geçerli 128 bileşenli ağaçların Windows’ta `LongPathsEnabled` ayarından bağımsız biçimde paketlenip çözülmesi için `\\?\` uzun yol desteği eklendi.

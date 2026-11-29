@@ -2,6 +2,10 @@
 
 > **English** (default) · [Türkçe](CHANGELOG.tr.md)
 
+## v4.7.8
+
+- Encryption now stops if a source file ends before its declared archive size. The incomplete vault is discarded and source wiping is skipped. This applies to both compressed and uncompressed archives.
+
 ## v4.7.7
 
 - **Inspect-First Read-Only Wipe Verification & Concurrent-Writer Classification (`rpm-storage`, `rpm-cli`, `rpm-gui`):** Refactored `SecureWiper` (`wipe_file_detailed`, `wipe_packed_plan`) to inspect file identity, length, and `nlink` read-only with read+write+delete sharing before requesting write access, preventing sharing/permission errors on peer-read-locked Windows hard links and Unix `0o444` hard links, and classifying live concurrent same-size modifications as `Preserved (ContentChanged)` rather than wipe errors.

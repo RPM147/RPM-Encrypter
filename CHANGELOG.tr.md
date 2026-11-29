@@ -2,6 +2,10 @@
 
 > [English](CHANGELOG.md) (varsayılan) · **Türkçe**
 
+## v4.7.8
+
+- Paketleme sırasında bir kaynak dosya arşiv başlığındaki boyuta ulaşmadan biterse şifreleme durur. Yarım kasa kaldırılır ve kaynak silme adımı atlanır. Denetim sıkıştırılmış ve sıkıştırılmamış arşivlerde uygulanır.
+
 ## v4.7.7
 
 - **Önce Salt-Okunur İncelemeli Silme Doğrulaması ve Eşzamanlı Yazıcı Sınıflandırması (`rpm-storage`, `rpm-cli`, `rpm-gui`):** `SecureWiper` (`wipe_file_detailed`, `wipe_packed_plan`) yazma erişimi istemeden önce dosya kimliğini, uzunluğunu ve `nlink` sayısını okuma+yazma+silme paylaşımıyla salt-okunur inceleyecek şekilde yenilendi; böylece kilitli Windows sabit bağlantıları ile Unix `0o444` sabit bağlantılarında paylaşım/izin hatası önlendi ve paketleme ile silme arasında başka bir sürecin yaptığı aynı boyutlu canlı değişiklikler silme hatası yerine `Korundu (ContentChanged)` olarak sınıflandırıldı.

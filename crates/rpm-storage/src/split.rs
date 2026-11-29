@@ -148,6 +148,22 @@ pub fn path_dedup_key(path: &Path) -> PathDedupKey {
     PathDedupKey(os_name_key(canonicalize_best_effort(path).as_os_str()))
 }
 
+fn is_link_metadata(meta: &fs::Metadata) -> bool {
+    if meta.file_type().is_symlink() {
+        return true;
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::MetadataExt;
+        const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x0400;
+        (meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT) != 0
+    }
+    #[cfg(not(windows))]
+    {
+        false
+    }
+}
+
 fn resolve_path_best_effort(path: &Path) -> PathBuf {
     let mut current = if path.is_absolute() {
         path.to_path_buf()
@@ -187,7 +203,7 @@ fn resolve_path_best_effort(path: &Path) -> PathBuf {
                 Component::Normal(part) => {
                     resolved.push(part);
                     if let Ok(meta) = fs::symlink_metadata(&resolved) {
-                        if meta.file_type().is_symlink() {
+                        if is_link_metadata(&meta) {
                             if let Ok(link_target) = fs::read_link(&resolved) {
                                 let base = if link_target.is_absolute() {
                                     link_target
@@ -320,6 +336,9 @@ pub fn check_encrypt_output_conflicts(
             if protected_variants
                 .iter()
                 .any(|pv| pv.iter().any(|(_, pk)| pk == cand_key))
+                || protected_paths
+                    .iter()
+                    .any(|protected| path_is_within_dir(cand_path, protected))
             {
                 return Err(StorageError::InvalidPath(format!(
                     "{flag} cannot overwrite a source or keyfile path"

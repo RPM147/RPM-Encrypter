@@ -21,7 +21,7 @@ use rpm_core::{
 use rpm_storage::config::AppLanguage;
 use rpm_storage::shell_integration;
 use rpm_storage::{
-    atomic_write, check_compartment_sources, check_encrypt_output_conflicts,
+    atomic_write_private, check_compartment_sources, check_encrypt_output_conflicts,
     check_recovery_targets_against_outputs, check_vault_integrity_with_parts_and_threads,
     check_wipe_targets, decrypt_vault_v5_with_stealth_kdf_and_threads, discover_split_parts,
     encrypt_hidden_sources_v5_split_with_threads,
@@ -285,15 +285,10 @@ fn write_recovery_text_file(path: &Path, phrase: &str) -> Result<(), StorageErro
             path.display()
         )));
     }
-    atomic_write(path, |writer| {
+    atomic_write_private(path, |writer| {
         writeln!(writer, "{phrase}")?;
         Ok(())
     })?;
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        fs::set_permissions(path, fs::Permissions::from_mode(0o600))?;
-    }
     Ok(())
 }
 
@@ -594,26 +589,6 @@ where
                 unique_path(&base_dir.join(format!("{base_name}.vault")))
             };
 
-            let mut protected_paths: Vec<&Path> = Vec::new();
-            for p in keyfile.iter().chain(&hidden_keyfile) {
-                protected_paths.push(p.as_path());
-            }
-            for s in sources.iter().chain(&hidden) {
-                if s.is_file() {
-                    protected_paths.push(s.as_path());
-                }
-            }
-            if let Err(err) = check_encrypt_output_conflicts(
-                &out_vault,
-                split_mb.is_some(),
-                recovery_out.as_deref(),
-                recovery_sheet.as_deref(),
-                &protected_paths,
-            ) {
-                let _ = writeln!(stderr, "Error: {err}");
-                return 1;
-            }
-
             if wipe {
                 if let Err(err) = check_wipe_targets(
                     sources.iter().chain(&hidden),
@@ -630,6 +605,24 @@ where
                     let _ = writeln!(stderr, "Error: {err}");
                     return 1;
                 }
+            }
+
+            let mut protected_paths: Vec<&Path> = Vec::new();
+            for p in keyfile.iter().chain(&hidden_keyfile) {
+                protected_paths.push(p.as_path());
+            }
+            for s in sources.iter().chain(&hidden) {
+                protected_paths.push(s.as_path());
+            }
+            if let Err(err) = check_encrypt_output_conflicts(
+                &out_vault,
+                split_mb.is_some(),
+                recovery_out.as_deref(),
+                recovery_sheet.as_deref(),
+                &protected_paths,
+            ) {
+                let _ = writeln!(stderr, "Error: {err}");
+                return 1;
             }
 
             let keyfile_hash = match load_keyfile(keyfile.as_deref()) {
@@ -653,84 +646,8 @@ where
                 }
             };
 
-            let rec_entropy = generate_recovery_entropy();
-            let phrase = match entropy_to_mnemonic(&rec_entropy) {
-                Ok(p) => p,
-                Err(e) => {
-                    let _ = writeln!(stderr, "Error: {e}");
-                    return 1;
-                }
-            };
-
-            let reporter = CliProgressReporter::new(progress, stderr_is_tty, "Encrypting");
-
-            let container_size_bytes = container_mb.map(|mb| mb * MIB);
-            let split_part_bytes = split_mb.map(|mb| mb * MIB);
-            let enc_res: Result<(Vec<PathBuf>, PackedWipePlan), StorageError> = if hidden.is_empty()
-            {
-                let opts = EncryptOptions {
-                    stealth,
-                    reed_solomon,
-                    kdf,
-                    recovery_key: Some(rec_entropy),
-                    keyfile_hash,
-                    compressed: !no_compress,
-                    container_size_bytes,
-                    ..Default::default()
-                };
-                if let Some(part_bytes) = split_part_bytes {
-                    if wipe {
-                        encrypt_sources_v5_split_with_threads_and_wipe_plan(
-                            &sources,
-                            &out_vault,
-                            part_bytes,
-                            password.as_bytes(),
-                            &opts,
-                            usize::from(threads),
-                            reporter.callback(),
-                            Arc::clone(&cancel),
-                            |_| {},
-                        )
-                        .map(|(_, _, parts, plan)| (parts, plan))
-                    } else {
-                        encrypt_sources_v5_split_with_threads(
-                            &sources,
-                            &out_vault,
-                            part_bytes,
-                            password.as_bytes(),
-                            &opts,
-                            usize::from(threads),
-                            reporter.callback(),
-                            Arc::clone(&cancel),
-                            |_| {},
-                        )
-                        .map(|(_, _, parts)| (parts, PackedWipePlan::default()))
-                    }
-                } else if wipe {
-                    encrypt_sources_v5_with_threads_and_wipe_plan(
-                        &sources,
-                        &out_vault,
-                        password.as_bytes(),
-                        &opts,
-                        usize::from(threads),
-                        reporter.callback(),
-                        Arc::clone(&cancel),
-                        |_| {},
-                    )
-                    .map(|(_, _, plan)| (vec![out_vault.clone()], plan))
-                } else {
-                    encrypt_sources_v5_with_threads(
-                        &sources,
-                        &out_vault,
-                        password.as_bytes(),
-                        &opts,
-                        usize::from(threads),
-                        reporter.callback(),
-                        Arc::clone(&cancel),
-                        |_| {},
-                    )
-                    .map(|_| (vec![out_vault.clone()], PackedWipePlan::default()))
-                }
+            let hidden_creds = if hidden.is_empty() {
+                None
             } else {
                 let hidden_password = match read_secret_line(
                     "Hidden password: ",
@@ -751,81 +668,163 @@ where
                         return 1;
                     }
                 };
-                let opts = HiddenEncryptOptions {
-                    stealth,
-                    reed_solomon,
-                    kdf,
-                    container_size_bytes: container_size_bytes
-                        .expect("--hidden requires --container-mb"),
-                    decoy_recovery_key: Some(rec_entropy),
-                    decoy_keyfile_hash: keyfile_hash,
-                    decoy_compressed: !no_compress,
-                    hidden_keyfile_hash,
-                    hidden_compressed: !hidden_no_compress,
-                    ..Default::default()
-                };
-                if let Some(part_bytes) = split_part_bytes {
-                    if wipe {
-                        encrypt_hidden_sources_v5_split_with_threads_and_wipe_plan(
-                            &sources,
-                            &hidden,
-                            &out_vault,
-                            part_bytes,
-                            password.as_bytes(),
-                            hidden_password.as_bytes(),
-                            &opts,
-                            usize::from(threads),
-                            reporter.callback(),
-                            Arc::clone(&cancel),
-                            |_| {},
-                        )
-                        .map(|(_, _, _, parts, plan)| (parts, plan))
-                    } else {
-                        encrypt_hidden_sources_v5_split_with_threads(
-                            &sources,
-                            &hidden,
-                            &out_vault,
-                            part_bytes,
-                            password.as_bytes(),
-                            hidden_password.as_bytes(),
-                            &opts,
-                            usize::from(threads),
-                            reporter.callback(),
-                            Arc::clone(&cancel),
-                            |_| {},
-                        )
-                        .map(|(_, _, _, parts)| (parts, PackedWipePlan::default()))
-                    }
-                } else if wipe {
-                    encrypt_hidden_sources_v5_with_threads_and_wipe_plan(
-                        &sources,
-                        &hidden,
-                        &out_vault,
-                        password.as_bytes(),
-                        hidden_password.as_bytes(),
-                        &opts,
-                        usize::from(threads),
-                        reporter.callback(),
-                        Arc::clone(&cancel),
-                        |_| {},
-                    )
-                    .map(|(_, _, _, plan)| (vec![out_vault.clone()], plan))
-                } else {
-                    encrypt_hidden_sources_v5_with_threads(
-                        &sources,
-                        &hidden,
-                        &out_vault,
-                        password.as_bytes(),
-                        hidden_password.as_bytes(),
-                        &opts,
-                        usize::from(threads),
-                        reporter.callback(),
-                        Arc::clone(&cancel),
-                        |_| {},
-                    )
-                    .map(|_| (vec![out_vault.clone()], PackedWipePlan::default()))
+                Some((hidden_password, hidden_keyfile_hash))
+            };
+
+            let rec_entropy = generate_recovery_entropy();
+            let phrase = match entropy_to_mnemonic(&rec_entropy) {
+                Ok(p) => p,
+                Err(e) => {
+                    let _ = writeln!(stderr, "Error: {e}");
+                    return 1;
                 }
             };
+
+            let reporter = CliProgressReporter::new(progress, stderr_is_tty, "Encrypting");
+
+            let container_size_bytes = container_mb.map(|mb| mb * MIB);
+            let split_part_bytes = split_mb.map(|mb| mb * MIB);
+            let enc_res: Result<(Vec<PathBuf>, PackedWipePlan), StorageError> =
+                if let Some((hidden_password, hidden_keyfile_hash)) = hidden_creds {
+                    let opts = HiddenEncryptOptions {
+                        stealth,
+                        reed_solomon,
+                        kdf,
+                        container_size_bytes: container_size_bytes
+                            .expect("--hidden requires --container-mb"),
+                        decoy_recovery_key: Some(rec_entropy),
+                        decoy_keyfile_hash: keyfile_hash,
+                        decoy_compressed: !no_compress,
+                        hidden_keyfile_hash,
+                        hidden_compressed: !hidden_no_compress,
+                        ..Default::default()
+                    };
+                    if let Some(part_bytes) = split_part_bytes {
+                        if wipe {
+                            encrypt_hidden_sources_v5_split_with_threads_and_wipe_plan(
+                                &sources,
+                                &hidden,
+                                &out_vault,
+                                part_bytes,
+                                password.as_bytes(),
+                                hidden_password.as_bytes(),
+                                &opts,
+                                usize::from(threads),
+                                reporter.callback(),
+                                Arc::clone(&cancel),
+                                |_| {},
+                            )
+                            .map(|(_, _, _, parts, plan)| (parts, plan))
+                        } else {
+                            encrypt_hidden_sources_v5_split_with_threads(
+                                &sources,
+                                &hidden,
+                                &out_vault,
+                                part_bytes,
+                                password.as_bytes(),
+                                hidden_password.as_bytes(),
+                                &opts,
+                                usize::from(threads),
+                                reporter.callback(),
+                                Arc::clone(&cancel),
+                                |_| {},
+                            )
+                            .map(|(_, _, _, parts)| (parts, PackedWipePlan::default()))
+                        }
+                    } else if wipe {
+                        encrypt_hidden_sources_v5_with_threads_and_wipe_plan(
+                            &sources,
+                            &hidden,
+                            &out_vault,
+                            password.as_bytes(),
+                            hidden_password.as_bytes(),
+                            &opts,
+                            usize::from(threads),
+                            reporter.callback(),
+                            Arc::clone(&cancel),
+                            |_| {},
+                        )
+                        .map(|(_, _, _, plan)| (vec![out_vault.clone()], plan))
+                    } else {
+                        encrypt_hidden_sources_v5_with_threads(
+                            &sources,
+                            &hidden,
+                            &out_vault,
+                            password.as_bytes(),
+                            hidden_password.as_bytes(),
+                            &opts,
+                            usize::from(threads),
+                            reporter.callback(),
+                            Arc::clone(&cancel),
+                            |_| {},
+                        )
+                        .map(|_| (vec![out_vault.clone()], PackedWipePlan::default()))
+                    }
+                } else {
+                    let opts = EncryptOptions {
+                        stealth,
+                        reed_solomon,
+                        kdf,
+                        recovery_key: Some(rec_entropy),
+                        keyfile_hash,
+                        compressed: !no_compress,
+                        container_size_bytes,
+                        ..Default::default()
+                    };
+                    if let Some(part_bytes) = split_part_bytes {
+                        if wipe {
+                            encrypt_sources_v5_split_with_threads_and_wipe_plan(
+                                &sources,
+                                &out_vault,
+                                part_bytes,
+                                password.as_bytes(),
+                                &opts,
+                                usize::from(threads),
+                                reporter.callback(),
+                                Arc::clone(&cancel),
+                                |_| {},
+                            )
+                            .map(|(_, _, parts, plan)| (parts, plan))
+                        } else {
+                            encrypt_sources_v5_split_with_threads(
+                                &sources,
+                                &out_vault,
+                                part_bytes,
+                                password.as_bytes(),
+                                &opts,
+                                usize::from(threads),
+                                reporter.callback(),
+                                Arc::clone(&cancel),
+                                |_| {},
+                            )
+                            .map(|(_, _, parts)| (parts, PackedWipePlan::default()))
+                        }
+                    } else if wipe {
+                        encrypt_sources_v5_with_threads_and_wipe_plan(
+                            &sources,
+                            &out_vault,
+                            password.as_bytes(),
+                            &opts,
+                            usize::from(threads),
+                            reporter.callback(),
+                            Arc::clone(&cancel),
+                            |_| {},
+                        )
+                        .map(|(_, _, plan)| (vec![out_vault.clone()], plan))
+                    } else {
+                        encrypt_sources_v5_with_threads(
+                            &sources,
+                            &out_vault,
+                            password.as_bytes(),
+                            &opts,
+                            usize::from(threads),
+                            reporter.callback(),
+                            Arc::clone(&cancel),
+                            |_| {},
+                        )
+                        .map(|_| (vec![out_vault.clone()], PackedWipePlan::default()))
+                    }
+                };
             reporter.finish(stderr);
             let (created_outputs, wipe_plan) = match enc_res {
                 Ok(outputs) => outputs,

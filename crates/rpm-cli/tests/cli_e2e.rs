@@ -1691,3 +1691,131 @@ fn cli_finding5_compressed_and_incompressible_progress_reach_100_without_positiv
     assert!(completed_line.contains("100% (8.0 MiB / 8.0 MiB)"));
     assert!(!completed_line.contains("ETA "));
 }
+
+#[test]
+fn cli_finding2_and_3_blocks_recovery_inside_source_dirs_without_wipe_and_guards_hidden_wipe() {
+    let dir = tempfile::tempdir().unwrap();
+    let src_dir = dir.path().join("src_folder");
+    let hidden_dir = dir.path().join("hidden_folder");
+    let out_dir = dir.path().join("vaults");
+    fs::create_dir_all(&src_dir).unwrap();
+    fs::create_dir_all(&hidden_dir).unwrap();
+    fs::create_dir_all(&out_dir).unwrap();
+
+    let important = src_dir.join("important.txt");
+    fs::write(&important, b"MY_PRECIOUS_SOURCE_FILE").unwrap();
+    let hidden_secret = hidden_dir.join("secret.txt");
+    fs::write(&hidden_secret, b"MY_HIDDEN_SOURCE_FILE").unwrap();
+
+    // 1. Without --wipe, --recovery-out and --recovery-sheet targeting an existing file inside
+    //    a source directory MUST be rejected before encryption, keeping the source file untouched.
+    for flag in ["--recovery-out", "--recovery-sheet"] {
+        let mut err = Vec::new();
+        let code = run_cli_args(
+            [
+                "rpm-encrypter-cli",
+                "encrypt",
+                src_dir.to_str().unwrap(),
+                "-o",
+                out_dir.to_str().unwrap(),
+                flag,
+                important.to_str().unwrap(),
+                "--password-stdin",
+            ],
+            &mut Cursor::new(b"NoOverwrite!1\n".to_vec()),
+            &mut Vec::new(),
+            &mut err,
+            Some(KdfParams::fast_test()),
+        );
+        assert_ne!(
+            code,
+            0,
+            "{flag} inside source folder must fail, stderr: {}",
+            String::from_utf8_lossy(&err)
+        );
+        assert_eq!(fs::read(&important).unwrap(), b"MY_PRECIOUS_SOURCE_FILE");
+    }
+
+    // 2. Without --wipe, --recovery-out targeting a file inside --hidden source directory MUST
+    //    also be rejected before encryption.
+    let mut hid_err = Vec::new();
+    let hid_code = run_cli_args(
+        [
+            "rpm-encrypter-cli",
+            "encrypt",
+            src_dir.to_str().unwrap(),
+            "--hidden",
+            hidden_dir.to_str().unwrap(),
+            "--container-mb",
+            "1",
+            "-o",
+            out_dir.to_str().unwrap(),
+            "--recovery-out",
+            hidden_secret.to_str().unwrap(),
+            "--password-stdin",
+        ],
+        &mut Cursor::new(b"OuterPw!1\nHiddenPw!1\n".to_vec()),
+        &mut Vec::new(),
+        &mut hid_err,
+        Some(KdfParams::fast_test()),
+    );
+    assert_ne!(
+        hid_code,
+        0,
+        "recovery target inside hidden source folder must fail, stderr: {}",
+        String::from_utf8_lossy(&hid_err)
+    );
+    assert_eq!(fs::read(&hidden_secret).unwrap(), b"MY_HIDDEN_SOURCE_FILE");
+    assert_eq!(fs::read_dir(&out_dir).unwrap().count(), 0);
+
+    // 3. Hidden vault with --wipe + deterministic pre-wipe mutation in the hidden folder:
+    //    unmodified decoy & hidden files are wiped; modified and late-added hidden files survive.
+    let decoy_dir = dir.path().join("decoy_wipe");
+    let hid_wipe_dir = dir.path().join("hidden_wipe");
+    fs::create_dir_all(&decoy_dir).unwrap();
+    fs::create_dir_all(&hid_wipe_dir).unwrap();
+    let decoy_clean = decoy_dir.join("decoy.txt");
+    let hid_clean = hid_wipe_dir.join("clean.txt");
+    let hid_mod = hid_wipe_dir.join("edited.txt");
+    let hid_added = hid_wipe_dir.join("late.txt");
+    fs::write(&decoy_clean, b"decoy-ok").unwrap();
+    fs::write(&hid_clean, b"hidden-ok").unwrap();
+    fs::write(&hid_mod, b"hidden-v1").unwrap();
+
+    let hook_mod = hid_mod.clone();
+    let hook_added = hid_added.clone();
+    let mut hw_err = Vec::new();
+    let hw_code = run_cli_args_with_pre_wipe_hook(
+        [
+            "rpm-encrypter-cli",
+            "encrypt",
+            decoy_dir.to_str().unwrap(),
+            "--hidden",
+            hid_wipe_dir.to_str().unwrap(),
+            "--container-mb",
+            "1",
+            "-o",
+            out_dir.to_str().unwrap(),
+            "--wipe",
+            "--password-stdin",
+        ],
+        &mut Cursor::new(b"OuterWipe!1\nHiddenWipe!1\n".to_vec()),
+        &mut Vec::new(),
+        &mut hw_err,
+        Some(KdfParams::fast_test()),
+        false,
+        Some(move || {
+            fs::write(&hook_mod, b"hidden-v2-updated").unwrap();
+            fs::write(&hook_added, b"hidden-late-file").unwrap();
+        }),
+    );
+    assert_eq!(hw_code, 0, "stderr: {}", String::from_utf8_lossy(&hw_err));
+    assert!(!decoy_clean.exists());
+    assert!(!decoy_dir.exists());
+    assert!(!hid_clean.exists());
+    assert_eq!(fs::read(&hid_mod).unwrap(), b"hidden-v2-updated");
+    assert_eq!(fs::read(&hid_added).unwrap(), b"hidden-late-file");
+    let hw_stderr = String::from_utf8(hw_err).unwrap();
+    assert!(hw_stderr.contains("edited.txt"), "stderr: {hw_stderr}");
+    assert!(hw_stderr.contains("late.txt"), "stderr: {hw_stderr}");
+}

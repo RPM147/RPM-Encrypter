@@ -16,7 +16,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use rpm_core::mnemonic_to_entropy;
 use zeroize::Zeroizing;
 
-use crate::atomic::atomic_write;
+use crate::atomic::atomic_write_private;
 use crate::config::AppLanguage;
 use crate::error::StorageError;
 use crate::packager::format_unix_rfc3339;
@@ -491,15 +491,10 @@ pub fn write_recovery_sheet_html(
         )));
     }
     let html = render_recovery_sheet_html(info)?;
-    atomic_write(path, |writer| {
+    atomic_write_private(path, |writer| {
         writer.write_all(html.as_bytes())?;
         Ok(())
     })?;
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600))?;
-    }
     Ok(())
 }
 

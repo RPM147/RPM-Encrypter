@@ -17,7 +17,10 @@ use tar::{Archive, Builder, EntryType, Header};
 
 use crate::error::StorageError;
 use crate::split::{os_name_key, path_dedup_key, OsNameKey, PathDedupKey};
-use crate::wiper::{file_handle_info, long_fs_path, PackedFileRecord, PackedWipePlan};
+use crate::wiper::{
+    file_handle_info, long_fs_path, open_regular_nofollow_readonly, OpenRegularError,
+    PackedFileRecord, PackedWipePlan,
+};
 
 /// Thread-safe registry of exact output/staging paths created during an encryption run.
 ///
@@ -176,7 +179,9 @@ pub fn assign_unique_roots(paths: &[PathBuf]) -> Vec<(PathBuf, String)> {
             .map(|s| format!(".{}", s.to_string_lossy()))
             .unwrap_or_default();
 
-        let is_dir = fs::symlink_metadata(p).map(|m| m.is_dir()).unwrap_or(false);
+        let is_dir = fs::symlink_metadata(long_fs_path(p))
+            .map(|m| m.is_dir())
+            .unwrap_or(false);
         let mut chosen = base_name.clone();
         let mut idx = 2usize;
         while used.contains(&chosen.to_lowercase()) {
@@ -445,6 +450,19 @@ fn append_recursive<W: Write>(
             return Ok(());
         }
         sanitize_archive_path(Path::new(arc_path), state.limits.max_path_depth)?;
+        let f = match open_regular_nofollow_readonly(fs_path) {
+            Ok(f) => f,
+            Err(OpenRegularError::Symlink) => {
+                (state.on_skip)(&format!("symlink skipped: {arc_path}"));
+                return Ok(());
+            }
+            Err(OpenRegularError::Io(err)) => return Err(StorageError::Io(err)),
+        };
+        let fmeta = f.metadata()?;
+        if !fmeta.is_file() {
+            (state.on_skip)(&format!("non-regular file skipped: {arc_path}"));
+            return Ok(());
+        }
         state.entries_seen = state.entries_seen.saturating_add(1);
         if state.entries_seen > state.limits.max_file_count {
             return Err(StorageError::LimitExceeded(format!(
@@ -452,9 +470,6 @@ fn append_recursive<W: Write>(
                 state.limits.max_file_count
             )));
         }
-
-        let f = File::open(&fs_access)?;
-        let fmeta = f.metadata()?;
         let file_len = fmeta.len();
         state.total_bytes = state
             .total_bytes

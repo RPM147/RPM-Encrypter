@@ -17,7 +17,7 @@ pub mod split;
 pub mod wiper;
 pub mod workflow;
 
-pub use atomic::atomic_write;
+pub use atomic::{atomic_write, atomic_write_private};
 pub use config::{load_config_from, save_config_to, AppConfig, EncryptProfile, ThemeMode};
 pub use error::StorageError;
 pub use launch::{parse_gui_launch_args, GuiLaunchIntent, LaunchTab};

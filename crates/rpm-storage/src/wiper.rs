@@ -22,24 +22,27 @@ fn is_cancelled(cancel: Option<&AtomicBool>) -> bool {
     cancel.is_some_and(|c| c.load(Ordering::Relaxed))
 }
 
-/// Convert long Windows paths (`>= 240` UTF-16 code units) to verbatim `\\?\` form so
-/// deep 128-component archive trees work regardless of the OS `LongPathsEnabled` registry setting.
+/// Convert long Windows paths (`>= 240` UTF-16 code units once resolved) to verbatim `\\?\` form
+/// so deep 128-component archive trees work regardless of the OS `LongPathsEnabled` registry
+/// setting, including when invoked via relative paths from a deep working directory.
 #[cfg(windows)]
 pub(crate) fn long_fs_path(path: &Path) -> Cow<'_, Path> {
     use std::os::windows::ffi::OsStrExt;
 
-    let wide_len = path.as_os_str().encode_wide().count();
-    if wide_len < 240 {
-        return Cow::Borrowed(path);
-    }
     let s = path.as_os_str().to_string_lossy();
     if s.starts_with(r"\\?\") || s.starts_with(r"\\.\") {
+        return Cow::Borrowed(path);
+    }
+    if path.is_absolute() && path.as_os_str().encode_wide().count() < 240 {
         return Cow::Borrowed(path);
     }
     let abs = match std::path::absolute(path) {
         Ok(p) => p,
         Err(_) => return Cow::Borrowed(path),
     };
+    if abs.as_os_str().encode_wide().count() < 240 {
+        return Cow::Borrowed(path);
+    }
     let abs_str = abs.as_os_str().to_string_lossy();
     if abs_str.starts_with(r"\\?\") || abs_str.starts_with(r"\\.\") {
         return Cow::Owned(abs);
@@ -121,43 +124,183 @@ pub(crate) fn file_handle_info(_file: &File) -> io::Result<FileHandleInfo> {
     ))
 }
 
-fn open_for_wipe(path: &Path, writable: bool) -> io::Result<File> {
+pub(crate) enum OpenRegularError {
+    Symlink,
+    Io(io::Error),
+}
+
+#[cfg(windows)]
+fn windows_is_symlink_reparse(file: &File, fs_path: &Path) -> bool {
+    use std::os::windows::fs::MetadataExt;
+    use std::os::windows::io::AsRawHandle;
+    use windows_sys::Win32::Foundation::HANDLE;
+    use windows_sys::Win32::Storage::FileSystem::{
+        FileAttributeTagInfo, GetFileInformationByHandleEx, FILE_ATTRIBUTE_REPARSE_POINT,
+        FILE_ATTRIBUTE_TAG_INFO,
+    };
+
+    const IO_REPARSE_TAG_SYMLINK: u32 = 0xA000_000C;
+    const IO_REPARSE_TAG_MOUNT_POINT: u32 = 0xA000_0003;
+
+    let Ok(meta) = file.metadata() else {
+        return false;
+    };
+    if (meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT) == 0 {
+        return false;
+    }
+
+    let mut tag_info: FILE_ATTRIBUTE_TAG_INFO = unsafe { std::mem::zeroed() };
+    let ok = unsafe {
+        GetFileInformationByHandleEx(
+            file.as_raw_handle() as HANDLE,
+            FileAttributeTagInfo,
+            (&mut tag_info as *mut FILE_ATTRIBUTE_TAG_INFO).cast(),
+            std::mem::size_of::<FILE_ATTRIBUTE_TAG_INFO>() as u32,
+        )
+    };
+    if ok != 0 {
+        tag_info.ReparseTag == IO_REPARSE_TAG_SYMLINK
+            || tag_info.ReparseTag == IO_REPARSE_TAG_MOUNT_POINT
+    } else {
+        fs::symlink_metadata(fs_path).is_ok_and(|m| m.file_type().is_symlink())
+    }
+}
+
+fn open_regular_file(
+    path: &Path,
+    writable: bool,
+    share_write: bool,
+) -> Result<File, OpenRegularError> {
     #[cfg(windows)]
     {
-        use std::os::windows::fs::OpenOptionsExt;
-        use windows_sys::Win32::Storage::FileSystem::{FILE_SHARE_DELETE, FILE_SHARE_READ};
+        use std::os::windows::fs::{MetadataExt, OpenOptionsExt};
+        use windows_sys::Win32::Storage::FileSystem::{
+            FILE_ATTRIBUTE_REPARSE_POINT, FILE_FLAG_OPEN_REPARSE_POINT, FILE_SHARE_DELETE,
+            FILE_SHARE_READ, FILE_SHARE_WRITE,
+        };
 
-        OpenOptions::new()
+        let fs_path = long_fs_path(path);
+        let share = if share_write {
+            FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE
+        } else {
+            FILE_SHARE_READ | FILE_SHARE_DELETE
+        };
+
+        let file = OpenOptions::new()
             .read(true)
             .write(writable)
-            .share_mode(FILE_SHARE_READ | FILE_SHARE_DELETE)
-            .open(long_fs_path(path))
+            .share_mode(share)
+            .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT)
+            .open(&fs_path)
+            .map_err(OpenRegularError::Io)?;
+
+        let is_reparse = file
+            .metadata()
+            .map(|m| (m.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT) != 0)
+            .unwrap_or(false);
+        if !is_reparse {
+            return Ok(file);
+        }
+        if windows_is_symlink_reparse(&file, &fs_path) {
+            return Err(OpenRegularError::Symlink);
+        }
+        // Benign non-symlink reparse point (e.g. cloud placeholder): reopen normally so reads hydrate.
+        drop(file);
+        let reopened = OpenOptions::new()
+            .read(true)
+            .write(writable)
+            .share_mode(share)
+            .open(&fs_path)
+            .map_err(OpenRegularError::Io)?;
+        if windows_is_symlink_reparse(&reopened, &fs_path) {
+            return Err(OpenRegularError::Symlink);
+        }
+        Ok(reopened)
     }
     #[cfg(unix)]
     {
         use std::os::unix::fs::OpenOptionsExt;
 
-        OpenOptions::new()
+        let _ = share_write;
+        match OpenOptions::new()
             .read(true)
             .write(writable)
             .custom_flags(libc::O_NOFOLLOW)
             .open(path)
+        {
+            Ok(f) => Ok(f),
+            Err(err) if err.raw_os_error() == Some(libc::ELOOP) => Err(OpenRegularError::Symlink),
+            Err(err) => Err(OpenRegularError::Io(err)),
+        }
     }
     #[cfg(not(any(windows, unix)))]
     {
-        OpenOptions::new().read(true).write(writable).open(path)
+        let _ = share_write;
+        OpenOptions::new()
+            .read(true)
+            .write(writable)
+            .open(path)
+            .map_err(OpenRegularError::Io)
     }
 }
 
-fn is_symlink_open_error(err: &io::Error) -> bool {
+/// Open a regular file read-only without following symlinks (used by packager to close
+/// symlink-swap TOCTOU windows between `symlink_metadata` and `File::open`).
+pub(crate) fn open_regular_nofollow_readonly(path: &Path) -> Result<File, OpenRegularError> {
+    open_regular_file(path, false, true)
+}
+
+fn unix_path_identity_changed(fs_path: &Path, expected: FileIdentity) -> bool {
     #[cfg(unix)]
     {
-        err.raw_os_error() == Some(libc::ELOOP)
+        use std::os::unix::fs::MetadataExt;
+        if let Ok(curr_meta) = fs::symlink_metadata(fs_path) {
+            return curr_meta.file_type().is_symlink()
+                || !curr_meta.is_file()
+                || curr_meta.dev() != expected.volume_id
+                || curr_meta.ino() != expected.file_id;
+        }
+        false
     }
     #[cfg(not(unix))]
     {
-        let _ = err;
+        let _ = (fs_path, expected);
         false
+    }
+}
+
+fn inspect_unwritable_change(
+    path: &Path,
+    rec: &PackedFileRecord,
+    cancel: Option<&AtomicBool>,
+) -> Result<Option<WipePreservedReason>, StorageError> {
+    let mut ro = match open_regular_file(path, false, true) {
+        Ok(f) => f,
+        Err(OpenRegularError::Symlink) => return Ok(Some(WipePreservedReason::IdentityChanged)),
+        Err(OpenRegularError::Io(_)) => return Ok(None),
+    };
+    if !ro.metadata().map(|m| m.is_file()).unwrap_or(false) {
+        return Ok(Some(WipePreservedReason::IdentityChanged));
+    }
+    let Ok(info) = file_handle_info(&ro) else {
+        return Ok(None);
+    };
+    if info.identity != rec.identity {
+        return Ok(Some(WipePreservedReason::IdentityChanged));
+    }
+    if info.len != rec.size {
+        return Ok(Some(WipePreservedReason::ContentChanged));
+    }
+    match hash_open_file(&mut ro, cancel) {
+        Ok((actual_len, actual_sha)) => {
+            if actual_len != rec.size || actual_sha != rec.sha256 {
+                Ok(Some(WipePreservedReason::ContentChanged))
+            } else {
+                Ok(None)
+            }
+        }
+        Err(StorageError::Cancelled) => Err(StorageError::Cancelled),
+        Err(_) => Ok(None),
     }
 }
 
@@ -356,33 +499,23 @@ impl SecureWiper {
             return Ok(FileWipeOutcome::SkippedNonFile);
         }
 
-        let mut writable = meta.len() > 0;
-        let mut f = match open_for_wipe(path, writable) {
+        // Inspect read-only FIRST (allowing concurrent readers/writers) so multi-link or
+        // zero-byte files never fail on read-only permissions or sibling read locks.
+        let ro = match open_regular_file(path, false, true) {
             Ok(f) => f,
-            Err(err) if is_symlink_open_error(&err) => {
+            Err(OpenRegularError::Symlink) => {
                 fs::remove_file(&fs_path)?;
                 return Ok(FileWipeOutcome::SymlinkUnlinked);
             }
-            Err(err) => return Err(StorageError::Io(err)),
+            Err(OpenRegularError::Io(err)) => return Err(StorageError::Io(err)),
         };
-
-        let mut info = file_handle_info(&f)?;
-        if !writable && info.len > 0 && info.nlink == 1 {
-            drop(f);
-            writable = true;
-            f = match open_for_wipe(path, writable) {
-                Ok(f) => f,
-                Err(err) if is_symlink_open_error(&err) => {
-                    fs::remove_file(&fs_path)?;
-                    return Ok(FileWipeOutcome::SymlinkUnlinked);
-                }
-                Err(err) => return Err(StorageError::Io(err)),
-            };
-            info = file_handle_info(&f)?;
+        if !ro.metadata()?.is_file() {
+            return Ok(FileWipeOutcome::SkippedNonFile);
         }
+        let info = file_handle_info(&ro)?;
+        drop(ro);
 
         if info.nlink > 1 {
-            drop(f);
             if is_cancelled(cancel) {
                 return Err(StorageError::Cancelled);
             }
@@ -392,14 +525,47 @@ impl SecureWiper {
             });
         }
         if info.nlink == 0 {
-            drop(f);
+            return Ok(FileWipeOutcome::SkippedNonFile);
+        }
+        if info.len == 0 {
+            if is_cancelled(cancel) {
+                return Err(StorageError::Cancelled);
+            }
+            fs::remove_file(&fs_path)?;
+            return Ok(FileWipeOutcome::Wiped);
+        }
+
+        let mut wf = match open_regular_file(path, true, false) {
+            Ok(f) => f,
+            Err(OpenRegularError::Symlink) => {
+                fs::remove_file(&fs_path)?;
+                return Ok(FileWipeOutcome::SymlinkUnlinked);
+            }
+            Err(OpenRegularError::Io(err)) => return Err(StorageError::Io(err)),
+        };
+        if !wf.metadata()?.is_file() {
+            return Ok(FileWipeOutcome::SkippedNonFile);
+        }
+        let winfo = file_handle_info(&wf)?;
+        if winfo.nlink > 1 {
+            drop(wf);
+            if is_cancelled(cancel) {
+                return Err(StorageError::Cancelled);
+            }
+            fs::remove_file(&fs_path)?;
+            return Ok(FileWipeOutcome::UnlinkedWithoutOverwrite {
+                hard_links: winfo.nlink,
+            });
+        }
+        if winfo.nlink == 0 {
+            drop(wf);
             return Ok(FileWipeOutcome::SkippedNonFile);
         }
 
-        if info.len > 0 {
-            overwrite_open_file(&mut f, info.len, self.passes, cancel)?;
+        if winfo.len > 0 {
+            overwrite_open_file(&mut wf, winfo.len, self.passes, cancel)?;
         }
-        drop(f);
+        drop(wf);
 
         if is_cancelled(cancel) {
             return Err(StorageError::Cancelled);
@@ -458,10 +624,12 @@ impl SecureWiper {
                 continue;
             }
 
-            let mut f = match open_for_wipe(&rec.path, rec.size > 0) {
+            // Phase 1: Inspect read-only (sharing reads & writes) before requesting write access.
+            // This avoids spurious permission/sharing errors on read-only or peer-locked hard
+            // links and accurately detects files modified by a live concurrent writer.
+            let mut ro = match open_regular_file(&rec.path, false, true) {
                 Ok(f) => f,
-                Err(err) if err.kind() == io::ErrorKind::NotFound => continue,
-                Err(err) if is_symlink_open_error(&err) => {
+                Err(OpenRegularError::Symlink) => {
                     report.preserved.push(WipePreservedEntry {
                         path: rec.path.clone(),
                         reason: WipePreservedReason::IdentityChanged,
@@ -469,14 +637,24 @@ impl SecureWiper {
                     reported_preserved_keys.insert(key);
                     continue;
                 }
-                Err(err) => {
+                Err(OpenRegularError::Io(err)) if err.kind() == io::ErrorKind::NotFound => continue,
+                Err(OpenRegularError::Io(err)) => {
                     report.errors.push((rec.path.clone(), err.to_string()));
                     reported_preserved_keys.insert(key);
                     continue;
                 }
             };
 
-            let info = match file_handle_info(&f) {
+            if !ro.metadata().map(|m| m.is_file()).unwrap_or(false) {
+                report.preserved.push(WipePreservedEntry {
+                    path: rec.path.clone(),
+                    reason: WipePreservedReason::IdentityChanged,
+                });
+                reported_preserved_keys.insert(key);
+                continue;
+            }
+
+            let info = match file_handle_info(&ro) {
                 Ok(info) => info,
                 Err(err) => {
                     report.errors.push((rec.path.clone(), err.to_string()));
@@ -503,7 +681,137 @@ impl SecureWiper {
                 continue;
             }
 
-            let (actual_len, actual_sha) = match hash_open_file(&mut f, cancel) {
+            if info.nlink == 0 {
+                drop(ro);
+                continue;
+            }
+
+            // Hard-linked or zero-byte files never need write access: verify digest read-only,
+            // then unlink only the selected path.
+            if info.nlink > 1 || info.len == 0 {
+                let (actual_len, actual_sha) = match hash_open_file(&mut ro, cancel) {
+                    Ok(res) => res,
+                    Err(StorageError::Cancelled) => return Err(StorageError::Cancelled),
+                    Err(err) => {
+                        report.errors.push((rec.path.clone(), err.to_string()));
+                        reported_preserved_keys.insert(key);
+                        continue;
+                    }
+                };
+
+                if actual_len != rec.size || actual_sha != rec.sha256 {
+                    report.preserved.push(WipePreservedEntry {
+                        path: rec.path.clone(),
+                        reason: WipePreservedReason::ContentChanged,
+                    });
+                    reported_preserved_keys.insert(key);
+                    continue;
+                }
+
+                if unix_path_identity_changed(&fs_path, rec.identity) {
+                    drop(ro);
+                    report.preserved.push(WipePreservedEntry {
+                        path: rec.path.clone(),
+                        reason: WipePreservedReason::IdentityChanged,
+                    });
+                    reported_preserved_keys.insert(key);
+                    continue;
+                }
+
+                drop(ro);
+                if is_cancelled(cancel) {
+                    return Err(StorageError::Cancelled);
+                }
+                match fs::remove_file(&fs_path) {
+                    Ok(()) => {
+                        if info.nlink > 1 {
+                            report.hard_link_notices.push(WipeHardLinkNotice {
+                                path: rec.path.clone(),
+                                hard_links: info.nlink,
+                            });
+                        } else {
+                            report.wiped_files += 1;
+                        }
+                    }
+                    Err(err) if err.kind() == io::ErrorKind::NotFound => {}
+                    Err(err) => {
+                        report.errors.push((rec.path.clone(), err.to_string()));
+                        reported_preserved_keys.insert(key);
+                    }
+                }
+                continue;
+            }
+
+            // Phase 2: Single-link non-empty file — open writable (blocking concurrent writers on
+            // Windows), re-verify identity/size/digest/nlink on the writable handle, then overwrite.
+            drop(ro);
+            let mut wf = match open_regular_file(&rec.path, true, false) {
+                Ok(f) => f,
+                Err(OpenRegularError::Symlink) => {
+                    report.preserved.push(WipePreservedEntry {
+                        path: rec.path.clone(),
+                        reason: WipePreservedReason::IdentityChanged,
+                    });
+                    reported_preserved_keys.insert(key);
+                    continue;
+                }
+                Err(OpenRegularError::Io(err)) if err.kind() == io::ErrorKind::NotFound => continue,
+                Err(OpenRegularError::Io(err)) => {
+                    if let Some(reason) = inspect_unwritable_change(&rec.path, rec, cancel)? {
+                        report.preserved.push(WipePreservedEntry {
+                            path: rec.path.clone(),
+                            reason,
+                        });
+                    } else {
+                        report.errors.push((rec.path.clone(), err.to_string()));
+                    }
+                    reported_preserved_keys.insert(key);
+                    continue;
+                }
+            };
+
+            if !wf.metadata().map(|m| m.is_file()).unwrap_or(false) {
+                report.preserved.push(WipePreservedEntry {
+                    path: rec.path.clone(),
+                    reason: WipePreservedReason::IdentityChanged,
+                });
+                reported_preserved_keys.insert(key);
+                continue;
+            }
+
+            let winfo = match file_handle_info(&wf) {
+                Ok(info) => info,
+                Err(err) => {
+                    report.errors.push((rec.path.clone(), err.to_string()));
+                    reported_preserved_keys.insert(key);
+                    continue;
+                }
+            };
+
+            if winfo.identity != rec.identity {
+                report.preserved.push(WipePreservedEntry {
+                    path: rec.path.clone(),
+                    reason: WipePreservedReason::IdentityChanged,
+                });
+                reported_preserved_keys.insert(key);
+                continue;
+            }
+
+            if winfo.len != rec.size {
+                report.preserved.push(WipePreservedEntry {
+                    path: rec.path.clone(),
+                    reason: WipePreservedReason::ContentChanged,
+                });
+                reported_preserved_keys.insert(key);
+                continue;
+            }
+
+            if winfo.nlink == 0 {
+                drop(wf);
+                continue;
+            }
+
+            let (actual_len, actual_sha) = match hash_open_file(&mut wf, cancel) {
                 Ok(res) => res,
                 Err(StorageError::Cancelled) => return Err(StorageError::Cancelled),
                 Err(err) => {
@@ -522,8 +830,26 @@ impl SecureWiper {
                 continue;
             }
 
-            if info.nlink > 1 {
-                drop(f);
+            // Re-check link count immediately before overwriting in case a hard link was added.
+            let pre_overwrite_info = match file_handle_info(&wf) {
+                Ok(info) => info,
+                Err(err) => {
+                    report.errors.push((rec.path.clone(), err.to_string()));
+                    reported_preserved_keys.insert(key);
+                    continue;
+                }
+            };
+            if pre_overwrite_info.nlink > 1 {
+                if unix_path_identity_changed(&fs_path, rec.identity) {
+                    drop(wf);
+                    report.preserved.push(WipePreservedEntry {
+                        path: rec.path.clone(),
+                        reason: WipePreservedReason::IdentityChanged,
+                    });
+                    reported_preserved_keys.insert(key);
+                    continue;
+                }
+                drop(wf);
                 if is_cancelled(cancel) {
                     return Err(StorageError::Cancelled);
                 }
@@ -531,7 +857,7 @@ impl SecureWiper {
                     Ok(()) => {
                         report.hard_link_notices.push(WipeHardLinkNotice {
                             path: rec.path.clone(),
-                            hard_links: info.nlink,
+                            hard_links: pre_overwrite_info.nlink,
                         });
                     }
                     Err(err) if err.kind() == io::ErrorKind::NotFound => {}
@@ -543,13 +869,13 @@ impl SecureWiper {
                 continue;
             }
 
-            if info.nlink == 0 {
-                drop(f);
+            if pre_overwrite_info.nlink == 0 {
+                drop(wf);
                 continue;
             }
 
-            if info.len > 0 {
-                match overwrite_open_file(&mut f, info.len, self.passes, cancel) {
+            if pre_overwrite_info.len > 0 {
+                match overwrite_open_file(&mut wf, pre_overwrite_info.len, self.passes, cancel) {
                     Ok(()) => {}
                     Err(StorageError::Cancelled) => return Err(StorageError::Cancelled),
                     Err(err) => {
@@ -560,27 +886,17 @@ impl SecureWiper {
                 }
             }
 
-            #[cfg(unix)]
-            {
-                use std::os::unix::fs::MetadataExt;
-                if let Ok(curr_meta) = fs::symlink_metadata(&fs_path) {
-                    if curr_meta.file_type().is_symlink()
-                        || !curr_meta.is_file()
-                        || curr_meta.dev() != rec.identity.volume_id
-                        || curr_meta.ino() != rec.identity.file_id
-                    {
-                        drop(f);
-                        report.preserved.push(WipePreservedEntry {
-                            path: rec.path.clone(),
-                            reason: WipePreservedReason::IdentityChanged,
-                        });
-                        reported_preserved_keys.insert(key);
-                        continue;
-                    }
-                }
+            if unix_path_identity_changed(&fs_path, rec.identity) {
+                drop(wf);
+                report.preserved.push(WipePreservedEntry {
+                    path: rec.path.clone(),
+                    reason: WipePreservedReason::IdentityChanged,
+                });
+                reported_preserved_keys.insert(key);
+                continue;
             }
 
-            drop(f);
+            drop(wf);
             if is_cancelled(cancel) {
                 return Err(StorageError::Cancelled);
             }
@@ -742,5 +1058,32 @@ impl SecureWiper {
         }
         fs::remove_dir(&fs_dir)?;
         Ok(())
+    }
+}
+
+#[cfg(all(test, windows))]
+mod windows_tests {
+    use super::long_fs_path;
+    use std::path::PathBuf;
+
+    #[test]
+    fn long_fs_path_prefixes_relative_paths_whose_resolved_path_is_long() {
+        let cwd = std::env::current_dir().unwrap();
+        let cwd_len = cwd.as_os_str().to_string_lossy().len();
+        // Choose a relative path shorter than 240 chars on its own whose resolved path exceeds 240.
+        let need = 250usize.saturating_sub(cwd_len).clamp(16, 220);
+        let mut rel = PathBuf::new();
+        let mut cur_len = 0usize;
+        while cur_len < need {
+            rel.push("seg123456");
+            cur_len += 10;
+        }
+        assert!(rel.as_os_str().to_string_lossy().len() < 240);
+        let converted = long_fs_path(&rel);
+        assert!(
+            converted.to_string_lossy().starts_with(r"\\?\"),
+            "expected verbatim prefix for long resolved relative path, got: {}",
+            converted.display()
+        );
     }
 }

@@ -16,12 +16,34 @@ pub fn atomic_write<F>(target: &Path, write_fn: F) -> Result<(), StorageError>
 where
     F: FnOnce(&mut BufWriter<File>) -> Result<(), StorageError>,
 {
-    atomic_write_tracked(target, None, write_fn)
+    atomic_write_impl(target, None, false, write_fn)
+}
+
+/// Atomically write a sensitive file (e.g. recovery phrase or HTML recovery sheet).
+/// On Unix, creates the staging file with `0o600` permissions before writing any bytes
+/// so secret content is never transiently world-readable.
+pub fn atomic_write_private<F>(target: &Path, write_fn: F) -> Result<(), StorageError>
+where
+    F: FnOnce(&mut BufWriter<File>) -> Result<(), StorageError>,
+{
+    atomic_write_impl(target, None, true, write_fn)
 }
 
 pub(crate) fn atomic_write_tracked<F>(
     target: &Path,
     exclusion: Option<&OutputExclusion>,
+    write_fn: F,
+) -> Result<(), StorageError>
+where
+    F: FnOnce(&mut BufWriter<File>) -> Result<(), StorageError>,
+{
+    atomic_write_impl(target, exclusion, false, write_fn)
+}
+
+fn atomic_write_impl<F>(
+    target: &Path,
+    exclusion: Option<&OutputExclusion>,
+    private: bool,
     write_fn: F,
 ) -> Result<(), StorageError>
 where
@@ -47,10 +69,21 @@ where
     }
 
     let res = (|| -> Result<(), StorageError> {
-        let file = OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .open(&temp_path)?;
+        let mut opts = OpenOptions::new();
+        opts.write(true).create_new(true);
+        #[cfg(unix)]
+        if private {
+            use std::os::unix::fs::OpenOptionsExt;
+            opts.mode(0o600);
+        }
+        #[cfg(not(unix))]
+        let _ = private;
+        let file = opts.open(&temp_path)?;
+        #[cfg(unix)]
+        if private {
+            use std::os::unix::fs::PermissionsExt;
+            file.set_permissions(fs::Permissions::from_mode(0o600))?;
+        }
         let mut writer = BufWriter::with_capacity(256 * 1024, file);
         write_fn(&mut writer)?;
         writer.flush()?;

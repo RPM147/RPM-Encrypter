@@ -1289,6 +1289,191 @@ fn finding4_hard_link_skips_overwrite_preserving_sibling_and_single_link_overwri
 }
 
 #[test]
+fn finding3_and_4_read_only_and_locked_hard_links_and_live_concurrent_writer_are_handled_cleanly() {
+    use rpm_storage::{
+        encrypt_sources_v5_with_threads_and_wipe_plan, FileWipeOutcome, WipePreservedReason,
+    };
+    use std::io::{Seek, SeekFrom};
+
+    let dir = tempfile::tempdir().unwrap();
+    let opts = EncryptOptions {
+        kdf: KdfParams::fast_test(),
+        compressed: true,
+        ..Default::default()
+    };
+    let cancel = Arc::new(AtomicBool::new(false));
+
+    // 1. Hard-linked zero-byte file: unlinked without error, peer preserved, notice recorded.
+    let zero_src = dir.path().join("zero_src");
+    let zero_peer_dir = dir.path().join("zero_peer");
+    fs::create_dir_all(&zero_src).unwrap();
+    fs::create_dir_all(&zero_peer_dir).unwrap();
+    let zero_a = zero_src.join("empty.bin");
+    let zero_b = zero_peer_dir.join("empty_peer.bin");
+    fs::write(&zero_a, b"").unwrap();
+    fs::hard_link(&zero_a, &zero_b).unwrap();
+    let (_, _, zero_plan) = encrypt_sources_v5_with_threads_and_wipe_plan(
+        std::slice::from_ref(&zero_src),
+        &dir.path().join("zero_hl.vault"),
+        b"ZeroHl!1",
+        &opts,
+        1,
+        Arc::new(|_, _| {}),
+        Arc::clone(&cancel),
+        |_| {},
+    )
+    .unwrap();
+    let zero_report = SecureWiper::new(1)
+        .wipe_packed_plan(&zero_plan, None)
+        .unwrap();
+    assert!(zero_report.errors.is_empty(), "{:?}", zero_report.errors);
+    assert!(!zero_a.exists());
+    assert!(zero_b.is_file());
+    assert_eq!(zero_report.hard_link_notices.len(), 1);
+    assert_eq!(zero_report.hard_link_notices[0].hard_links, 2);
+
+    // 2. Hard-linked file when sibling is held open read-only without FILE_SHARE_WRITE (Windows)
+    //    or when the file is chmod 0444 read-only (Unix): MUST NOT request write access, MUST
+    //    unlink only the selected path cleanly with zero errors and preserve sibling bytes.
+    let hl_src = dir.path().join("hl_locked_src");
+    let hl_peer_dir = dir.path().join("hl_locked_peer");
+    fs::create_dir_all(&hl_src).unwrap();
+    fs::create_dir_all(&hl_peer_dir).unwrap();
+    let hl_a = hl_src.join("shared.bin");
+    let hl_b = hl_peer_dir.join("peer.bin");
+    let hl_bytes = b"SHARED_HARD_LINK_LOCKED_OR_RO_BYTES".to_vec();
+    fs::write(&hl_a, &hl_bytes).unwrap();
+    fs::hard_link(&hl_a, &hl_b).unwrap();
+
+    let (_, _, hl_plan) = encrypt_sources_v5_with_threads_and_wipe_plan(
+        std::slice::from_ref(&hl_src),
+        &dir.path().join("hl_locked.vault"),
+        b"LockedHl!1",
+        &opts,
+        1,
+        Arc::new(|_, _| {}),
+        Arc::clone(&cancel),
+        |_| {},
+    )
+    .unwrap();
+
+    #[cfg(windows)]
+    let _peer_read_lock = {
+        use std::os::windows::fs::OpenOptionsExt;
+        // FILE_SHARE_READ (0x1) | FILE_SHARE_DELETE (0x4) — intentionally omits FILE_SHARE_WRITE!
+        fs::OpenOptions::new()
+            .read(true)
+            .share_mode(0x1 | 0x4)
+            .open(&hl_b)
+            .unwrap()
+    };
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(&hl_a, fs::Permissions::from_mode(0o444)).unwrap();
+    }
+
+    let hl_report = SecureWiper::new(1)
+        .wipe_packed_plan(&hl_plan, None)
+        .unwrap();
+    assert!(
+        hl_report.errors.is_empty(),
+        "hard link wipe must not fail with write/sharing errors: {:?}",
+        hl_report.errors
+    );
+    assert!(!hl_a.exists(), "selected hard link should be unlinked");
+    assert!(!hl_src.exists(), "empty source dir should be pruned");
+    assert_eq!(hl_report.hard_link_notices.len(), 1);
+    assert_eq!(hl_report.hard_link_notices[0].path, hl_a);
+    assert_eq!(hl_report.hard_link_notices[0].hard_links, 2);
+    #[cfg(windows)]
+    drop(_peer_read_lock);
+    assert_eq!(fs::read(&hl_b).unwrap(), hl_bytes);
+
+    // Direct wipe_file_detailed on read-only (Unix) / peer-read-locked (Windows) hard link.
+    let d_a = dir.path().join("direct_ro_a.bin");
+    let d_b = dir.path().join("direct_ro_b.bin");
+    fs::write(&d_a, &hl_bytes).unwrap();
+    fs::hard_link(&d_a, &d_b).unwrap();
+    #[cfg(windows)]
+    let _direct_lock = {
+        use std::os::windows::fs::OpenOptionsExt;
+        fs::OpenOptions::new()
+            .read(true)
+            .share_mode(0x1 | 0x4)
+            .open(&d_b)
+            .unwrap()
+    };
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(&d_a, fs::Permissions::from_mode(0o444)).unwrap();
+    }
+    let direct_out = SecureWiper::new(1).wipe_file_detailed(&d_a, None).unwrap();
+    assert_eq!(
+        direct_out,
+        FileWipeOutcome::UnlinkedWithoutOverwrite { hard_links: 2 }
+    );
+    #[cfg(windows)]
+    drop(_direct_lock);
+    assert!(!d_a.exists());
+    assert_eq!(fs::read(&d_b).unwrap(), hl_bytes);
+
+    // 3. Another process holds a packed file open for writing and modifies it in-place
+    //    (same byte length!) between packing and wiping: MUST classify as ContentChanged
+    //    (Preserved), NOT as a sharing-violation wipe error.
+    let live_dir = dir.path().join("live_writer_src");
+    fs::create_dir_all(&live_dir).unwrap();
+    let live_file = live_dir.join("doc.txt");
+    fs::write(&live_file, b"OLD_1234").unwrap();
+    let (_, _, live_plan) = encrypt_sources_v5_with_threads_and_wipe_plan(
+        std::slice::from_ref(&live_dir),
+        &dir.path().join("live_writer.vault"),
+        b"LiveW!1",
+        &opts,
+        1,
+        Arc::new(|_, _| {}),
+        Arc::clone(&cancel),
+        |_| {},
+    )
+    .unwrap();
+
+    let mut live_writer = {
+        let mut oo = fs::OpenOptions::new();
+        oo.read(true).write(true);
+        #[cfg(windows)]
+        {
+            use std::os::windows::fs::OpenOptionsExt;
+            oo.share_mode(0x1 | 0x2 | 0x4);
+        }
+        oo.open(&live_file).unwrap()
+    };
+    live_writer.seek(SeekFrom::Start(0)).unwrap();
+    std::io::Write::write_all(&mut live_writer, b"NEW_5678").unwrap();
+    std::io::Write::flush(&mut live_writer).unwrap();
+
+    let live_report = SecureWiper::new(1)
+        .wipe_packed_plan(&live_plan, None)
+        .unwrap();
+    drop(live_writer);
+
+    assert!(
+        live_report.errors.is_empty(),
+        "modified file held open by writer should be classified as ContentChanged, not error: {:?}",
+        live_report.errors
+    );
+    assert!(
+        live_report
+            .preserved
+            .iter()
+            .any(|p| p.path == live_file && p.reason == WipePreservedReason::ContentChanged),
+        "expected ContentChanged preservation, got: {:?}",
+        live_report.preserved
+    );
+    assert_eq!(fs::read(&live_file).unwrap(), b"NEW_5678");
+}
+
+#[test]
 fn finding5_progress_uses_source_bytes_and_never_reports_complete_on_cancel_or_error() {
     let dir = tempfile::tempdir().unwrap();
     let size = 4 * 1024 * 1024usize;

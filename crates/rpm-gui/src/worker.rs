@@ -126,7 +126,7 @@ fn make_progress_cb(
             return;
         };
         let snap: TransferSnapshot = guard.0.update_at(now, done, total);
-        let is_final = total > 0 && done >= total;
+        let is_final = done >= total;
         let should_send = is_final
             || match guard.1 {
                 None => true,
@@ -706,13 +706,25 @@ fn append_wipe_notice_suffix(status: &mut String, report: Option<&WipeReport>, l
     let Some(report) = report else {
         return;
     };
-    if !report.preserved.is_empty() || !report.hard_link_notices.is_empty() {
-        let suffix = match lang {
+    let suffix = if !report.preserved.is_empty() {
+        match lang {
             AppLanguage::Tr => " (bazı kaynaklar korundu — günlüğe bakın)",
             AppLanguage::En => " (some sources preserved — see log)",
-        };
-        status.push_str(suffix);
-    }
+        }
+    } else if !report.hard_link_notices.is_empty() {
+        match lang {
+            AppLanguage::Tr => " (sabit bağlantı üzerine yazma atlandı — günlüğe bakın)",
+            AppLanguage::En => " (hard-link overwrite skipped — see log)",
+        }
+    } else if !report.errors.is_empty() {
+        match lang {
+            AppLanguage::Tr => " (güvenli silme uyarıları — günlüğe bakın)",
+            AppLanguage::En => " (wipe warnings — see log)",
+        }
+    } else {
+        return;
+    };
+    status.push_str(suffix);
 }
 
 #[cfg(test)]
@@ -3435,6 +3447,31 @@ mod tests {
             match lang {
                 AppLanguage::Tr => assert!(status.contains("korundu")),
                 AppLanguage::En => assert!(status.contains("preserved")),
+            }
+
+            let hl_only = WipeReport {
+                hard_link_notices: vec![rpm_storage::WipeHardLinkNotice {
+                    path: linked.clone(),
+                    hard_links: 2,
+                }],
+                ..Default::default()
+            };
+            let mut hl_status = "Done".to_string();
+            append_wipe_notice_suffix(&mut hl_status, Some(&hl_only), lang);
+            match lang {
+                AppLanguage::Tr => assert!(hl_status.contains("sabit bağlantı")),
+                AppLanguage::En => assert!(hl_status.contains("hard-link")),
+            }
+
+            let err_only = WipeReport {
+                errors: vec![(modified.clone(), "busy".into())],
+                ..Default::default()
+            };
+            let mut err_status = "Done".to_string();
+            append_wipe_notice_suffix(&mut err_status, Some(&err_only), lang);
+            match lang {
+                AppLanguage::Tr => assert!(err_status.contains("uyarıları")),
+                AppLanguage::En => assert!(err_status.contains("warnings")),
             }
         }
     }

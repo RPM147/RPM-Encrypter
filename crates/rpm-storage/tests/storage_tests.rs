@@ -1053,6 +1053,49 @@ fn finding1_pack_and_encrypt_enforce_exact_128_depth_limit_and_reject_129() {
 }
 
 #[test]
+fn packing_a_shrinking_file_aborts_before_publishing_a_vault_or_wipe_plan() {
+    let dir = tempfile::tempdir().unwrap();
+    let source = dir.path().join("source.bin");
+    let vault = dir.path().join("source.vault");
+    let original = vec![0x42; 1024 * 1024];
+    for compressed in [false, true] {
+        fs::write(&source, &original).unwrap();
+        let live_source = source.clone();
+        let shortened = AtomicBool::new(false);
+        let result = rpm_storage::encrypt_sources_v5_with_threads_and_wipe_plan(
+            std::slice::from_ref(&source),
+            &vault,
+            b"test password",
+            &EncryptOptions {
+                compressed,
+                kdf: KdfParams::fast_test(),
+                ..Default::default()
+            },
+            1,
+            Arc::new(move |read, total| {
+                // This callback runs in the packer after reading source bytes.
+                if read > 0 && read < total && !shortened.swap(true, Ordering::Relaxed) {
+                    fs::OpenOptions::new()
+                        .write(true)
+                        .open(&live_source)
+                        .unwrap()
+                        .set_len(1)
+                        .unwrap();
+                }
+            }),
+            Arc::new(AtomicBool::new(false)),
+            |_| {},
+        );
+        assert!(
+            matches!(result, Err(StorageError::Io(e)) if e.kind() == std::io::ErrorKind::UnexpectedEof)
+        );
+        assert_eq!(fs::read(&source).unwrap(), [0x42]);
+        assert!(!vault.exists());
+        assert_eq!(fs::read_dir(dir.path()).unwrap().count(), 1);
+    }
+}
+
+#[test]
 fn finding3_wipe_packed_plan_preserves_added_and_modified_files_deterministically() {
     use rpm_storage::{encrypt_sources_v5_with_threads_and_wipe_plan, WipePreservedReason};
 

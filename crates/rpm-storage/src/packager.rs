@@ -507,6 +507,13 @@ fn append_recursive<W: Write>(
             return Err(StorageError::Io(err));
         }
         let (bytes_read, sha256) = pack_reader.finish();
+        if bytes_read != file_len {
+            return Err(io::Error::new(
+                io::ErrorKind::UnexpectedEof,
+                format!("source file shortened while packing {arc_path}: expected {file_len} bytes, read {bytes_read}"),
+            )
+            .into());
+        }
         if let (Some(plan), Some(identity), Some(sha256)) =
             (state.wipe_plan.as_deref_mut(), identity, sha256)
         {

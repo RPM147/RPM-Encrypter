@@ -18,11 +18,14 @@ use rpm_storage::config::AppLanguage;
 use rpm_storage::{
     check_compartment_sources, check_vault_integrity_with_parts_threads_and_cancel,
     check_wipe_targets, decrypt_vault_v5_with_stealth_kdf_and_threads, discover_split_parts,
-    encrypt_hidden_sources_v5_split_with_threads, encrypt_hidden_sources_v5_with_threads,
-    encrypt_sources_v5_split_with_threads, encrypt_sources_v5_with_threads,
+    encrypt_hidden_sources_v5_split_with_threads,
+    encrypt_hidden_sources_v5_split_with_threads_and_wipe_plan,
+    encrypt_hidden_sources_v5_with_threads, encrypt_hidden_sources_v5_with_threads_and_wipe_plan,
+    encrypt_sources_v5_split_with_threads, encrypt_sources_v5_split_with_threads_and_wipe_plan,
+    encrypt_sources_v5_with_threads, encrypt_sources_v5_with_threads_and_wipe_plan,
     extract_entry_to_memory_v5_with_stealth_kdf_and_threads, join_vault_parts, open_vault_reader,
     rekey_vault_v5, repair_vault_v5_with_threads, split_vault_file, unique_path, unique_split_base,
-    SecureWiper, StorageError,
+    PackedWipePlan, SecureWiper, StorageError, WipePreservedReason, WipeReport,
 };
 use zeroize::Zeroizing;
 
@@ -597,6 +600,122 @@ fn format_safety_error(err: StorageError, overlap: bool, lang: AppLanguage) -> S
     err.to_string()
 }
 
+fn emit_wipe_report_logs(
+    report: &WipeReport,
+    tx: &mpsc::Sender<WorkerUpdate>,
+    ctx: &egui::Context,
+    scope: Option<WorkerScope>,
+    lang: AppLanguage,
+) {
+    for notice in &report.hard_link_notices {
+        let msg = match lang {
+            AppLanguage::Tr => format!(
+                "Üzerine yazma atlandı (sabit bağlantı, {} bağlantı; yalnızca seçilen ad kaldırıldı, diğer bağlantı korundu): {}",
+                notice.hard_links,
+                notice.path.display()
+            ),
+            AppLanguage::En => format!(
+                "Skipped overwrite (hard link, {} links; unlinked selected path only, other link(s) preserved): {}",
+                notice.hard_links,
+                notice.path.display()
+            ),
+        };
+        send_scoped(tx, ctx, scope, WorkerUpdate::Log(msg));
+    }
+    for entry in &report.preserved {
+        let msg = match (lang, &entry.reason) {
+            (AppLanguage::Tr, WipePreservedReason::IdentityChanged) => format!(
+                "Korundu (paketlemeden sonra dosya kimliği değişti): {}",
+                entry.path.display()
+            ),
+            (AppLanguage::Tr, WipePreservedReason::ContentChanged) => format!(
+                "Korundu (paketlemeden sonra içeriği değişti): {}",
+                entry.path.display()
+            ),
+            (AppLanguage::Tr, WipePreservedReason::NotArchived) => {
+                format!("Korundu (kasaya alınmadı): {}", entry.path.display())
+            }
+            (AppLanguage::Tr, WipePreservedReason::DirectoryNotEmpty) => format!(
+                "Klasör korundu (kasaya alınmayan veya korunan girdiler içeriyor): {}",
+                entry.path.display()
+            ),
+            (AppLanguage::En, WipePreservedReason::IdentityChanged) => format!(
+                "Preserved (file identity changed after packing): {}",
+                entry.path.display()
+            ),
+            (AppLanguage::En, WipePreservedReason::ContentChanged) => format!(
+                "Preserved (modified after packing): {}",
+                entry.path.display()
+            ),
+            (AppLanguage::En, WipePreservedReason::NotArchived) => {
+                format!(
+                    "Preserved (not archived in vault): {}",
+                    entry.path.display()
+                )
+            }
+            (AppLanguage::En, WipePreservedReason::DirectoryNotEmpty) => format!(
+                "Preserved folder (contains unarchived or preserved entries): {}",
+                entry.path.display()
+            ),
+        };
+        send_scoped(tx, ctx, scope, WorkerUpdate::Log(msg));
+    }
+    for (path, err) in &report.errors {
+        let warn = match lang {
+            AppLanguage::Tr => format!("Güvenli silme uyarısı ({}): {err}", path.display()),
+            AppLanguage::En => format!("Wipe warning ({}): {err}", path.display()),
+        };
+        send_scoped(tx, ctx, scope, WorkerUpdate::Log(warn));
+    }
+}
+
+fn wipe_packed_plan_for_gui(
+    plan: &PackedWipePlan,
+    wipe_passes: u8,
+    tx: &mpsc::Sender<WorkerUpdate>,
+    ctx: &egui::Context,
+    scope: Option<WorkerScope>,
+    cancel: &AtomicBool,
+    lang: AppLanguage,
+) -> (bool, Option<WipeReport>) {
+    if cancel.load(Ordering::Relaxed) {
+        return (true, None);
+    }
+    let wiper = SecureWiper::new(wipe_passes);
+    match wiper.wipe_packed_plan(plan, Some(cancel)) {
+        Ok(report) => {
+            if cancel.load(Ordering::Relaxed) {
+                return (true, None);
+            }
+            emit_wipe_report_logs(&report, tx, ctx, scope, lang);
+            (false, Some(report))
+        }
+        Err(err) if is_storage_cancelled(&err) => (true, None),
+        Err(err) => {
+            let warn = match lang {
+                AppLanguage::Tr => format!("Güvenli silme uyarısı: {err}"),
+                AppLanguage::En => format!("Wipe warning: {err}"),
+            };
+            send_scoped(tx, ctx, scope, WorkerUpdate::Log(warn));
+            (cancel.load(Ordering::Relaxed), None)
+        }
+    }
+}
+
+fn append_wipe_notice_suffix(status: &mut String, report: Option<&WipeReport>, lang: AppLanguage) {
+    let Some(report) = report else {
+        return;
+    };
+    if !report.preserved.is_empty() || !report.hard_link_notices.is_empty() {
+        let suffix = match lang {
+            AppLanguage::Tr => " (bazı kaynaklar korundu — günlüğe bakın)",
+            AppLanguage::En => " (some sources preserved — see log)",
+        };
+        status.push_str(suffix);
+    }
+}
+
+#[cfg(test)]
 fn wipe_sources(
     sources: &[PathBuf],
     wipe_passes: u8,
@@ -874,10 +993,37 @@ pub(crate) fn spawn_encrypt_scoped(
         };
 
         let res = if let Some(part_bytes) = split_part_bytes {
-            encrypt_sources_v5_split_with_threads(
+            if secure_wipe {
+                encrypt_sources_v5_split_with_threads_and_wipe_plan(
+                    &sources,
+                    &out_vault,
+                    part_bytes,
+                    password.as_bytes(),
+                    &opts,
+                    threads,
+                    progress,
+                    Arc::clone(&cancel),
+                    on_skip,
+                )
+                .map(|(_summary, meta, parts, plan)| (meta, parts, plan))
+            } else {
+                encrypt_sources_v5_split_with_threads(
+                    &sources,
+                    &out_vault,
+                    part_bytes,
+                    password.as_bytes(),
+                    &opts,
+                    threads,
+                    progress,
+                    Arc::clone(&cancel),
+                    on_skip,
+                )
+                .map(|(_summary, meta, parts)| (meta, parts, PackedWipePlan::default()))
+            }
+        } else if secure_wipe {
+            encrypt_sources_v5_with_threads_and_wipe_plan(
                 &sources,
                 &out_vault,
-                part_bytes,
                 password.as_bytes(),
                 &opts,
                 threads,
@@ -885,7 +1031,7 @@ pub(crate) fn spawn_encrypt_scoped(
                 Arc::clone(&cancel),
                 on_skip,
             )
-            .map(|(_summary, meta, parts)| (meta, parts))
+            .map(|(_summary, meta, plan)| (meta, vec![out_vault.clone()], plan))
         } else {
             encrypt_sources_v5_with_threads(
                 &sources,
@@ -897,11 +1043,11 @@ pub(crate) fn spawn_encrypt_scoped(
                 Arc::clone(&cancel),
                 on_skip,
             )
-            .map(|(_summary, meta)| (meta, vec![out_vault.clone()]))
+            .map(|(_summary, meta)| (meta, vec![out_vault.clone()], PackedWipePlan::default()))
         };
 
         match res {
-            Ok((meta, outputs)) => {
+            Ok((meta, outputs, wipe_plan)) => {
                 if cancel.load(Ordering::Relaxed) {
                     send_scoped(
                         &tx,
@@ -911,16 +1057,27 @@ pub(crate) fn spawn_encrypt_scoped(
                     );
                     return;
                 }
-                if secure_wipe
-                    && wipe_sources(&sources, wipe_passes, &tx, &ctx, scope, &cancel, lang)
-                {
-                    send_scoped(
+                let mut wipe_report = None;
+                if secure_wipe {
+                    let (cancelled, report) = wipe_packed_plan_for_gui(
+                        &wipe_plan,
+                        wipe_passes,
                         &tx,
                         &ctx,
                         scope,
-                        WorkerUpdate::Error(cancelled_status_msg(lang)),
+                        &cancel,
+                        lang,
                     );
-                    return;
+                    if cancelled {
+                        send_scoped(
+                            &tx,
+                            &ctx,
+                            scope,
+                            WorkerUpdate::Error(cancelled_status_msg(lang)),
+                        );
+                        return;
+                    }
+                    wipe_report = report;
                 }
                 if cancel.load(Ordering::Relaxed) {
                     send_scoped(
@@ -936,7 +1093,7 @@ pub(crate) fn spawn_encrypt_scoped(
                     .file_name()
                     .map(|s| s.to_string_lossy().into_owned())
                     .unwrap_or_else(|| "vault".into());
-                let status = if split_part_bytes.is_some() {
+                let mut status = if split_part_bytes.is_some() {
                     match lang {
                         AppLanguage::Tr => format!(
                             "{} dosya şifrelendi ({} parça) -> {vault_name}",
@@ -959,6 +1116,7 @@ pub(crate) fn spawn_encrypt_scoped(
                         }
                     }
                 };
+                append_wipe_notice_suffix(&mut status, wipe_report.as_ref(), lang);
                 send_scoped(
                     &tx,
                     &ctx,
@@ -1283,11 +1441,41 @@ pub(crate) fn spawn_encrypt_hidden_scoped(
         };
 
         let res = if let Some(part_bytes) = split_part_bytes {
-            encrypt_hidden_sources_v5_split_with_threads(
+            if secure_wipe {
+                encrypt_hidden_sources_v5_split_with_threads_and_wipe_plan(
+                    &decoy_sources,
+                    &hidden_sources,
+                    &out_vault,
+                    part_bytes,
+                    decoy_password.as_bytes(),
+                    hidden_password.as_bytes(),
+                    &opts,
+                    threads,
+                    progress,
+                    Arc::clone(&cancel),
+                    on_skip,
+                )
+            } else {
+                encrypt_hidden_sources_v5_split_with_threads(
+                    &decoy_sources,
+                    &hidden_sources,
+                    &out_vault,
+                    part_bytes,
+                    decoy_password.as_bytes(),
+                    hidden_password.as_bytes(),
+                    &opts,
+                    threads,
+                    progress,
+                    Arc::clone(&cancel),
+                    on_skip,
+                )
+                .map(|(summary, d, h, parts)| (summary, d, h, parts, PackedWipePlan::default()))
+            }
+        } else if secure_wipe {
+            encrypt_hidden_sources_v5_with_threads_and_wipe_plan(
                 &decoy_sources,
                 &hidden_sources,
                 &out_vault,
-                part_bytes,
                 decoy_password.as_bytes(),
                 hidden_password.as_bytes(),
                 &opts,
@@ -1296,6 +1484,7 @@ pub(crate) fn spawn_encrypt_hidden_scoped(
                 Arc::clone(&cancel),
                 on_skip,
             )
+            .map(|(summary, d, h, plan)| (summary, d, h, vec![out_vault.clone()], plan))
         } else {
             encrypt_hidden_sources_v5_with_threads(
                 &decoy_sources,
@@ -1309,11 +1498,19 @@ pub(crate) fn spawn_encrypt_hidden_scoped(
                 Arc::clone(&cancel),
                 on_skip,
             )
-            .map(|(summary, d, h)| (summary, d, h, vec![out_vault.clone()]))
+            .map(|(summary, d, h)| {
+                (
+                    summary,
+                    d,
+                    h,
+                    vec![out_vault.clone()],
+                    PackedWipePlan::default(),
+                )
+            })
         };
 
         match res {
-            Ok((summary, decoy_meta, hidden_meta, outputs)) => {
+            Ok((summary, decoy_meta, hidden_meta, outputs, wipe_plan)) => {
                 if cancel.load(Ordering::Relaxed) {
                     send_scoped(
                         &tx,
@@ -1323,25 +1520,27 @@ pub(crate) fn spawn_encrypt_hidden_scoped(
                     );
                     return;
                 }
-                if secure_wipe
-                    && (wipe_sources(&decoy_sources, wipe_passes, &tx, &ctx, scope, &cancel, lang)
-                        || wipe_sources(
-                            &hidden_sources,
-                            wipe_passes,
-                            &tx,
-                            &ctx,
-                            scope,
-                            &cancel,
-                            lang,
-                        ))
-                {
-                    send_scoped(
+                let mut wipe_report = None;
+                if secure_wipe {
+                    let (cancelled, report) = wipe_packed_plan_for_gui(
+                        &wipe_plan,
+                        wipe_passes,
                         &tx,
                         &ctx,
                         scope,
-                        WorkerUpdate::Error(cancelled_status_msg(lang)),
+                        &cancel,
+                        lang,
                     );
-                    return;
+                    if cancelled {
+                        send_scoped(
+                            &tx,
+                            &ctx,
+                            scope,
+                            WorkerUpdate::Error(cancelled_status_msg(lang)),
+                        );
+                        return;
+                    }
+                    wipe_report = report;
                 }
                 if cancel.load(Ordering::Relaxed) {
                     send_scoped(
@@ -1358,7 +1557,7 @@ pub(crate) fn spawn_encrypt_hidden_scoped(
                     .map(|s| s.to_string_lossy().into_owned())
                     .unwrap_or_else(|| "vault".into());
                 let container_mib = (summary.container_size as f64) / (1024.0 * 1024.0);
-                let status = if split_part_bytes.is_some() {
+                let mut status = if split_part_bytes.is_some() {
                     match lang {
                         AppLanguage::Tr => format!(
                             "{} dış + {} gizli dosya şifrelendi ({container_mib:.1} MiB, {} parça) -> {vault_name}",
@@ -1385,6 +1584,7 @@ pub(crate) fn spawn_encrypt_hidden_scoped(
                         ),
                     }
                 };
+                append_wipe_notice_suffix(&mut status, wipe_report.as_ref(), lang);
                 send_scoped(
                     &tx,
                     &ctx,
@@ -3149,5 +3349,110 @@ mod tests {
             rx.try_recv().is_err(),
             "concurrently cancelled wipe_sources must not emit wipe warnings"
         );
+    }
+
+    #[test]
+    fn gui_wipe_packed_plan_preserves_modified_added_and_hard_linked_files_and_logs_notices() {
+        for lang in [AppLanguage::Tr, AppLanguage::En] {
+            let dir = tempfile::tempdir().unwrap();
+            let folder = dir.path().join("workspace");
+            let external = dir.path().join("external");
+            std::fs::create_dir_all(&folder).unwrap();
+            std::fs::create_dir_all(&external).unwrap();
+
+            let unchanged = folder.join("clean.txt");
+            let modified = folder.join("edited.txt");
+            let linked = folder.join("linked.bin");
+            let peer = external.join("peer.bin");
+
+            std::fs::write(&unchanged, b"clean").unwrap();
+            std::fs::write(&modified, b"OLD_DATA").unwrap();
+            let shared_bytes = vec![0x77u8; 4096];
+            std::fs::write(&linked, &shared_bytes).unwrap();
+            std::fs::hard_link(&linked, &peer).unwrap();
+
+            let vault = dir.path().join("workspace.vault");
+            let opts = EncryptOptions {
+                kdf: KdfParams::fast_test(),
+                compressed: true,
+                ..Default::default()
+            };
+            let cancel = Arc::new(AtomicBool::new(false));
+            let (_, _, plan) = encrypt_sources_v5_with_threads_and_wipe_plan(
+                std::slice::from_ref(&folder),
+                &vault,
+                b"GuiWipe!1",
+                &opts,
+                1,
+                Arc::new(|_, _| {}),
+                Arc::clone(&cancel),
+                |_| {},
+            )
+            .unwrap();
+
+            // Deterministically mutate between packing and GUI wipe:
+            let added = folder.join("late.txt");
+            std::fs::write(&added, b"late addition").unwrap();
+            std::fs::write(&modified, b"NEW_DATA").unwrap();
+
+            let (tx, rx) = mpsc::channel();
+            let ctx = egui::Context::default();
+            let (cancelled, report) =
+                wipe_packed_plan_for_gui(&plan, 1, &tx, &ctx, None, &cancel, lang);
+            assert!(!cancelled);
+            let report = report.expect("wipe report");
+
+            assert!(!unchanged.exists());
+            assert!(!linked.exists());
+            assert_eq!(std::fs::read(&peer).unwrap(), shared_bytes);
+            assert_eq!(std::fs::read(&modified).unwrap(), b"NEW_DATA");
+            assert_eq!(std::fs::read(&added).unwrap(), b"late addition");
+            assert!(folder.is_dir());
+
+            let logs: Vec<String> = rx
+                .try_iter()
+                .filter_map(|u| match u {
+                    WorkerUpdate::Log(line) => Some(line),
+                    _ => None,
+                })
+                .collect();
+            let joined = logs.join("\n");
+            assert!(
+                joined.contains("edited.txt"),
+                "logs missing edited.txt: {joined}"
+            );
+            assert!(
+                joined.contains("late.txt"),
+                "logs missing late.txt: {joined}"
+            );
+            assert!(
+                joined.contains("linked.bin"),
+                "logs missing linked.bin: {joined}"
+            );
+
+            let mut status = "Done".to_string();
+            append_wipe_notice_suffix(&mut status, Some(&report), lang);
+            match lang {
+                AppLanguage::Tr => assert!(status.contains("korundu")),
+                AppLanguage::En => assert!(status.contains("preserved")),
+            }
+        }
+    }
+
+    #[test]
+    fn gui_transfer_meter_caps_incomplete_below_100_and_omits_eta_on_completion() {
+        let t0 = Instant::now();
+        let total = 8 * 1024 * 1024u64;
+        let mut meter = TransferMeter::new(t0);
+        let near = meter.update_at(t0 + Duration::from_secs(1), total - 1, total);
+        assert!(near.fraction < 1.0, "incomplete transfer must stay < 1.0");
+        let done = meter.update_at(t0 + Duration::from_secs(2), total, total);
+        assert_eq!(done.fraction, 1.0);
+        assert_eq!(done.eta, Some(Duration::ZERO));
+        for lang in [AppLanguage::Tr, AppLanguage::En] {
+            let summary = crate::progress::format_transfer_summary(&done, lang).unwrap();
+            assert!(!summary.contains("ETA"));
+            assert!(!summary.contains("Kalan"));
+        }
     }
 }

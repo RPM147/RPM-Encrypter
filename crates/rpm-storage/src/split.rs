@@ -148,6 +148,221 @@ pub fn path_dedup_key(path: &Path) -> PathDedupKey {
     PathDedupKey(os_name_key(canonicalize_best_effort(path).as_os_str()))
 }
 
+fn resolve_path_best_effort(path: &Path) -> PathBuf {
+    let mut current = if path.is_absolute() {
+        path.to_path_buf()
+    } else {
+        std::env::current_dir()
+            .map(|cwd| cwd.join(path))
+            .unwrap_or_else(|_| path.to_path_buf())
+    };
+
+    for _hop in 0..40 {
+        if let Ok(canon) = fs::canonicalize(&current) {
+            return canon;
+        }
+
+        let mut resolved = PathBuf::new();
+        let mut followed_link = false;
+        let comps: Vec<Component<'_>> = current.components().collect();
+        for (idx, comp) in comps.iter().enumerate() {
+            match comp {
+                Component::CurDir => {}
+                Component::ParentDir => {
+                    if let Ok(canon) = fs::canonicalize(&resolved) {
+                        resolved = canon;
+                    }
+                    if matches!(
+                        resolved.components().next_back(),
+                        Some(Component::Normal(_))
+                    ) {
+                        resolved.pop();
+                    } else if !matches!(
+                        resolved.components().next_back(),
+                        Some(Component::RootDir | Component::Prefix(_))
+                    ) {
+                        resolved.push(comp);
+                    }
+                }
+                Component::Normal(part) => {
+                    resolved.push(part);
+                    if let Ok(meta) = fs::symlink_metadata(&resolved) {
+                        if meta.file_type().is_symlink() {
+                            if let Ok(link_target) = fs::read_link(&resolved) {
+                                let base = if link_target.is_absolute() {
+                                    link_target
+                                } else {
+                                    parent_or_dot(&resolved).join(link_target)
+                                };
+                                let mut rebuilt = base;
+                                for rem in &comps[idx + 1..] {
+                                    rebuilt.push(rem.as_os_str());
+                                }
+                                current = rebuilt;
+                                followed_link = true;
+                                break;
+                            }
+                        }
+                    }
+                }
+                other => resolved.push(other),
+            }
+        }
+
+        if followed_link {
+            continue;
+        }
+
+        if let Ok(canon) = fs::canonicalize(&resolved) {
+            return canon;
+        }
+        return canonicalize_best_effort(&resolved);
+    }
+
+    canonicalize_best_effort(&current)
+}
+
+fn target_path_variants(path: &Path) -> Vec<(PathBuf, PathDedupKey)> {
+    let lex_path = canonicalize_best_effort(path);
+    let lex_key = PathDedupKey(os_name_key(lex_path.as_os_str()));
+    let res_path = resolve_path_best_effort(path);
+    let res_key = PathDedupKey(os_name_key(res_path.as_os_str()));
+    if res_key == lex_key {
+        vec![(lex_path, lex_key)]
+    } else {
+        vec![(lex_path, lex_key), (res_path, res_key)]
+    }
+}
+
+/// Returns `true` if `target` is equal to or nested inside `ancestor` using platform-native
+/// canonical component comparison (Unicode case-insensitive on Windows, exact on Unix,
+/// resolving symlinks including dangling symlink targets).
+pub fn path_is_within_dir(target: &Path, ancestor: &Path) -> bool {
+    let anc_resolved = resolve_path_best_effort(ancestor);
+    let anc_parts: Vec<OsNameKey> = anc_resolved
+        .components()
+        .map(|c| os_name_key(c.as_os_str()))
+        .collect();
+    if anc_parts.is_empty() {
+        return false;
+    }
+
+    for (cand_path, _) in target_path_variants(target) {
+        let cand_parts: Vec<OsNameKey> = cand_path
+            .components()
+            .map(|c| os_name_key(c.as_os_str()))
+            .collect();
+        if cand_parts.len() >= anc_parts.len() && cand_parts[..anc_parts.len()] == anc_parts[..] {
+            return true;
+        }
+    }
+    false
+}
+
+/// Validate that recovery output targets do not collide with each other, with the vault output
+/// (including any split volume part `<base>.NNN`), or with protected input paths (keyfiles or
+/// direct source files).
+pub fn check_encrypt_output_conflicts(
+    out_vault: &Path,
+    split_mode: bool,
+    recovery_out: Option<&Path>,
+    recovery_sheet: Option<&Path>,
+    protected_paths: &[&Path],
+) -> Result<(), StorageError> {
+    let rec_out_variants = recovery_out.map(target_path_variants);
+    let rec_sheet_variants = recovery_sheet.map(target_path_variants);
+
+    if let (Some(out_v), Some(sheet_v)) = (&rec_out_variants, &rec_sheet_variants) {
+        if out_v
+            .iter()
+            .any(|(_, ok)| sheet_v.iter().any(|(_, sk)| ok == sk))
+        {
+            return Err(StorageError::InvalidPath(
+                "--recovery-out and --recovery-sheet cannot point to the same path".into(),
+            ));
+        }
+    }
+
+    let vault_variants = target_path_variants(out_vault);
+    let protected_variants: Vec<Vec<(PathBuf, PathDedupKey)>> = protected_paths
+        .iter()
+        .map(|p| target_path_variants(p))
+        .collect();
+
+    for (flag, variants_opt) in [
+        ("--recovery-out", rec_out_variants.as_deref()),
+        ("--recovery-sheet", rec_sheet_variants.as_deref()),
+    ] {
+        let Some(variants) = variants_opt else {
+            continue;
+        };
+        for (cand_path, cand_key) in variants {
+            if vault_variants.iter().any(|(_, vk)| vk == cand_key) {
+                return Err(StorageError::InvalidPath(format!(
+                    "{flag} cannot point to the same path as the output vault"
+                )));
+            }
+            if split_mode {
+                if let Some((cand_base, idx)) = parse_split_part_path(cand_path) {
+                    if idx <= MAX_SPLIT_PARTS {
+                        let base_variants = target_path_variants(&cand_base);
+                        if base_variants
+                            .iter()
+                            .any(|(_, bk)| vault_variants.iter().any(|(_, vk)| bk == vk))
+                        {
+                            return Err(StorageError::InvalidPath(format!(
+                                "{flag} cannot overwrite or conflict with a split vault part"
+                            )));
+                        }
+                    }
+                }
+            }
+            if protected_variants
+                .iter()
+                .any(|pv| pv.iter().any(|(_, pk)| pk == cand_key))
+            {
+                return Err(StorageError::InvalidPath(format!(
+                    "{flag} cannot overwrite a source or keyfile path"
+                )));
+            }
+        }
+    }
+
+    Ok(())
+}
+
+/// Post-encryption guard verifying that recovery output paths do not resolve to any created
+/// vault file or split part on disk before writing recovery documents.
+pub fn check_recovery_targets_against_outputs(
+    created_outputs: &[PathBuf],
+    recovery_out: Option<&Path>,
+    recovery_sheet: Option<&Path>,
+) -> Result<(), StorageError> {
+    let output_variants: Vec<Vec<(PathBuf, PathDedupKey)>> = created_outputs
+        .iter()
+        .map(|p| target_path_variants(p))
+        .collect();
+    for (flag, target_opt) in [
+        ("--recovery-out", recovery_out),
+        ("--recovery-sheet", recovery_sheet),
+    ] {
+        let Some(target) = target_opt else {
+            continue;
+        };
+        for (_, cand_key) in target_path_variants(target) {
+            if output_variants
+                .iter()
+                .any(|ov| ov.iter().any(|(_, ok)| ok == &cand_key))
+            {
+                return Err(StorageError::InvalidPath(format!(
+                    "{flag} cannot overwrite a created vault output"
+                )));
+            }
+        }
+    }
+    Ok(())
+}
+
 pub(crate) fn paths_refer_to_same_target(a: &Path, b: &Path) -> bool {
     a == b || path_dedup_key(a) == path_dedup_key(b)
 }
@@ -1166,7 +1381,7 @@ pub fn split_vault_file(
         .ok_or_else(|| StorageError::InvalidPath("invalid source vault filename".into()))?;
     let base_target = unique_split_base(&out_parent.join(file_name));
 
-    write_split_vault(&base_target, part_size_bytes, false, None, |writer| {
+    let parts = write_split_vault(&base_target, part_size_bytes, false, None, |writer| {
         let mut src = BufReader::with_capacity(IO_BUF_CAPACITY, File::open(src_vault)?);
         let mut buf = vec![0u8; IO_BUF_CAPACITY];
         let mut done = 0u64;
@@ -1180,10 +1395,14 @@ pub fn split_vault_file(
             }
             writer.write_all(&buf[..n])?;
             done += n as u64;
-            progress(done, total_len);
+            progress(done.min(total_len.saturating_sub(1)), total_len);
         }
         Ok(())
-    })
+    })?;
+    if !cancel.load(Ordering::Relaxed) {
+        progress(total_len, total_len);
+    }
+    Ok(parts)
 }
 
 /// Join a contiguous multi-part split volume (passing any part, typically `.001`) into a single
@@ -1252,10 +1471,13 @@ pub fn join_vault_parts(
             }
             writer.write_all(&buf[..n])?;
             written += n as u64;
-            progress(written, total_len);
+            progress(written.min(total_len.saturating_sub(1)), total_len);
         }
         Ok(())
     })?;
+    if !cancel.load(Ordering::Relaxed) {
+        progress(total_len, total_len);
+    }
 
     Ok((target, written))
 }

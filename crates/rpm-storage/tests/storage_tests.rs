@@ -894,3 +894,541 @@ fn normalize_archive_selector_handles_leading_slashes_dot_segments_and_backslash
     );
     assert!(!out.join("pack/02_other.txt").exists());
 }
+
+#[cfg(windows)]
+fn test_fs_path(path: &std::path::Path) -> std::path::PathBuf {
+    use std::os::windows::ffi::OsStrExt;
+    if path.as_os_str().encode_wide().count() < 240 {
+        return path.to_path_buf();
+    }
+    let abs = std::path::absolute(path).unwrap_or_else(|_| path.to_path_buf());
+    let s = abs.to_string_lossy();
+    if s.starts_with(r"\\?\") {
+        abs
+    } else {
+        let mut out = std::ffi::OsString::from(r"\\?\");
+        out.push(abs.as_os_str());
+        std::path::PathBuf::from(out)
+    }
+}
+
+#[cfg(not(windows))]
+fn test_fs_path(path: &std::path::Path) -> std::path::PathBuf {
+    path.to_path_buf()
+}
+
+fn create_nested_file_at_depth(
+    base: &std::path::Path,
+    root_name: &str,
+    total_components: usize,
+    payload: &[u8],
+) -> (std::path::PathBuf, std::path::PathBuf, std::path::PathBuf) {
+    assert!(total_components >= 2);
+    let root = base.join(root_name);
+    let mut dir_path = root.clone();
+    let mut rel_path = std::path::PathBuf::from(root_name);
+    // root_name (1) + (total_components - 2) nested dirs + file (1) = total_components
+    for _ in 0..(total_components - 2) {
+        dir_path.push("d");
+        rel_path.push("d");
+    }
+    fs::create_dir_all(test_fs_path(&dir_path)).unwrap();
+    let file_path = dir_path.join("x.txt");
+    rel_path.push("x.txt");
+    fs::write(test_fs_path(&file_path), payload).unwrap();
+    (root, file_path, rel_path)
+}
+
+#[test]
+fn finding1_pack_and_encrypt_enforce_exact_128_depth_limit_and_reject_129() {
+    use rpm_storage::encrypt_sources_v5_with_threads_and_wipe_plan;
+    use rpm_storage::packager::pack_sources;
+
+    let dir = tempfile::tempdir().unwrap();
+    let payload_128 = b"exact-128-component-payload-ok";
+    let (root_128, _file_128, rel_128) =
+        create_nested_file_at_depth(dir.path(), "ok128", 128, payload_128);
+
+    // 1. Exact 128 components: encrypt -> decrypt -> byte-for-byte identical
+    let vault_128 = dir.path().join("ok128.vault");
+    let opts = EncryptOptions {
+        kdf: KdfParams::fast_test(),
+        compressed: true,
+        ..Default::default()
+    };
+    let cancel = Arc::new(AtomicBool::new(false));
+    let (_, meta, plan) = encrypt_sources_v5_with_threads_and_wipe_plan(
+        std::slice::from_ref(&root_128),
+        &vault_128,
+        b"DepthPw!128",
+        &opts,
+        1,
+        Arc::new(|_, _| {}),
+        Arc::clone(&cancel),
+        |_| {},
+    )
+    .unwrap();
+    assert_eq!(meta.file_count, 1);
+    assert_eq!(plan.files.len(), 1);
+    assert!(vault_128.is_file());
+
+    let dec_dir = dir.path().join("dec_128");
+    let summary = decrypt_vault_v5(
+        &vault_128,
+        &dec_dir,
+        Auth::Password {
+            password: b"DepthPw!128",
+            keyfile_hash: None,
+        },
+        Arc::new(|_, _| {}),
+        Arc::clone(&cancel),
+    )
+    .unwrap();
+    assert_eq!(summary.files_extracted, 1);
+    assert_eq!(
+        fs::read(test_fs_path(&dec_dir.join(&rel_128))).unwrap(),
+        payload_128
+    );
+
+    // 2. 129 components: rejected during encrypt AND directly inside pack_sources (TOCTOU guard)
+    let payload_129 = b"too-deep-129-component-payload";
+    let (root_129, file_129, _) =
+        create_nested_file_at_depth(dir.path(), "bad129", 129, payload_129);
+    let vault_129 = dir.path().join("bad129.vault");
+    let res = encrypt_sources_v5(
+        std::slice::from_ref(&root_129),
+        &vault_129,
+        b"DepthPw!129",
+        &opts,
+        Arc::new(|_, _| {}),
+        Arc::clone(&cancel),
+        |_| {},
+    );
+    assert!(
+        matches!(res, Err(StorageError::LimitExceeded(_))),
+        "expected LimitExceeded for 129-component path, got: {res:?}"
+    );
+    assert!(
+        !vault_129.exists(),
+        "failed 129-depth encryption must not publish a vault file"
+    );
+    assert_eq!(
+        fs::read(test_fs_path(&file_129)).unwrap(),
+        payload_129,
+        "source file must remain untouched"
+    );
+
+    // Direct pack_sources check (verifying append_recursive itself rejects 129 even without collect_manifest)
+    let mut sink = Vec::new();
+    let pack_res = pack_sources(
+        std::slice::from_ref(&root_129),
+        &mut sink,
+        false,
+        None,
+        |_| {},
+    );
+    assert!(
+        matches!(pack_res, Err(StorageError::LimitExceeded(_))),
+        "pack_sources itself must reject 129-component path, got: {pack_res:?}"
+    );
+
+    // Direct pack_sources check on 129-component empty directory
+    let mut empty_deep = dir.path().join("empty129");
+    for _ in 0..128 {
+        empty_deep.push("e");
+    }
+    fs::create_dir_all(test_fs_path(&empty_deep)).unwrap();
+    let mut sink2 = Vec::new();
+    let empty_pack_res = pack_sources(
+        &[dir.path().join("empty129")],
+        &mut sink2,
+        false,
+        None,
+        |_| {},
+    );
+    assert!(matches!(
+        empty_pack_res,
+        Err(StorageError::LimitExceeded(_))
+    ));
+}
+
+#[test]
+fn finding3_wipe_packed_plan_preserves_added_and_modified_files_deterministically() {
+    use rpm_storage::{encrypt_sources_v5_with_threads_and_wipe_plan, WipePreservedReason};
+
+    let dir = tempfile::tempdir().unwrap();
+    let src_dir = dir.path().join("live_folder");
+    let sub_dir = src_dir.join("sub");
+    fs::create_dir_all(&sub_dir).unwrap();
+
+    let unchanged_path = src_dir.join("unchanged.txt");
+    let modified_same_len_path = src_dir.join("modified_inplace.txt");
+    let replaced_atomic_path = sub_dir.join("replaced_atomic.txt");
+
+    fs::write(&unchanged_path, b"unchanged original payload").unwrap();
+    fs::write(&modified_same_len_path, b"AAAA-original-v1").unwrap();
+    fs::write(&replaced_atomic_path, b"atomic original v1").unwrap();
+
+    let vault = dir.path().join("live_folder.vault");
+    let opts = EncryptOptions {
+        kdf: KdfParams::fast_test(),
+        compressed: true,
+        ..Default::default()
+    };
+    let cancel = Arc::new(AtomicBool::new(false));
+
+    // Step 1: Pack & encrypt while capturing the exact verified wipe plan.
+    let (_summary, _meta, plan) = encrypt_sources_v5_with_threads_and_wipe_plan(
+        std::slice::from_ref(&src_dir),
+        &vault,
+        b"RaceWipe!1",
+        &opts,
+        1,
+        Arc::new(|_, _| {}),
+        Arc::clone(&cancel),
+        |_| {},
+    )
+    .unwrap();
+
+    // Step 2: Deterministically pause between packing and wiping to simulate concurrent writes:
+    //   a) Add a brand-new file & brand-new subdirectory not present during packing.
+    let added_file = src_dir.join("added_after_pack.txt");
+    fs::write(&added_file, b"brand new file after pack").unwrap();
+    let added_sub = src_dir.join("added_subdir");
+    fs::create_dir(&added_sub).unwrap();
+    let added_sub_file = added_sub.join("note.txt");
+    fs::write(&added_sub_file, b"inside new subdir").unwrap();
+
+    //   b) Modify one packed file in place with the EXACT SAME byte length.
+    fs::write(&modified_same_len_path, b"BBBB-modified-v2").unwrap();
+
+    //   c) Atomically replace another packed file via sibling temp + rename (new file identity).
+    let replacement_tmp = sub_dir.join("replacement.tmp");
+    fs::write(&replacement_tmp, b"atomic replaced v2").unwrap();
+    #[cfg(windows)]
+    fs::remove_file(&replaced_atomic_path).unwrap();
+    fs::rename(&replacement_tmp, &replaced_atomic_path).unwrap();
+
+    // Step 3: Execute verified snapshot wipe.
+    let report = SecureWiper::new(1).wipe_packed_plan(&plan, None).unwrap();
+
+    // Unchanged archived file was securely wiped.
+    assert!(!unchanged_path.exists());
+    assert_eq!(report.wiped_files, 1);
+
+    // Every modified, atomically replaced, and newly added file MUST be preserved intact.
+    assert_eq!(
+        fs::read(&modified_same_len_path).unwrap(),
+        b"BBBB-modified-v2"
+    );
+    assert_eq!(
+        fs::read(&replaced_atomic_path).unwrap(),
+        b"atomic replaced v2"
+    );
+    assert_eq!(fs::read(&added_file).unwrap(), b"brand new file after pack");
+    assert_eq!(fs::read(&added_sub_file).unwrap(), b"inside new subdir");
+    assert!(src_dir.is_dir());
+    assert!(sub_dir.is_dir());
+
+    // Report must clearly identify every preserved file and directory.
+    assert!(report.preserved.iter().any(|e| {
+        e.path == modified_same_len_path && e.reason == WipePreservedReason::ContentChanged
+    }));
+    assert!(report.preserved.iter().any(|e| {
+        e.path == replaced_atomic_path
+            && matches!(
+                e.reason,
+                WipePreservedReason::IdentityChanged | WipePreservedReason::ContentChanged
+            )
+    }));
+    assert!(report
+        .preserved
+        .iter()
+        .any(|e| { e.path == added_file && e.reason == WipePreservedReason::NotArchived }));
+    assert!(report
+        .preserved
+        .iter()
+        .any(|e| { e.path == added_sub && e.reason == WipePreservedReason::NotArchived }));
+    assert!(report
+        .preserved
+        .iter()
+        .any(|e| { e.path == src_dir && e.reason == WipePreservedReason::DirectoryNotEmpty }));
+    assert!(
+        report.errors.is_empty(),
+        "unexpected errors: {:?}",
+        report.errors
+    );
+
+    // Step 4: Vault still decrypts cleanly to the exact original snapshot.
+    let dec = dir.path().join("restored");
+    decrypt_vault_v5(
+        &vault,
+        &dec,
+        Auth::Password {
+            password: b"RaceWipe!1",
+            keyfile_hash: None,
+        },
+        Arc::new(|_, _| {}),
+        cancel,
+    )
+    .unwrap();
+    assert_eq!(
+        fs::read(dec.join("live_folder/unchanged.txt")).unwrap(),
+        b"unchanged original payload"
+    );
+    assert_eq!(
+        fs::read(dec.join("live_folder/modified_inplace.txt")).unwrap(),
+        b"AAAA-original-v1"
+    );
+    assert_eq!(
+        fs::read(dec.join("live_folder/sub/replaced_atomic.txt")).unwrap(),
+        b"atomic original v1"
+    );
+    assert!(!dec.join("live_folder/added_after_pack.txt").exists());
+}
+
+#[test]
+fn finding4_hard_link_skips_overwrite_preserving_sibling_and_single_link_overwrites() {
+    use rpm_storage::{encrypt_sources_v5_with_threads_and_wipe_plan, FileWipeOutcome};
+    use std::io::{Read, Seek, SeekFrom};
+
+    let dir = tempfile::tempdir().unwrap();
+    let folder_a = dir.path().join("folder_a");
+    let folder_b = dir.path().join("folder_b");
+    fs::create_dir_all(&folder_a).unwrap();
+    fs::create_dir_all(&folder_b).unwrap();
+
+    // 1. Two hard links in two separate folders: wiping one via wipe_packed_plan MUST preserve
+    //    the sibling link's bytes byte-for-byte.
+    let original: Vec<u8> = (0..16_384).map(|i| ((i * 31 + 7) % 251) as u8).collect();
+    let link_a = folder_a.join("selected.bin");
+    let link_b = folder_b.join("unselected_peer.bin");
+    fs::write(&link_a, &original).unwrap();
+    fs::hard_link(&link_a, &link_b).unwrap();
+
+    let vault = dir.path().join("hardlink.vault");
+    let opts = EncryptOptions {
+        kdf: KdfParams::fast_test(),
+        compressed: true,
+        ..Default::default()
+    };
+    let cancel = Arc::new(AtomicBool::new(false));
+    let (_, _, plan) = encrypt_sources_v5_with_threads_and_wipe_plan(
+        std::slice::from_ref(&link_a),
+        &vault,
+        b"HardLink!1",
+        &opts,
+        1,
+        Arc::new(|_, _| {}),
+        Arc::clone(&cancel),
+        |_| {},
+    )
+    .unwrap();
+
+    let report = SecureWiper::new(2).wipe_packed_plan(&plan, None).unwrap();
+    assert!(!link_a.exists(), "selected hard link should be unlinked");
+    assert!(link_b.is_file(), "unselected hard link must remain on disk");
+    assert_eq!(
+        fs::read(&link_b).unwrap(),
+        original,
+        "unselected hard link content must be byte-for-byte identical to original"
+    );
+    assert_eq!(report.hard_link_notices.len(), 1);
+    assert_eq!(report.hard_link_notices[0].path, link_a);
+    assert_eq!(report.hard_link_notices[0].hard_links, 2);
+
+    // Direct wipe_file_detailed on a hard-linked file also skips overwrite and preserves peer.
+    let link_c = folder_a.join("direct_a.bin");
+    let link_d = folder_b.join("direct_b.bin");
+    fs::write(&link_c, &original).unwrap();
+    fs::hard_link(&link_c, &link_d).unwrap();
+    let outcome = SecureWiper::new(2)
+        .wipe_file_detailed(&link_c, None)
+        .unwrap();
+    assert_eq!(
+        outcome,
+        FileWipeOutcome::UnlinkedWithoutOverwrite { hard_links: 2 }
+    );
+    assert!(!link_c.exists());
+    assert_eq!(fs::read(&link_d).unwrap(), original);
+
+    // 2. Normal single-link file (nlink == 1): MUST actually overwrite bytes before unlinking.
+    let single = dir.path().join("single_link.bin");
+    let secret = vec![0x5Au8; 8192];
+    fs::write(&single, &secret).unwrap();
+
+    // Keep an independent read-only observer handle (not a hard link -> nlink remains 1)
+    // so we can verify the underlying file content was genuinely overwritten before removal.
+    let mut observer = {
+        let mut oo = fs::OpenOptions::new();
+        oo.read(true);
+        #[cfg(windows)]
+        {
+            use std::os::windows::fs::OpenOptionsExt;
+            // FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE
+            oo.share_mode(0x1 | 0x2 | 0x4);
+        }
+        oo.open(&single).unwrap()
+    };
+
+    let single_outcome = SecureWiper::new(1)
+        .wipe_file_detailed(&single, None)
+        .unwrap();
+    assert_eq!(single_outcome, FileWipeOutcome::Wiped);
+
+    observer.seek(SeekFrom::Start(0)).unwrap();
+    let mut after_wipe = Vec::new();
+    observer.read_to_end(&mut after_wipe).unwrap();
+    assert_eq!(after_wipe.len(), secret.len());
+    assert_ne!(
+        after_wipe, secret,
+        "single-link file bytes must actually be overwritten with random data"
+    );
+    drop(observer);
+    assert!(!single.exists(), "single-link file must be removed");
+}
+
+#[test]
+fn finding5_progress_uses_source_bytes_and_never_reports_complete_on_cancel_or_error() {
+    let dir = tempfile::tempdir().unwrap();
+    let size = 4 * 1024 * 1024usize;
+    let compressible = dir.path().join("zeros.bin");
+    fs::write(&compressible, vec![0x41u8; size]).unwrap();
+
+    let incompressible = dir.path().join("random.bin");
+    let mut rand_data = vec![0u8; size];
+    let mut state: u64 = 0x1234_5678_9ABC_DEF0;
+    for b in &mut rand_data {
+        state ^= state << 13;
+        state ^= state >> 7;
+        state ^= state << 17;
+        *b = (state & 0xFF) as u8;
+    }
+    fs::write(&incompressible, &rand_data).unwrap();
+
+    let opts = EncryptOptions {
+        kdf: KdfParams::fast_test(),
+        compressed: true,
+        ..Default::default()
+    };
+
+    // 1. Both highly compressible and incompressible equal-sized inputs reach 100% of original_size
+    for (name, path) in [
+        ("compressible", &compressible),
+        ("incompressible", &incompressible),
+    ] {
+        let vault = dir.path().join(format!("{name}.vault"));
+        let ticks = Arc::new(std::sync::Mutex::new(Vec::<(u64, u64)>::new()));
+        let ticks_cb = Arc::clone(&ticks);
+        let cancel = Arc::new(AtomicBool::new(false));
+        encrypt_sources_v5(
+            std::slice::from_ref(path),
+            &vault,
+            b"ProgUnit!1",
+            &opts,
+            Arc::new(move |done, total| {
+                ticks_cb.lock().unwrap().push((done, total));
+            }),
+            Arc::clone(&cancel),
+            |_| {},
+        )
+        .unwrap();
+
+        let recorded = ticks.lock().unwrap();
+        assert!(!recorded.is_empty(), "{name}: expected progress ticks");
+        assert!(
+            recorded.iter().all(|&(_, tot)| tot == size as u64),
+            "{name}: all totals must equal original_size"
+        );
+        // Only the final post-commit tick reaches done == total
+        let last = *recorded.last().unwrap();
+        assert_eq!(
+            last,
+            (size as u64, size as u64),
+            "{name}: final tick must be 100%"
+        );
+        for &(done, tot) in &recorded[..recorded.len() - 1] {
+            assert!(
+                done < tot,
+                "{name}: in-flight tick ({done}/{tot}) must stay below 100% before commit"
+            );
+        }
+
+        // Decrypting the compressed vault also reports uncompressed file bytes matching original_size
+        let dec_dir = dir.path().join(format!("dec_{name}"));
+        let dec_ticks = Arc::new(std::sync::Mutex::new(Vec::<(u64, u64)>::new()));
+        let dec_cb = Arc::clone(&dec_ticks);
+        decrypt_vault_v5(
+            &vault,
+            &dec_dir,
+            Auth::Password {
+                password: b"ProgUnit!1",
+                keyfile_hash: None,
+            },
+            Arc::new(move |done, total| {
+                dec_cb.lock().unwrap().push((done, total));
+            }),
+            cancel,
+        )
+        .unwrap();
+        let dec_recorded = dec_ticks.lock().unwrap();
+        assert_eq!(
+            *dec_recorded.last().unwrap(),
+            (size as u64, size as u64),
+            "{name}: decrypt final tick must be 100% of original_size"
+        );
+    }
+
+    // 2. Failing encryption (container_size too small for 4 MiB incompressible input) MUST NOT emit 100%
+    let fail_vault = dir.path().join("fail_small_container.vault");
+    let fail_opts = EncryptOptions {
+        kdf: KdfParams::fast_test(),
+        compressed: true,
+        container_size_bytes: Some(1024 * 1024),
+        ..Default::default()
+    };
+    let fail_ticks = Arc::new(std::sync::Mutex::new(Vec::<(u64, u64)>::new()));
+    let fail_cb = Arc::clone(&fail_ticks);
+    let fail_res = encrypt_sources_v5(
+        std::slice::from_ref(&incompressible),
+        &fail_vault,
+        b"FailProg!1",
+        &fail_opts,
+        Arc::new(move |done, total| {
+            fail_cb.lock().unwrap().push((done, total));
+        }),
+        Arc::new(AtomicBool::new(false)),
+        |_| {},
+    );
+    assert!(fail_res.is_err());
+    assert!(
+        fail_ticks.lock().unwrap().iter().all(|&(d, t)| d < t),
+        "failed encryption must never emit done >= total (100%)"
+    );
+
+    // 3. Cancelled encryption mid-stream MUST NOT emit 100%
+    let cancel_vault = dir.path().join("cancel_prog.vault");
+    let cancel_flag = Arc::new(AtomicBool::new(false));
+    let cancel_trigger = Arc::clone(&cancel_flag);
+    let cancel_ticks = Arc::new(std::sync::Mutex::new(Vec::<(u64, u64)>::new()));
+    let cancel_cb = Arc::clone(&cancel_ticks);
+    let cancel_res = encrypt_sources_v5(
+        std::slice::from_ref(&incompressible),
+        &cancel_vault,
+        b"CancelProg!1",
+        &opts,
+        Arc::new(move |done, total| {
+            cancel_cb.lock().unwrap().push((done, total));
+            if done > 0 {
+                cancel_trigger.store(true, std::sync::atomic::Ordering::Relaxed);
+            }
+        }),
+        Arc::clone(&cancel_flag),
+        |_| {},
+    );
+    assert!(matches!(cancel_res, Err(StorageError::Cancelled)));
+    assert!(
+        cancel_ticks.lock().unwrap().iter().all(|&(d, t)| d < t),
+        "cancelled encryption must never emit done >= total (100%)"
+    );
+}

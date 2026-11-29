@@ -21,14 +21,19 @@ use rpm_core::{
 use rpm_storage::config::AppLanguage;
 use rpm_storage::shell_integration;
 use rpm_storage::{
-    check_compartment_sources, check_vault_integrity_with_parts_and_threads, check_wipe_targets,
-    decrypt_vault_v5_with_stealth_kdf_and_threads, discover_split_parts,
-    encrypt_hidden_sources_v5_split_with_threads, encrypt_hidden_sources_v5_with_threads,
-    encrypt_sources_v5_split_with_threads, encrypt_sources_v5_with_threads, join_vault_parts,
-    open_vault_reader, path_dedup_key, rekey_vault_v5, repair_vault_v5_with_threads,
-    split_vault_file, unique_path, unique_split_base, validate_split_bounds,
-    write_recovery_sheet_html, PathDedupKey, RecoverySheetInfo, SecureWiper, SplitDiscoveryCache,
-    StorageError,
+    atomic_write, check_compartment_sources, check_encrypt_output_conflicts,
+    check_recovery_targets_against_outputs, check_vault_integrity_with_parts_and_threads,
+    check_wipe_targets, decrypt_vault_v5_with_stealth_kdf_and_threads, discover_split_parts,
+    encrypt_hidden_sources_v5_split_with_threads,
+    encrypt_hidden_sources_v5_split_with_threads_and_wipe_plan,
+    encrypt_hidden_sources_v5_with_threads, encrypt_hidden_sources_v5_with_threads_and_wipe_plan,
+    encrypt_sources_v5_split_with_threads, encrypt_sources_v5_split_with_threads_and_wipe_plan,
+    encrypt_sources_v5_with_threads, encrypt_sources_v5_with_threads_and_wipe_plan,
+    join_vault_parts, open_vault_reader, path_dedup_key, path_is_within_dir, rekey_vault_v5,
+    repair_vault_v5_with_threads, split_vault_file, unique_path, unique_split_base,
+    validate_split_bounds, write_recovery_sheet_html, PackedWipePlan, PathDedupKey,
+    RecoverySheetInfo, SecureWiper, SplitDiscoveryCache, StorageError, WipePreservedReason,
+    WipeReport,
 };
 use zeroize::Zeroizing;
 
@@ -250,66 +255,71 @@ const MIB: u64 = 1024 * 1024;
 const MAX_CONTAINER_MIB: u64 = rpm_core::constants::MAX_CONTAINER_SIZE / MIB;
 const MAX_PIPELINE_THREADS_I64: i64 = rpm_core::MAX_PIPELINE_THREADS as i64;
 
-fn resolve_target_path_for_guard(path: &Path) -> Result<PathBuf, String> {
-    let abs = if path.is_absolute() {
-        path.to_path_buf()
-    } else {
-        std::env::current_dir()
-            .map_err(|e| format!("cannot resolve working directory: {e}"))?
-            .join(path)
-    };
-    let mut cursor = abs.as_path();
-    let mut suffix = Vec::new();
-    let base = loop {
-        if cursor.exists() {
-            break fs::canonicalize(cursor)
-                .map_err(|e| format!("invalid target path {}: {e}", path.display()))?;
-        }
-        if let Some(comp) = cursor.components().next_back() {
-            suffix.push(comp);
-        }
-        match cursor.parent() {
-            Some(parent) if !parent.as_os_str().is_empty() && parent != cursor => cursor = parent,
-            _ => {
-                break cursor.to_path_buf();
-            }
-        }
-    };
-    let mut full = base;
-    for comp in suffix.into_iter().rev() {
-        match comp {
-            std::path::Component::Normal(part) => full.push(part),
-            std::path::Component::ParentDir => {
-                full.pop();
-            }
-            std::path::Component::CurDir => {}
-            std::path::Component::RootDir | std::path::Component::Prefix(_) => {}
-        }
-    }
-    Ok(full)
-}
-
 fn check_wipe_nonexistent_targets<'a>(
     sources: impl Iterator<Item = &'a PathBuf>,
     targets: impl Iterator<Item = &'a PathBuf>,
 ) -> Result<(), String> {
-    let mut resolved_targets = Vec::new();
-    for target in targets {
-        resolved_targets.push(resolve_target_path_for_guard(target)?);
-    }
-    if resolved_targets.is_empty() {
+    let target_list: Vec<&PathBuf> = targets.collect();
+    if target_list.is_empty() {
         return Ok(());
     }
     for source in sources {
         let src_canon = fs::canonicalize(source)
             .map_err(|e| format!("cannot canonicalize source {}: {e}", source.display()))?;
-        if resolved_targets.iter().any(|t| t.starts_with(&src_canon)) {
+        if target_list
+            .iter()
+            .any(|t| path_is_within_dir(t, &src_canon))
+        {
             return Err(
                 "--wipe would remove a recovery output or recovery sheet target path".into(),
             );
         }
     }
     Ok(())
+}
+
+fn write_recovery_text_file(path: &Path, phrase: &str) -> Result<(), StorageError> {
+    if path.is_dir() {
+        return Err(StorageError::InvalidPath(format!(
+            "recovery output path is a directory: {}",
+            path.display()
+        )));
+    }
+    atomic_write(path, |writer| {
+        writeln!(writer, "{phrase}")?;
+        Ok(())
+    })?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(path, fs::Permissions::from_mode(0o600))?;
+    }
+    Ok(())
+}
+
+fn emit_wipe_report<W: Write>(stderr: &mut W, report: &WipeReport) {
+    for notice in &report.hard_link_notices {
+        let _ = writeln!(
+            stderr,
+            "Warning: skipped overwrite for hard-linked file {} ({} links; unlinked selected path only, other link(s) preserved)",
+            notice.path.display(),
+            notice.hard_links
+        );
+    }
+    for entry in &report.preserved {
+        let reason = match entry.reason {
+            WipePreservedReason::IdentityChanged => "identity changed after packing",
+            WipePreservedReason::ContentChanged => "modified after packing",
+            WipePreservedReason::NotArchived => "not archived in vault",
+            WipePreservedReason::DirectoryNotEmpty => {
+                "directory contains unarchived or preserved entries"
+            }
+        };
+        let _ = writeln!(stderr, "Preserved ({reason}): {}", entry.path.display());
+    }
+    for (path, err) in &report.errors {
+        let _ = writeln!(stderr, "Warning wiping {}: {err}", path.display());
+    }
 }
 
 fn read_secret_line<R: BufRead>(
@@ -441,6 +451,35 @@ where
     W1: Write,
     W2: Write,
 {
+    run_cli_args_with_pre_wipe_hook(
+        args,
+        stdin,
+        stdout,
+        stderr,
+        kdf_override,
+        stderr_is_tty,
+        None::<fn()>,
+    )
+}
+
+#[doc(hidden)]
+pub fn run_cli_args_with_pre_wipe_hook<I, S, R, W1, W2, F>(
+    args: I,
+    stdin: &mut R,
+    stdout: &mut W1,
+    stderr: &mut W2,
+    kdf_override: Option<KdfParams>,
+    stderr_is_tty: bool,
+    mut pre_wipe_hook: Option<F>,
+) -> i32
+where
+    I: IntoIterator<Item = S>,
+    S: Into<std::ffi::OsString> + Clone,
+    R: BufRead,
+    W1: Write,
+    W2: Write,
+    F: FnOnce(),
+{
     let parsed = match Cli::try_parse_from(args) {
         Ok(c) => c,
         Err(err) => {
@@ -518,22 +557,6 @@ where
                     return 1;
                 }
             }
-            if let (Some(rec_path), Some(sheet_path)) =
-                (recovery_out.as_deref(), recovery_sheet.as_deref())
-            {
-                if let (Ok(a), Ok(b)) = (
-                    resolve_target_path_for_guard(rec_path),
-                    resolve_target_path_for_guard(sheet_path),
-                ) {
-                    if a == b {
-                        let _ = writeln!(
-                            stderr,
-                            "Error: --recovery-out and --recovery-sheet cannot point to the same path"
-                        );
-                        return 1;
-                    }
-                }
-            }
 
             if let Some(s_mb) = split_mb {
                 if let Err(err) =
@@ -546,6 +569,64 @@ where
 
             if !hidden.is_empty() {
                 if let Err(err) = check_compartment_sources(&sources, &hidden) {
+                    let _ = writeln!(stderr, "Error: {err}");
+                    return 1;
+                }
+            }
+
+            let base_dir = output_dir.as_deref().unwrap_or_else(|| {
+                sources[0]
+                    .parent()
+                    .filter(|p| !p.as_os_str().is_empty())
+                    .unwrap_or_else(|| Path::new("."))
+            });
+            let base_name = if sources.len() == 1 {
+                sources[0]
+                    .file_name()
+                    .map(|s| s.to_string_lossy().into_owned())
+                    .unwrap_or_else(|| "Archive".into())
+            } else {
+                "Archive".into()
+            };
+            let out_vault = if split_mb.is_some() {
+                unique_split_base(&base_dir.join(format!("{base_name}.vault")))
+            } else {
+                unique_path(&base_dir.join(format!("{base_name}.vault")))
+            };
+
+            let mut protected_paths: Vec<&Path> = Vec::new();
+            for p in keyfile.iter().chain(&hidden_keyfile) {
+                protected_paths.push(p.as_path());
+            }
+            for s in sources.iter().chain(&hidden) {
+                if s.is_file() {
+                    protected_paths.push(s.as_path());
+                }
+            }
+            if let Err(err) = check_encrypt_output_conflicts(
+                &out_vault,
+                split_mb.is_some(),
+                recovery_out.as_deref(),
+                recovery_sheet.as_deref(),
+                &protected_paths,
+            ) {
+                let _ = writeln!(stderr, "Error: {err}");
+                return 1;
+            }
+
+            if wipe {
+                if let Err(err) = check_wipe_targets(
+                    sources.iter().chain(&hidden),
+                    base_dir,
+                    keyfile.iter().chain(&hidden_keyfile),
+                ) {
+                    let _ = writeln!(stderr, "Error: {err}");
+                    return 1;
+                }
+                if let Err(err) = check_wipe_nonexistent_targets(
+                    sources.iter().chain(&hidden),
+                    recovery_out.iter().chain(&recovery_sheet),
+                ) {
                     let _ = writeln!(stderr, "Error: {err}");
                     return 1;
                 }
@@ -581,47 +662,12 @@ where
                 }
             };
 
-            let base_dir = output_dir.as_deref().unwrap_or_else(|| {
-                sources[0]
-                    .parent()
-                    .filter(|p| !p.as_os_str().is_empty())
-                    .unwrap_or_else(|| Path::new("."))
-            });
-            let base_name = if sources.len() == 1 {
-                sources[0]
-                    .file_name()
-                    .map(|s| s.to_string_lossy().into_owned())
-                    .unwrap_or_else(|| "Archive".into())
-            } else {
-                "Archive".into()
-            };
-            let out_vault = if split_mb.is_some() {
-                unique_split_base(&base_dir.join(format!("{base_name}.vault")))
-            } else {
-                unique_path(&base_dir.join(format!("{base_name}.vault")))
-            };
-            if wipe {
-                if let Err(err) = check_wipe_targets(
-                    sources.iter().chain(&hidden),
-                    base_dir,
-                    keyfile.iter().chain(&hidden_keyfile),
-                ) {
-                    let _ = writeln!(stderr, "Error: {err}");
-                    return 1;
-                }
-                if let Err(err) = check_wipe_nonexistent_targets(
-                    sources.iter().chain(&hidden),
-                    recovery_out.iter().chain(&recovery_sheet),
-                ) {
-                    let _ = writeln!(stderr, "Error: {err}");
-                    return 1;
-                }
-            }
             let reporter = CliProgressReporter::new(progress, stderr_is_tty, "Encrypting");
 
             let container_size_bytes = container_mb.map(|mb| mb * MIB);
             let split_part_bytes = split_mb.map(|mb| mb * MIB);
-            let enc_res: Result<Vec<PathBuf>, StorageError> = if hidden.is_empty() {
+            let enc_res: Result<(Vec<PathBuf>, PackedWipePlan), StorageError> = if hidden.is_empty()
+            {
                 let opts = EncryptOptions {
                     stealth,
                     reed_solomon,
@@ -633,10 +679,37 @@ where
                     ..Default::default()
                 };
                 if let Some(part_bytes) = split_part_bytes {
-                    encrypt_sources_v5_split_with_threads(
+                    if wipe {
+                        encrypt_sources_v5_split_with_threads_and_wipe_plan(
+                            &sources,
+                            &out_vault,
+                            part_bytes,
+                            password.as_bytes(),
+                            &opts,
+                            usize::from(threads),
+                            reporter.callback(),
+                            Arc::clone(&cancel),
+                            |_| {},
+                        )
+                        .map(|(_, _, parts, plan)| (parts, plan))
+                    } else {
+                        encrypt_sources_v5_split_with_threads(
+                            &sources,
+                            &out_vault,
+                            part_bytes,
+                            password.as_bytes(),
+                            &opts,
+                            usize::from(threads),
+                            reporter.callback(),
+                            Arc::clone(&cancel),
+                            |_| {},
+                        )
+                        .map(|(_, _, parts)| (parts, PackedWipePlan::default()))
+                    }
+                } else if wipe {
+                    encrypt_sources_v5_with_threads_and_wipe_plan(
                         &sources,
                         &out_vault,
-                        part_bytes,
                         password.as_bytes(),
                         &opts,
                         usize::from(threads),
@@ -644,7 +717,7 @@ where
                         Arc::clone(&cancel),
                         |_| {},
                     )
-                    .map(|(_, _, parts)| parts)
+                    .map(|(_, _, plan)| (vec![out_vault.clone()], plan))
                 } else {
                     encrypt_sources_v5_with_threads(
                         &sources,
@@ -656,7 +729,7 @@ where
                         Arc::clone(&cancel),
                         |_| {},
                     )
-                    .map(|_| vec![out_vault.clone()])
+                    .map(|_| (vec![out_vault.clone()], PackedWipePlan::default()))
                 }
             } else {
                 let hidden_password = match read_secret_line(
@@ -692,11 +765,42 @@ where
                     ..Default::default()
                 };
                 if let Some(part_bytes) = split_part_bytes {
-                    encrypt_hidden_sources_v5_split_with_threads(
+                    if wipe {
+                        encrypt_hidden_sources_v5_split_with_threads_and_wipe_plan(
+                            &sources,
+                            &hidden,
+                            &out_vault,
+                            part_bytes,
+                            password.as_bytes(),
+                            hidden_password.as_bytes(),
+                            &opts,
+                            usize::from(threads),
+                            reporter.callback(),
+                            Arc::clone(&cancel),
+                            |_| {},
+                        )
+                        .map(|(_, _, _, parts, plan)| (parts, plan))
+                    } else {
+                        encrypt_hidden_sources_v5_split_with_threads(
+                            &sources,
+                            &hidden,
+                            &out_vault,
+                            part_bytes,
+                            password.as_bytes(),
+                            hidden_password.as_bytes(),
+                            &opts,
+                            usize::from(threads),
+                            reporter.callback(),
+                            Arc::clone(&cancel),
+                            |_| {},
+                        )
+                        .map(|(_, _, _, parts)| (parts, PackedWipePlan::default()))
+                    }
+                } else if wipe {
+                    encrypt_hidden_sources_v5_with_threads_and_wipe_plan(
                         &sources,
                         &hidden,
                         &out_vault,
-                        part_bytes,
                         password.as_bytes(),
                         hidden_password.as_bytes(),
                         &opts,
@@ -705,7 +809,7 @@ where
                         Arc::clone(&cancel),
                         |_| {},
                     )
-                    .map(|(_, _, _, parts)| parts)
+                    .map(|(_, _, _, plan)| (vec![out_vault.clone()], plan))
                 } else {
                     encrypt_hidden_sources_v5_with_threads(
                         &sources,
@@ -719,11 +823,11 @@ where
                         Arc::clone(&cancel),
                         |_| {},
                     )
-                    .map(|_| vec![out_vault.clone()])
+                    .map(|_| (vec![out_vault.clone()], PackedWipePlan::default()))
                 }
             };
             reporter.finish(stderr);
-            let created_outputs = match enc_res {
+            let (created_outputs, wipe_plan) = match enc_res {
                 Ok(outputs) => outputs,
                 Err(err) => {
                     let _ = writeln!(stderr, "Error encrypting: {err}");
@@ -731,16 +835,54 @@ where
                 }
             };
 
+            if let Err(err) = check_recovery_targets_against_outputs(
+                &created_outputs,
+                recovery_out.as_deref(),
+                recovery_sheet.as_deref(),
+            ) {
+                let _ = writeln!(stderr, "Error: {err}");
+                return exit_code_for_storage_error(&err);
+            }
+
+            let recovery_label = if hidden.is_empty() {
+                "Recovery phrase"
+            } else {
+                "Outer vault recovery phrase"
+            };
+            if let Some(rec_path) = recovery_out.as_deref() {
+                if let Err(err) = write_recovery_text_file(rec_path, phrase.as_str()) {
+                    let _ = writeln!(stderr, "Error writing recovery file: {err}");
+                    return exit_code_for_storage_error(&err);
+                }
+            }
+            if let Some(sheet_path) = recovery_sheet.as_deref() {
+                let vault_label = created_outputs
+                    .first()
+                    .and_then(|p| p.file_name())
+                    .map(|n| n.to_string_lossy().into_owned());
+                let info = RecoverySheetInfo {
+                    phrase: phrase.as_str(),
+                    vault_label: vault_label.as_deref(),
+                    created_at_utc: None,
+                    has_keyfile: keyfile.is_some(),
+                    language: recovery_sheet_lang.into(),
+                };
+                if let Err(err) = write_recovery_sheet_html(sheet_path, &info) {
+                    let _ = writeln!(stderr, "Error writing recovery sheet: {err}");
+                    return exit_code_for_storage_error(&err);
+                }
+            }
+
+            if let Some(hook) = pre_wipe_hook.take() {
+                hook();
+            }
+
             if wipe {
                 let wiper = SecureWiper::new(1);
-                for s in sources.iter().chain(&hidden) {
-                    let res = if s.is_dir() {
-                        wiper.wipe_folder(s)
-                    } else {
-                        wiper.wipe_file(s)
-                    };
-                    if let Err(e) = res {
-                        let _ = writeln!(stderr, "Warning wiping {}: {e}", s.display());
+                match wiper.wipe_packed_plan(&wipe_plan, Some(&cancel)) {
+                    Ok(report) => emit_wipe_report(stderr, &report),
+                    Err(e) => {
+                        let _ = writeln!(stderr, "Warning wiping sources: {e}");
                     }
                 }
             }
@@ -764,19 +906,7 @@ where
             } else {
                 let _ = writeln!(stdout, "Encrypted: {}", out_vault.display());
             }
-            let recovery_label = if hidden.is_empty() {
-                "Recovery phrase"
-            } else {
-                "Outer vault recovery phrase"
-            };
             if let Some(rec_path) = recovery_out.as_deref() {
-                if let Some(parent) = rec_path.parent().filter(|p| !p.as_os_str().is_empty()) {
-                    let _ = fs::create_dir_all(parent);
-                }
-                if let Err(e) = fs::write(rec_path, format!("{}\n", phrase.as_str())) {
-                    let _ = writeln!(stderr, "Error writing recovery file: {e}");
-                    return 1;
-                }
                 let _ = writeln!(
                     stdout,
                     "{recovery_label} written to: {}",
@@ -784,21 +914,6 @@ where
                 );
             }
             if let Some(sheet_path) = recovery_sheet.as_deref() {
-                let vault_label = created_outputs
-                    .first()
-                    .and_then(|p| p.file_name())
-                    .map(|n| n.to_string_lossy().into_owned());
-                let info = RecoverySheetInfo {
-                    phrase: phrase.as_str(),
-                    vault_label: vault_label.as_deref(),
-                    created_at_utc: None,
-                    has_keyfile: keyfile.is_some(),
-                    language: recovery_sheet_lang.into(),
-                };
-                if let Err(err) = write_recovery_sheet_html(sheet_path, &info) {
-                    let _ = writeln!(stderr, "Error writing recovery sheet: {err}");
-                    return exit_code_for_storage_error(&err);
-                }
                 let _ = writeln!(
                     stdout,
                     "Recovery sheet (HTML) written to: {} (print offline and delete the HTML file)",

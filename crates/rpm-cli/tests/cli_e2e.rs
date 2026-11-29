@@ -6,7 +6,7 @@ use clap::CommandFactory;
 use rpm_cli::progress::{
     format_bytes, format_eta, format_progress_line, format_rate, CliProgressMeter,
 };
-use rpm_cli::{run_cli_args, Cli};
+use rpm_cli::{run_cli_args, run_cli_args_with_pre_wipe_hook, Cli};
 use rpm_core::KdfParams;
 
 #[test]
@@ -996,4 +996,698 @@ fn cli_rejects_conflicting_keyfile_with_recovery_on_decrypt_and_inspect() {
             String::from_utf8_lossy(&stderr)
         );
     }
+}
+
+#[cfg(windows)]
+fn cli_test_fs_path(path: &std::path::Path) -> std::path::PathBuf {
+    use std::os::windows::ffi::OsStrExt;
+    if path.as_os_str().encode_wide().count() < 240 {
+        return path.to_path_buf();
+    }
+    let abs = std::path::absolute(path).unwrap_or_else(|_| path.to_path_buf());
+    let s = abs.to_string_lossy();
+    if s.starts_with(r"\\?\") {
+        abs
+    } else {
+        let mut out = std::ffi::OsString::from(r"\\?\");
+        out.push(abs.as_os_str());
+        std::path::PathBuf::from(out)
+    }
+}
+
+#[cfg(not(windows))]
+fn cli_test_fs_path(path: &std::path::Path) -> std::path::PathBuf {
+    path.to_path_buf()
+}
+
+fn build_deep_tree(
+    base: &std::path::Path,
+    root_name: &str,
+    total_components: usize,
+    payload: &[u8],
+) -> (std::path::PathBuf, std::path::PathBuf, std::path::PathBuf) {
+    assert!(total_components >= 2);
+    let root = base.join(root_name);
+    let mut cur = root.clone();
+    let mut rel = std::path::PathBuf::from(root_name);
+    for _ in 0..(total_components - 2) {
+        cur.push("d");
+        rel.push("d");
+    }
+    fs::create_dir_all(cli_test_fs_path(&cur)).unwrap();
+    let file = cur.join("x.txt");
+    rel.push("x.txt");
+    fs::write(cli_test_fs_path(&file), payload).unwrap();
+    (root, file, rel)
+}
+
+#[test]
+fn cli_finding1_enforces_exact_128_depth_and_preserves_sources_on_129_with_wipe() {
+    let dir = tempfile::tempdir().unwrap();
+    let out_dir = dir.path().join("vaults");
+    fs::create_dir_all(&out_dir).unwrap();
+
+    // 1. Exact 128 components: encrypt -> decrypt -> identical payload
+    let payload_128 = b"cli-128-depth-exact-ok";
+    let (root_128, _file_128, rel_128) = build_deep_tree(dir.path(), "ok128", 128, payload_128);
+    let mut enc_err = Vec::new();
+    let code = run_cli_args(
+        [
+            "rpm-encrypter-cli",
+            "encrypt",
+            root_128.to_str().unwrap(),
+            "-o",
+            out_dir.to_str().unwrap(),
+            "--password-stdin",
+        ],
+        &mut Cursor::new(b"Deep128!Pw\n".to_vec()),
+        &mut Vec::new(),
+        &mut enc_err,
+        Some(KdfParams::fast_test()),
+    );
+    assert_eq!(code, 0, "stderr: {}", String::from_utf8_lossy(&enc_err));
+    let vault_128 = out_dir.join("ok128.vault");
+    assert!(vault_128.is_file());
+
+    let dec_dir = dir.path().join("dec_128");
+    fs::create_dir_all(&dec_dir).unwrap();
+    let mut dec_err = Vec::new();
+    let dec_code = run_cli_args(
+        [
+            "rpm-encrypter-cli",
+            "decrypt",
+            vault_128.to_str().unwrap(),
+            "-o",
+            dec_dir.to_str().unwrap(),
+            "--password-stdin",
+        ],
+        &mut Cursor::new(b"Deep128!Pw\n".to_vec()),
+        &mut Vec::new(),
+        &mut dec_err,
+        Some(KdfParams::fast_test()),
+    );
+    assert_eq!(dec_code, 0, "stderr: {}", String::from_utf8_lossy(&dec_err));
+    assert_eq!(
+        fs::read(cli_test_fs_path(&dec_dir.join(&rel_128))).unwrap(),
+        payload_128
+    );
+
+    // 2. 129 components with --wipe: rejected before publish, sources preserved, no vault emitted
+    let payload_129 = b"cli-129-must-stay-safe";
+    let (root_129, file_129, _) = build_deep_tree(dir.path(), "bad129", 129, payload_129);
+    let fail_out = dir.path().join("fail_vaults");
+    fs::create_dir_all(&fail_out).unwrap();
+    let mut fail_err = Vec::new();
+    let fail_code = run_cli_args(
+        [
+            "rpm-encrypter-cli",
+            "encrypt",
+            root_129.to_str().unwrap(),
+            "-o",
+            fail_out.to_str().unwrap(),
+            "--wipe",
+            "--password-stdin",
+        ],
+        &mut Cursor::new(b"Deep129!Pw\n".to_vec()),
+        &mut Vec::new(),
+        &mut fail_err,
+        Some(KdfParams::fast_test()),
+    );
+    assert_ne!(fail_code, 0);
+    let fail_stderr = String::from_utf8_lossy(&fail_err);
+    assert!(
+        fail_stderr.contains("maximum path depth 128"),
+        "expected depth limit error, got: {fail_stderr}"
+    );
+    assert_eq!(
+        fs::read(cli_test_fs_path(&file_129)).unwrap(),
+        payload_129,
+        "129-depth source file must not be wiped when encryption fails"
+    );
+    assert_eq!(
+        fs::read_dir(&fail_out).unwrap().count(),
+        0,
+        "failed encryption must not publish any vault or staging file"
+    );
+}
+
+#[test]
+fn cli_finding2_blocks_vault_recovery_collisions_and_wipes_only_after_all_outputs_succeed() {
+    let dir = tempfile::tempdir().unwrap();
+    let src = dir.path().join("report.txt");
+    fs::write(&src, b"precious source payload").unwrap();
+    let vaults = dir.path().join("vaults");
+    let sub = vaults.join("sub");
+    fs::create_dir_all(&sub).unwrap();
+
+    // 1. --recovery-out == vault path (exact and alternate spelling with .. / Windows case)
+    #[cfg(windows)]
+    let conflict_targets = vec![
+        vaults.join("report.txt.vault"),
+        sub.join("..").join("report.txt.vault"),
+        vaults.join("REPORT.TXT.VAULT"),
+    ];
+    #[cfg(not(windows))]
+    let conflict_targets = vec![
+        vaults.join("report.txt.vault"),
+        sub.join("..").join("report.txt.vault"),
+    ];
+
+    for target in &conflict_targets {
+        let mut err = Vec::new();
+        let code = run_cli_args(
+            [
+                "rpm-encrypter-cli",
+                "encrypt",
+                src.to_str().unwrap(),
+                "-o",
+                vaults.to_str().unwrap(),
+                "--wipe",
+                "--recovery-out",
+                target.to_str().unwrap(),
+                "--password-stdin",
+            ],
+            &mut Cursor::new(b"GuardPw!1\n".to_vec()),
+            &mut Vec::new(),
+            &mut err,
+            Some(KdfParams::fast_test()),
+        );
+        assert_ne!(
+            code,
+            0,
+            "expected collision rejection for {}",
+            target.display()
+        );
+        assert!(!vaults.join("report.txt.vault").exists());
+        assert_eq!(fs::read(&src).unwrap(), b"precious source payload");
+    }
+
+    // 2. --recovery-sheet == vault path (alternate spelling)
+    let mut sheet_err = Vec::new();
+    let sheet_code = run_cli_args(
+        [
+            "rpm-encrypter-cli",
+            "encrypt",
+            src.to_str().unwrap(),
+            "-o",
+            vaults.to_str().unwrap(),
+            "--wipe",
+            "--recovery-sheet",
+            sub.join("..").join("report.txt.vault").to_str().unwrap(),
+            "--password-stdin",
+        ],
+        &mut Cursor::new(b"GuardPw!1\n".to_vec()),
+        &mut Vec::new(),
+        &mut sheet_err,
+        Some(KdfParams::fast_test()),
+    );
+    assert_ne!(sheet_code, 0);
+    assert!(!vaults.join("report.txt.vault").exists());
+    assert_eq!(fs::read(&src).unwrap(), b"precious source payload");
+
+    // 3. Split mode: --recovery-out / --recovery-sheet conflicting with .001 or .002 part
+    for part_name in ["report.txt.vault.001", "report.txt.vault.002"] {
+        let mut split_err = Vec::new();
+        let split_code = run_cli_args(
+            [
+                "rpm-encrypter-cli",
+                "encrypt",
+                src.to_str().unwrap(),
+                "-o",
+                vaults.to_str().unwrap(),
+                "--split-mb",
+                "1",
+                "--wipe",
+                "--recovery-out",
+                sub.join("..").join(part_name).to_str().unwrap(),
+                "--password-stdin",
+            ],
+            &mut Cursor::new(b"SplitGuard!1\n".to_vec()),
+            &mut Vec::new(),
+            &mut split_err,
+            Some(KdfParams::fast_test()),
+        );
+        assert_ne!(
+            split_code, 0,
+            "expected split part conflict rejection for {part_name}"
+        );
+        assert!(!vaults.join("report.txt.vault.001").exists());
+        assert_eq!(fs::read(&src).unwrap(), b"precious source payload");
+    }
+
+    // 4. Existing file targeted by both --recovery-out and --recovery-sheet via different spellings
+    //    must fail without modifying the existing file or wiping the source.
+    let existing = dir.path().join("keep_existing.txt");
+    fs::write(&existing, b"keep-existing-bytes").unwrap();
+    let alt_existing = {
+        #[cfg(windows)]
+        {
+            vaults.join("..").join("KEEP_EXISTING.TXT")
+        }
+        #[cfg(not(windows))]
+        {
+            vaults.join("..").join("keep_existing.txt")
+        }
+    };
+    let mut dup_err = Vec::new();
+    let dup_code = run_cli_args(
+        [
+            "rpm-encrypter-cli",
+            "encrypt",
+            src.to_str().unwrap(),
+            "-o",
+            vaults.to_str().unwrap(),
+            "--wipe",
+            "--recovery-out",
+            existing.to_str().unwrap(),
+            "--recovery-sheet",
+            alt_existing.to_str().unwrap(),
+            "--password-stdin",
+        ],
+        &mut Cursor::new(b"DupAlt!1\n".to_vec()),
+        &mut Vec::new(),
+        &mut dup_err,
+        Some(KdfParams::fast_test()),
+    );
+    assert_ne!(dup_code, 0);
+    assert_eq!(fs::read(&existing).unwrap(), b"keep-existing-bytes");
+    assert_eq!(fs::read(&src).unwrap(), b"precious source payload");
+
+    // 5. --recovery-out pointing to source file or keyfile is rejected without data loss.
+    let kf = dir.path().join("vault.key");
+    fs::write(&kf, b"keyfile-bytes").unwrap();
+    for protected in [&src, &kf] {
+        let code = run_cli_args(
+            [
+                "rpm-encrypter-cli",
+                "encrypt",
+                src.to_str().unwrap(),
+                "-o",
+                vaults.to_str().unwrap(),
+                "--keyfile",
+                kf.to_str().unwrap(),
+                "--recovery-out",
+                protected.to_str().unwrap(),
+                "--password-stdin",
+            ],
+            &mut Cursor::new(b"ProtPw!1\n".to_vec()),
+            &mut Vec::new(),
+            &mut Vec::new(),
+            Some(KdfParams::fast_test()),
+        );
+        assert_ne!(code, 0);
+    }
+    assert_eq!(fs::read(&src).unwrap(), b"precious source payload");
+    assert_eq!(fs::read(&kf).unwrap(), b"keyfile-bytes");
+
+    // 6. Unwritable --recovery-out with --wipe MUST preserve source files!
+    let blocker = dir.path().join("not_a_dir");
+    fs::write(&blocker, b"regular file blocking dir creation").unwrap();
+    let bad_rec = blocker.join("recovery.txt");
+    let mut unwritable_err = Vec::new();
+    let unwritable_code = run_cli_args(
+        [
+            "rpm-encrypter-cli",
+            "encrypt",
+            src.to_str().unwrap(),
+            "-o",
+            vaults.to_str().unwrap(),
+            "--wipe",
+            "--recovery-out",
+            bad_rec.to_str().unwrap(),
+            "--password-stdin",
+        ],
+        &mut Cursor::new(b"Unwritable!1\n".to_vec()),
+        &mut Vec::new(),
+        &mut unwritable_err,
+        Some(KdfParams::fast_test()),
+    );
+    assert_ne!(unwritable_code, 0);
+    assert_eq!(
+        fs::read(&src).unwrap(),
+        b"precious source payload",
+        "source MUST remain intact when --recovery-out fails to write"
+    );
+
+    // 7. Unwritable --recovery-sheet (even when --recovery-out succeeds) with --wipe MUST preserve sources!
+    let good_rec = dir.path().join("good_recovery.txt");
+    let bad_sheet = blocker.join("sheet.html");
+    let mut bad_sheet_err = Vec::new();
+    let bad_sheet_code = run_cli_args(
+        [
+            "rpm-encrypter-cli",
+            "encrypt",
+            src.to_str().unwrap(),
+            "-o",
+            vaults.to_str().unwrap(),
+            "--wipe",
+            "--recovery-out",
+            good_rec.to_str().unwrap(),
+            "--recovery-sheet",
+            bad_sheet.to_str().unwrap(),
+            "--password-stdin",
+        ],
+        &mut Cursor::new(b"UnwritableSheet!1\n".to_vec()),
+        &mut Vec::new(),
+        &mut bad_sheet_err,
+        Some(KdfParams::fast_test()),
+    );
+    assert_ne!(bad_sheet_code, 0);
+    assert_eq!(
+        fs::read(&src).unwrap(),
+        b"precious source payload",
+        "source MUST remain intact when --recovery-sheet fails to write"
+    );
+
+    // 8. Best-effort dangling symlink to the would-be vault path is rejected before encryption.
+    let vaults_sym = dir.path().join("vaults_sym");
+    fs::create_dir_all(&vaults_sym).unwrap();
+    let dangling = dir.path().join("dangling_rec.txt");
+    let link_target = vaults_sym.join("report.txt.vault");
+    #[cfg(unix)]
+    let link_ok = std::os::unix::fs::symlink(&link_target, &dangling).is_ok();
+    #[cfg(windows)]
+    let link_ok = std::os::windows::fs::symlink_file(&link_target, &dangling).is_ok();
+    if link_ok {
+        let code = run_cli_args(
+            [
+                "rpm-encrypter-cli",
+                "encrypt",
+                src.to_str().unwrap(),
+                "-o",
+                vaults_sym.to_str().unwrap(),
+                "--wipe",
+                "--recovery-out",
+                dangling.to_str().unwrap(),
+                "--password-stdin",
+            ],
+            &mut Cursor::new(b"SymGuard!1\n".to_vec()),
+            &mut Vec::new(),
+            &mut Vec::new(),
+            Some(KdfParams::fast_test()),
+        );
+        assert_ne!(code, 0, "dangling symlink targeting vault must be rejected");
+        assert!(!link_target.exists());
+        assert_eq!(fs::read(&src).unwrap(), b"precious source payload");
+    }
+}
+
+#[test]
+fn cli_finding3_deterministic_pre_wipe_mutation_preserves_new_and_modified_files() {
+    let dir = tempfile::tempdir().unwrap();
+    let folder = dir.path().join("docs");
+    fs::create_dir_all(&folder).unwrap();
+    let unchanged = folder.join("clean.txt");
+    let tracked = folder.join("tracked.txt");
+    fs::write(&unchanged, b"clean original").unwrap();
+    fs::write(&tracked, b"OLD_VERSION_01").unwrap();
+
+    let vaults = dir.path().join("vaults");
+    fs::create_dir_all(&vaults).unwrap();
+
+    let added = folder.join("added_late.txt");
+    let tracked_hook = tracked.clone();
+    let added_hook = added.clone();
+
+    let mut out = Vec::new();
+    let mut err = Vec::new();
+    let code = run_cli_args_with_pre_wipe_hook(
+        [
+            "rpm-encrypter-cli",
+            "encrypt",
+            folder.to_str().unwrap(),
+            "-o",
+            vaults.to_str().unwrap(),
+            "--wipe",
+            "--password-stdin",
+        ],
+        &mut Cursor::new(b"PreWipe!1\n".to_vec()),
+        &mut out,
+        &mut err,
+        Some(KdfParams::fast_test()),
+        false,
+        Some(move || {
+            // Deterministically mutate right between packing/commit and wiping:
+            fs::write(&added_hook, b"added after packing").unwrap();
+            fs::write(&tracked_hook, b"NEW_VERSION_02").unwrap();
+        }),
+    );
+    assert_eq!(code, 0, "stderr: {}", String::from_utf8_lossy(&err));
+    assert!(
+        !unchanged.exists(),
+        "unchanged archived file should be wiped"
+    );
+    assert_eq!(
+        fs::read(&tracked).unwrap(),
+        b"NEW_VERSION_02",
+        "modified file's latest contents must be preserved"
+    );
+    assert_eq!(
+        fs::read(&added).unwrap(),
+        b"added after packing",
+        "newly added file must be preserved"
+    );
+    assert!(folder.is_dir(), "folder with preserved entries must stay");
+
+    let stderr_txt = String::from_utf8(err).unwrap();
+    assert!(
+        stderr_txt.contains("Preserved")
+            && stderr_txt.contains("tracked.txt")
+            && stderr_txt.contains("added_late.txt"),
+        "CLI must report preserved files to the user, got: {stderr_txt}"
+    );
+
+    // Decrypt vault and confirm it holds the archived original snapshot.
+    let restored = dir.path().join("restored");
+    fs::create_dir_all(&restored).unwrap();
+    let dec_code = run_cli_args(
+        [
+            "rpm-encrypter-cli",
+            "decrypt",
+            vaults.join("docs.vault").to_str().unwrap(),
+            "-o",
+            restored.to_str().unwrap(),
+            "--password-stdin",
+        ],
+        &mut Cursor::new(b"PreWipe!1\n".to_vec()),
+        &mut Vec::new(),
+        &mut Vec::new(),
+        Some(KdfParams::fast_test()),
+    );
+    assert_eq!(dec_code, 0);
+    assert_eq!(
+        fs::read(restored.join("docs/clean.txt")).unwrap(),
+        b"clean original"
+    );
+    assert_eq!(
+        fs::read(restored.join("docs/tracked.txt")).unwrap(),
+        b"OLD_VERSION_01"
+    );
+    assert!(!restored.join("docs/added_late.txt").exists());
+}
+
+#[test]
+fn cli_finding4_wipe_skips_overwrite_for_hard_link_and_preserves_other_name() {
+    let dir = tempfile::tempdir().unwrap();
+    let dir_a = dir.path().join("dir_a");
+    let dir_b = dir.path().join("dir_b");
+    let vaults = dir.path().join("vaults");
+    fs::create_dir_all(&dir_a).unwrap();
+    fs::create_dir_all(&dir_b).unwrap();
+    fs::create_dir_all(&vaults).unwrap();
+
+    let payload: Vec<u8> = (0..32_768).map(|i| ((i * 19 + 3) % 251) as u8).collect();
+    let selected = dir_a.join("chosen.bin");
+    let sibling = dir_b.join("untouched.bin");
+    fs::write(&selected, &payload).unwrap();
+    fs::hard_link(&selected, &sibling).unwrap();
+
+    let mut out = Vec::new();
+    let mut err = Vec::new();
+    let code = run_cli_args(
+        [
+            "rpm-encrypter-cli",
+            "encrypt",
+            selected.to_str().unwrap(),
+            "-o",
+            vaults.to_str().unwrap(),
+            "--wipe",
+            "--password-stdin",
+        ],
+        &mut Cursor::new(b"CliHardLink!1\n".to_vec()),
+        &mut out,
+        &mut err,
+        Some(KdfParams::fast_test()),
+    );
+    assert_eq!(code, 0, "stderr: {}", String::from_utf8_lossy(&err));
+    assert!(!selected.exists(), "selected path should be unlinked");
+    assert_eq!(
+        fs::read(&sibling).unwrap(),
+        payload,
+        "unselected hard link must remain byte-for-byte identical"
+    );
+    let stderr_txt = String::from_utf8(err).unwrap();
+    assert!(
+        stderr_txt.contains("hard-linked") && stderr_txt.contains("chosen.bin"),
+        "CLI must notify user when hard-link overwrite is skipped, got: {stderr_txt}"
+    );
+
+    // Vault decrypts cleanly back to original bytes
+    let restored = dir.path().join("restored");
+    fs::create_dir_all(&restored).unwrap();
+    let dec_code = run_cli_args(
+        [
+            "rpm-encrypter-cli",
+            "decrypt",
+            vaults.join("chosen.bin.vault").to_str().unwrap(),
+            "-o",
+            restored.to_str().unwrap(),
+            "--password-stdin",
+        ],
+        &mut Cursor::new(b"CliHardLink!1\n".to_vec()),
+        &mut Vec::new(),
+        &mut Vec::new(),
+        Some(KdfParams::fast_test()),
+    );
+    assert_eq!(dec_code, 0);
+    assert_eq!(fs::read(restored.join("chosen.bin")).unwrap(), payload);
+}
+
+#[test]
+fn cli_finding5_compressed_and_incompressible_progress_reach_100_without_positive_eta_and_failures_never_do(
+) {
+    let dir = tempfile::tempdir().unwrap();
+    let vaults = dir.path().join("vaults");
+    fs::create_dir_all(&vaults).unwrap();
+
+    let size = 8 * 1024 * 1024usize;
+    let compressible = dir.path().join("repeat_8m.bin");
+    fs::write(&compressible, vec![0x41u8; size]).unwrap();
+
+    let incompressible = dir.path().join("random_8m.bin");
+    let mut rand_buf = vec![0u8; size];
+    let mut s: u64 = 0xCAFE_BABE_DEAD_BEEF;
+    for b in &mut rand_buf {
+        s ^= s << 13;
+        s ^= s >> 7;
+        s ^= s << 17;
+        *b = (s & 0xFF) as u8;
+    }
+    fs::write(&incompressible, &rand_buf).unwrap();
+
+    // 1. Both 8 MiB highly compressible & 8 MiB incompressible inputs reach 100% (8.0 MiB / 8.0 MiB)
+    //    with NO lingering positive ETA.
+    for (label, path, vault_name) in [
+        ("compressible", &compressible, "repeat_8m.bin.vault"),
+        ("incompressible", &incompressible, "random_8m.bin.vault"),
+    ] {
+        let mut out = Vec::new();
+        let mut err = Vec::new();
+        let code = run_cli_args(
+            [
+                "rpm-encrypter-cli",
+                "encrypt",
+                path.to_str().unwrap(),
+                "-o",
+                vaults.to_str().unwrap(),
+                "--progress",
+                "always",
+                "--password-stdin",
+            ],
+            &mut Cursor::new(b"Prog8M!1\n".to_vec()),
+            &mut out,
+            &mut err,
+            Some(KdfParams::fast_test()),
+        );
+        assert_eq!(code, 0, "{label} stderr: {}", String::from_utf8_lossy(&err));
+        let stderr_txt = String::from_utf8(err).unwrap();
+        let last_line = stderr_txt
+            .lines()
+            .rfind(|l| l.starts_with("Encrypting:"))
+            .expect("at least one progress line");
+        assert!(
+            last_line.contains("100%") && last_line.contains("8.0 MiB / 8.0 MiB"),
+            "{label}: final progress line must show 100% (8.0 MiB / 8.0 MiB), got: {last_line:?}"
+        );
+        assert!(
+            !last_line.contains("ETA "),
+            "{label}: completed progress line must not retain a positive ETA, got: {last_line:?}"
+        );
+
+        // Also check decrypt progress on the compressed vault
+        let dec_dir = dir.path().join(format!("dec_{label}"));
+        fs::create_dir_all(&dec_dir).unwrap();
+        let mut dec_err = Vec::new();
+        let dec_code = run_cli_args(
+            [
+                "rpm-encrypter-cli",
+                "decrypt",
+                vaults.join(vault_name).to_str().unwrap(),
+                "-o",
+                dec_dir.to_str().unwrap(),
+                "--progress",
+                "always",
+                "--password-stdin",
+            ],
+            &mut Cursor::new(b"Prog8M!1\n".to_vec()),
+            &mut Vec::new(),
+            &mut dec_err,
+            Some(KdfParams::fast_test()),
+        );
+        assert_eq!(dec_code, 0);
+        let dec_txt = String::from_utf8(dec_err).unwrap();
+        let dec_last = dec_txt
+            .lines()
+            .rfind(|l| l.starts_with("Decrypting:"))
+            .expect("decrypt progress line");
+        assert!(
+            dec_last.contains("100%") && dec_last.contains("8.0 MiB / 8.0 MiB"),
+            "{label}: decrypt final line must show 100% (8.0 MiB / 8.0 MiB), got: {dec_last:?}"
+        );
+        assert!(
+            !dec_last.contains("ETA "),
+            "{label}: completed decrypt line must not retain a positive ETA, got: {dec_last:?}"
+        );
+    }
+
+    // 2. Failed encryption (--container-mb 1 for 8 MiB incompressible input) MUST NEVER show 100%
+    let mut fail_err = Vec::new();
+    let fail_code = run_cli_args(
+        [
+            "rpm-encrypter-cli",
+            "encrypt",
+            incompressible.to_str().unwrap(),
+            "-o",
+            vaults.to_str().unwrap(),
+            "--container-mb",
+            "1",
+            "--progress",
+            "always",
+            "--password-stdin",
+        ],
+        &mut Cursor::new(b"Fail8M!1\n".to_vec()),
+        &mut Vec::new(),
+        &mut fail_err,
+        Some(KdfParams::fast_test()),
+    );
+    assert_ne!(fail_code, 0);
+    let fail_txt = String::from_utf8(fail_err).unwrap();
+    for line in fail_txt.lines().filter(|l| l.starts_with("Encrypting:")) {
+        assert!(
+            !line.contains("100%"),
+            "failed encryption must never show 100% completion, got: {line:?}"
+        );
+    }
+
+    // 3. Deterministic CliProgressMeter check: total-1 never rounds to 100%, completed omits ETA
+    let t0 = Instant::now();
+    let mut meter = CliProgressMeter::new(t0);
+    let near_done = meter.update_at(t0 + Duration::from_secs(1), (size as u64) - 1, size as u64);
+    assert_eq!(near_done.percent, 99);
+    let completed = meter.update_at(t0 + Duration::from_secs(2), size as u64, size as u64);
+    assert_eq!(completed.percent, 100);
+    assert_eq!(completed.eta, Some(Duration::ZERO));
+    let completed_line = format_progress_line("Encrypting", &completed);
+    assert!(completed_line.contains("100% (8.0 MiB / 8.0 MiB)"));
+    assert!(!completed_line.contains("ETA "));
 }

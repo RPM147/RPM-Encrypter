@@ -12,13 +12,17 @@ rand.workspace = true
 rpm-core = { path = "../rpm-core" }
 serde.workspace = true
 serde_json.workspace = true
+sha2.workspace = true
 tar.workspace = true
 thiserror.workspace = true
 zeroize.workspace = true
 
 [target.'cfg(windows)'.dependencies]
-windows-sys = { workspace = true, features = ["Win32_UI_Shell"] }
+windows-sys = { workspace = true, features = ["Win32_UI_Shell", "Win32_Storage_FileSystem", "Win32_Foundation"] }
 winreg.workspace = true
+
+[target.'cfg(unix)'.dependencies]
+libc.workspace = true
 
 [dev-dependencies]
 tempfile = "3.14"

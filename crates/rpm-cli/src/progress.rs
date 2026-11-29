@@ -54,14 +54,25 @@ impl CliProgressMeter {
     pub fn update_at(&mut self, now: Instant, done: u64, total: u64) -> CliProgressSnapshot {
         let effective_done = if total > 0 { done.min(total) } else { done };
         let percent = if total > 0 {
-            ((effective_done as f64 / total as f64) * 100.0)
-                .clamp(0.0, 100.0)
-                .round() as u8
+            if effective_done >= total {
+                100
+            } else {
+                ((effective_done as f64 / total as f64) * 100.0)
+                    .round()
+                    .clamp(0.0, 99.0) as u8
+            }
         } else {
             100
         };
 
-        if let Some(prev_t) = self.last_time {
+        if total > 0 && effective_done >= total {
+            let elapsed = now.saturating_duration_since(self.started_at).as_secs_f64();
+            if elapsed >= 0.05 {
+                self.smoothed_bps = Some(effective_done as f64 / elapsed);
+            }
+            self.last_time = Some(now);
+            self.last_done = effective_done;
+        } else if let Some(prev_t) = self.last_time {
             if effective_done > self.last_done {
                 let dt = now.saturating_duration_since(prev_t).as_secs_f64();
                 if dt >= 0.001 {
@@ -177,7 +188,7 @@ pub fn format_progress_line(label: &str, snap: &CliProgressSnapshot) -> String {
     if let Some(bps) = snap.bytes_per_sec {
         line.push(' ');
         line.push_str(&format_rate(bps));
-        if let Some(eta) = snap.eta {
+        if let Some(eta) = snap.eta.filter(|d| !d.is_zero()) {
             line.push_str(" ETA ");
             line.push_str(&format_eta(eta));
         }
@@ -258,7 +269,7 @@ impl CliProgressReporter {
                 return;
             };
             let snap = st.meter.update_at(now, done, total);
-            let is_final = total > 0 && done >= total;
+            let is_final = done >= total;
             if st.final_written && is_final {
                 return;
             }

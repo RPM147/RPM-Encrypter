@@ -20,14 +20,17 @@ use zeroize::Zeroizing;
 use crate::atomic::{atomic_write, write_vault};
 use crate::error::StorageError;
 use crate::packager::{
-    collect_manifest, normalize_archive_selector, pack_sources_excluding, unpack_vault_stream,
-    unpack_vault_stream_selected, OutputExclusion, UnpackLimits,
+    collect_manifest, normalize_archive_selector, pack_sources_with_options,
+    unpack_vault_stream_selected_with_progress, unpack_vault_stream_with_limits_and_progress,
+    OutputExclusion, UnpackLimits,
 };
 use crate::pipe::bounded_pipe;
 use crate::split::{
-    discover_split_parts, open_vault_reader, path_conflicts_with_split_set, validate_split_bounds,
-    vault_display_stem, write_split_vault, write_split_vault_replacing, SplitVolumeReader,
+    discover_split_parts, open_vault_reader, path_conflicts_with_split_set, path_is_within_dir,
+    validate_split_bounds, vault_display_stem, write_split_vault, write_split_vault_replacing,
+    SplitVolumeReader,
 };
+use crate::wiper::{long_fs_path, PackedWipePlan};
 
 #[derive(Clone, Debug)]
 pub struct DecryptSummary {
@@ -97,7 +100,10 @@ pub fn check_wipe_targets<'a>(
     for source in sources {
         match fs::canonicalize(source) {
             Ok(source) => {
-                if protected.iter().any(|path| path.starts_with(&source)) {
+                if protected
+                    .iter()
+                    .any(|path| path_is_within_dir(path, &source))
+                {
                     return Err(StorageError::InvalidPath(
                         "--wipe would remove the output directory or a required keyfile".into(),
                     ));
@@ -150,11 +156,12 @@ fn encrypt_sources_v5_with_sink<F>(
     password: &[u8],
     opts: &EncryptOptions,
     threads: usize,
+    capture_wipe_plan: bool,
     progress: Arc<dyn Fn(u64, u64) + Send + Sync>,
     cancel: Arc<AtomicBool>,
     on_skip: impl FnMut(&str) + Send + 'static,
     write_sink: F,
-) -> Result<(EncryptSummary, VaultMetadata), StorageError>
+) -> Result<(EncryptSummary, VaultMetadata, PackedWipePlan), StorageError>
 where
     F: FnOnce(
         Arc<OutputExclusion>,
@@ -183,6 +190,9 @@ where
     let exclusion_pack = Arc::clone(&exclusion);
     let mut on_skip_opt = Some(on_skip);
     let mut summary_out: Option<EncryptSummary> = None;
+    let mut wipe_plan_out = PackedWipePlan::default();
+    let source_bytes_read = Arc::new(AtomicU64::new(0));
+    let progress_for_pack = Arc::clone(&progress);
 
     let mut run_enc = |mut vault_writer: &mut dyn Write| -> Result<(), StorageError> {
         let (writer, mut reader) = bounded_pipe(8);
@@ -190,16 +200,28 @@ where
         let compress = opts.compressed;
         let cancel_pack = Arc::clone(&cancel);
         let exclusion_pack = Arc::clone(&exclusion_pack);
+        let source_read_pack = Arc::clone(&source_bytes_read);
+        let progress_pack = Arc::clone(&progress_for_pack);
         let mut on_skip = on_skip_opt.take().expect("on_skip taken once");
-        let packer_handle = thread::spawn(move || -> Result<(), StorageError> {
-            pack_sources_excluding(
+        let packer_handle = thread::spawn(move || -> Result<PackedWipePlan, StorageError> {
+            pack_sources_with_options(
                 &sources_owned,
                 writer,
                 compress,
+                UnpackLimits::default(),
                 Some(&cancel_pack),
                 Some(&exclusion_pack),
+                capture_wipe_plan,
                 |msg| {
                     on_skip(msg);
+                },
+                |delta| {
+                    let read = source_read_pack
+                        .fetch_add(delta, Ordering::Relaxed)
+                        .saturating_add(delta);
+                    if total_expected > 0 {
+                        progress_pack(read.min(total_expected.saturating_sub(1)), total_expected);
+                    }
                 },
             )
         });
@@ -211,7 +233,7 @@ where
             password,
             opts,
             threads,
-            |done| progress(done, total_expected),
+            |_| {},
             Some(&cancel),
         );
         // Drop reader BEFORE joining so early encryption/cancel errors unblock packer cleanly.
@@ -222,14 +244,29 @@ where
         if cancel.load(Ordering::Relaxed) {
             return Err(StorageError::Cancelled);
         }
-        let summary = enc_attempt?;
-        pack_attempt?;
-        summary_out = Some(summary);
-        Ok(())
+        match (enc_attempt, pack_attempt) {
+            (Ok(summary), Ok(plan)) => {
+                summary_out = Some(summary);
+                wipe_plan_out = plan;
+                Ok(())
+            }
+            (Err(_), Err(StorageError::LimitExceeded(msg))) => {
+                Err(StorageError::LimitExceeded(msg))
+            }
+            (Err(err), _) => Err(StorageError::Crypto(err)),
+            (Ok(_), Err(err)) => Err(err),
+        }
     };
 
     write_sink(exclusion, &mut run_enc)?;
-    Ok((summary_out.expect("summary set on Ok"), metadata))
+    if !cancel.load(Ordering::Relaxed) {
+        progress(total_expected, total_expected);
+    }
+    Ok((
+        summary_out.expect("summary set on Ok"),
+        metadata,
+        wipe_plan_out,
+    ))
 }
 
 /// Stream-pack `sources` directly into a Vault v5 archive via an in-memory bounded
@@ -260,12 +297,41 @@ pub fn encrypt_sources_v5_with_threads(
     cancel: Arc<AtomicBool>,
     on_skip: impl FnMut(&str) + Send + 'static,
 ) -> Result<(EncryptSummary, VaultMetadata), StorageError> {
+    let (summary, meta, _) = encrypt_sources_v5_with_sink(
+        sources,
+        None,
+        password,
+        opts,
+        threads,
+        false,
+        progress,
+        cancel,
+        on_skip,
+        |exclusion, run| write_vault(out_vault, opts.stealth, Some(&exclusion), |w| run(w)),
+    )?;
+    Ok((summary, meta))
+}
+
+/// Stream-pack `sources` into a Vault v5 archive and capture a verified [`PackedWipePlan`]
+/// of the exact files and directories streamed into the vault.
+#[allow(clippy::too_many_arguments)]
+pub fn encrypt_sources_v5_with_threads_and_wipe_plan(
+    sources: &[PathBuf],
+    out_vault: &Path,
+    password: &[u8],
+    opts: &EncryptOptions,
+    threads: usize,
+    progress: Arc<dyn Fn(u64, u64) + Send + Sync>,
+    cancel: Arc<AtomicBool>,
+    on_skip: impl FnMut(&str) + Send + 'static,
+) -> Result<(EncryptSummary, VaultMetadata, PackedWipePlan), StorageError> {
     encrypt_sources_v5_with_sink(
         sources,
         None,
         password,
         opts,
         threads,
+        true,
         progress,
         cancel,
         on_skip,
@@ -313,12 +379,13 @@ pub fn encrypt_sources_v5_split_with_threads(
     on_skip: impl FnMut(&str) + Send + 'static,
 ) -> Result<(EncryptSummary, VaultMetadata, Vec<PathBuf>), StorageError> {
     let mut created_parts = Vec::new();
-    let (summary, meta) = encrypt_sources_v5_with_sink(
+    let (summary, meta, _) = encrypt_sources_v5_with_sink(
         sources,
         Some(part_size_bytes),
         password,
         opts,
         threads,
+        false,
         progress,
         cancel,
         on_skip,
@@ -336,6 +403,44 @@ pub fn encrypt_sources_v5_split_with_threads(
     Ok((summary, meta, created_parts))
 }
 
+/// Stream-pack `sources` into a split Vault v5 volume and capture a verified [`PackedWipePlan`].
+#[allow(clippy::too_many_arguments)]
+pub fn encrypt_sources_v5_split_with_threads_and_wipe_plan(
+    sources: &[PathBuf],
+    out_vault_base: &Path,
+    part_size_bytes: u64,
+    password: &[u8],
+    opts: &EncryptOptions,
+    threads: usize,
+    progress: Arc<dyn Fn(u64, u64) + Send + Sync>,
+    cancel: Arc<AtomicBool>,
+    on_skip: impl FnMut(&str) + Send + 'static,
+) -> Result<(EncryptSummary, VaultMetadata, Vec<PathBuf>, PackedWipePlan), StorageError> {
+    let mut created_parts = Vec::new();
+    let (summary, meta, wipe_plan) = encrypt_sources_v5_with_sink(
+        sources,
+        Some(part_size_bytes),
+        password,
+        opts,
+        threads,
+        true,
+        progress,
+        cancel,
+        on_skip,
+        |exclusion, run| {
+            created_parts = write_split_vault(
+                out_vault_base,
+                part_size_bytes,
+                opts.stealth,
+                Some(exclusion),
+                |w| run(w),
+            )?;
+            Ok(())
+        },
+    )?;
+    Ok((summary, meta, created_parts, wipe_plan))
+}
+
 #[allow(clippy::too_many_arguments)]
 fn encrypt_hidden_sources_v5_with_sink<F>(
     decoy_sources: &[PathBuf],
@@ -345,11 +450,20 @@ fn encrypt_hidden_sources_v5_with_sink<F>(
     hidden_password: &[u8],
     opts: &HiddenEncryptOptions,
     threads: usize,
+    capture_wipe_plan: bool,
     progress: Arc<dyn Fn(u64, u64) + Send + Sync>,
     cancel: Arc<AtomicBool>,
     on_skip: impl FnMut(&str) + Send + 'static,
     write_sink: F,
-) -> Result<(HiddenEncryptSummary, VaultMetadata, VaultMetadata), StorageError>
+) -> Result<
+    (
+        HiddenEncryptSummary,
+        VaultMetadata,
+        VaultMetadata,
+        PackedWipePlan,
+    ),
+    StorageError,
+>
 where
     F: FnOnce(
         Arc<OutputExclusion>,
@@ -377,9 +491,10 @@ where
     let exclusion = Arc::new(OutputExclusion::new());
     let exclusion_for_packers = Arc::clone(&exclusion);
     let mut summary_out: Option<HiddenEncryptSummary> = None;
+    let mut wipe_plan_out = PackedWipePlan::default();
 
-    let decoy_done = Arc::new(AtomicU64::new(0));
-    let hidden_done = Arc::new(AtomicU64::new(0));
+    let source_bytes_read = Arc::new(AtomicU64::new(0));
+    let progress_for_packers = Arc::clone(&progress);
 
     let mut run_enc = |mut vault_writer: &mut dyn Write| -> Result<(), StorageError> {
         let (decoy_writer, mut d_reader) = bounded_pipe(8);
@@ -390,16 +505,28 @@ where
         let cancel_decoy = Arc::clone(&cancel);
         let skip_decoy = Arc::clone(&on_skip);
         let exclusion_decoy = Arc::clone(&exclusion_for_packers);
-        let decoy_handle = thread::spawn(move || -> Result<(), StorageError> {
-            pack_sources_excluding(
+        let read_decoy = Arc::clone(&source_bytes_read);
+        let progress_decoy = Arc::clone(&progress_for_packers);
+        let decoy_handle = thread::spawn(move || -> Result<PackedWipePlan, StorageError> {
+            pack_sources_with_options(
                 &decoy_owned,
                 decoy_writer,
                 decoy_compress,
+                UnpackLimits::default(),
                 Some(&cancel_decoy),
                 Some(&exclusion_decoy),
+                capture_wipe_plan,
                 |msg| {
                     if let Ok(mut cb) = skip_decoy.lock() {
                         cb(msg);
+                    }
+                },
+                |delta| {
+                    let read = read_decoy
+                        .fetch_add(delta, Ordering::Relaxed)
+                        .saturating_add(delta);
+                    if total_expected > 0 {
+                        progress_decoy(read.min(total_expected.saturating_sub(1)), total_expected);
                     }
                 },
             )
@@ -410,42 +537,32 @@ where
         let cancel_hidden = Arc::clone(&cancel);
         let skip_hidden = Arc::clone(&on_skip);
         let exclusion_hidden = Arc::clone(&exclusion_for_packers);
-        let hidden_handle = thread::spawn(move || -> Result<(), StorageError> {
-            pack_sources_excluding(
+        let read_hidden = Arc::clone(&source_bytes_read);
+        let progress_hidden = Arc::clone(&progress_for_packers);
+        let hidden_handle = thread::spawn(move || -> Result<PackedWipePlan, StorageError> {
+            pack_sources_with_options(
                 &hidden_owned,
                 hidden_writer,
                 hidden_compress,
+                UnpackLimits::default(),
                 Some(&cancel_hidden),
                 Some(&exclusion_hidden),
+                capture_wipe_plan,
                 |msg| {
                     if let Ok(mut cb) = skip_hidden.lock() {
                         cb(msg);
                     }
                 },
+                |delta| {
+                    let read = read_hidden
+                        .fetch_add(delta, Ordering::Relaxed)
+                        .saturating_add(delta);
+                    if total_expected > 0 {
+                        progress_hidden(read.min(total_expected.saturating_sub(1)), total_expected);
+                    }
+                },
             )
         });
-
-        let d1 = Arc::clone(&decoy_done);
-        let h1 = Arc::clone(&hidden_done);
-        let p1 = Arc::clone(&progress);
-        let decoy_cb = move |done: u64| {
-            d1.store(done, Ordering::Relaxed);
-            p1(
-                done.saturating_add(h1.load(Ordering::Relaxed)),
-                total_expected,
-            );
-        };
-
-        let d2 = Arc::clone(&decoy_done);
-        let h2 = Arc::clone(&hidden_done);
-        let p2 = Arc::clone(&progress);
-        let hidden_cb = move |done: u64| {
-            h2.store(done, Ordering::Relaxed);
-            p2(
-                d2.load(Ordering::Relaxed).saturating_add(done),
-                total_expected,
-            );
-        };
 
         let enc_attempt = encrypt_hidden_stream_with_threads(
             &mut d_reader,
@@ -457,8 +574,8 @@ where
             hidden_password,
             opts,
             threads,
-            decoy_cb,
-            hidden_cb,
+            |_| {},
+            |_| {},
             Some(&cancel),
         );
         // Drop both readers BEFORE joining so early errors unblock either packer cleanly.
@@ -475,18 +592,30 @@ where
             return Err(StorageError::Cancelled);
         }
 
+        if let Err(StorageError::LimitExceeded(msg)) = decoy_pack {
+            return Err(StorageError::LimitExceeded(msg));
+        }
+        if let Err(StorageError::LimitExceeded(msg)) = hidden_pack {
+            return Err(StorageError::LimitExceeded(msg));
+        }
+
         let summary = enc_attempt?;
-        decoy_pack?;
-        hidden_pack?;
+        let mut combined_plan = decoy_pack?;
+        combined_plan.extend(hidden_pack?);
         summary_out = Some(summary);
+        wipe_plan_out = combined_plan;
         Ok(())
     };
 
     write_sink(exclusion, &mut run_enc)?;
+    if !cancel.load(Ordering::Relaxed) {
+        progress(total_expected, total_expected);
+    }
     Ok((
         summary_out.expect("summary set on Ok"),
         decoy_meta,
         hidden_meta,
+        wipe_plan_out,
     ))
 }
 
@@ -532,6 +661,46 @@ pub fn encrypt_hidden_sources_v5_with_threads(
     cancel: Arc<AtomicBool>,
     on_skip: impl FnMut(&str) + Send + 'static,
 ) -> Result<(HiddenEncryptSummary, VaultMetadata, VaultMetadata), StorageError> {
+    let (summary, decoy_meta, hidden_meta, _) = encrypt_hidden_sources_v5_with_sink(
+        decoy_sources,
+        hidden_sources,
+        None,
+        decoy_password,
+        hidden_password,
+        opts,
+        threads,
+        false,
+        progress,
+        cancel,
+        on_skip,
+        |exclusion, run| write_vault(out_vault, opts.stealth, Some(&exclusion), |w| run(w)),
+    )?;
+    Ok((summary, decoy_meta, hidden_meta))
+}
+
+/// Stream-pack decoy and hidden sources into a hidden Vault v5 container and capture
+/// a verified [`PackedWipePlan`] covering both compartments.
+#[allow(clippy::too_many_arguments)]
+pub fn encrypt_hidden_sources_v5_with_threads_and_wipe_plan(
+    decoy_sources: &[PathBuf],
+    hidden_sources: &[PathBuf],
+    out_vault: &Path,
+    decoy_password: &[u8],
+    hidden_password: &[u8],
+    opts: &HiddenEncryptOptions,
+    threads: usize,
+    progress: Arc<dyn Fn(u64, u64) + Send + Sync>,
+    cancel: Arc<AtomicBool>,
+    on_skip: impl FnMut(&str) + Send + 'static,
+) -> Result<
+    (
+        HiddenEncryptSummary,
+        VaultMetadata,
+        VaultMetadata,
+        PackedWipePlan,
+    ),
+    StorageError,
+> {
     encrypt_hidden_sources_v5_with_sink(
         decoy_sources,
         hidden_sources,
@@ -540,6 +709,7 @@ pub fn encrypt_hidden_sources_v5_with_threads(
         hidden_password,
         opts,
         threads,
+        true,
         progress,
         cancel,
         on_skip,
@@ -608,7 +778,7 @@ pub fn encrypt_hidden_sources_v5_split_with_threads(
     StorageError,
 > {
     let mut created_parts = Vec::new();
-    let (summary, decoy_meta, hidden_meta) = encrypt_hidden_sources_v5_with_sink(
+    let (summary, decoy_meta, hidden_meta, _) = encrypt_hidden_sources_v5_with_sink(
         decoy_sources,
         hidden_sources,
         Some(part_size_bytes),
@@ -616,6 +786,7 @@ pub fn encrypt_hidden_sources_v5_split_with_threads(
         hidden_password,
         opts,
         threads,
+        false,
         progress,
         cancel,
         on_skip,
@@ -631,6 +802,58 @@ pub fn encrypt_hidden_sources_v5_split_with_threads(
         },
     )?;
     Ok((summary, decoy_meta, hidden_meta, created_parts))
+}
+
+/// Stream-pack decoy and hidden sources into a split hidden Vault v5 container and capture
+/// a verified [`PackedWipePlan`] covering both compartments.
+#[allow(clippy::too_many_arguments)]
+pub fn encrypt_hidden_sources_v5_split_with_threads_and_wipe_plan(
+    decoy_sources: &[PathBuf],
+    hidden_sources: &[PathBuf],
+    out_vault_base: &Path,
+    part_size_bytes: u64,
+    decoy_password: &[u8],
+    hidden_password: &[u8],
+    opts: &HiddenEncryptOptions,
+    threads: usize,
+    progress: Arc<dyn Fn(u64, u64) + Send + Sync>,
+    cancel: Arc<AtomicBool>,
+    on_skip: impl FnMut(&str) + Send + 'static,
+) -> Result<
+    (
+        HiddenEncryptSummary,
+        VaultMetadata,
+        VaultMetadata,
+        Vec<PathBuf>,
+        PackedWipePlan,
+    ),
+    StorageError,
+> {
+    let mut created_parts = Vec::new();
+    let (summary, decoy_meta, hidden_meta, wipe_plan) = encrypt_hidden_sources_v5_with_sink(
+        decoy_sources,
+        hidden_sources,
+        Some(part_size_bytes),
+        decoy_password,
+        hidden_password,
+        opts,
+        threads,
+        true,
+        progress,
+        cancel,
+        on_skip,
+        |exclusion, run| {
+            created_parts = write_split_vault(
+                out_vault_base,
+                part_size_bytes,
+                opts.stealth,
+                Some(exclusion),
+                |w| run(w),
+            )?;
+            Ok(())
+        },
+    )?;
+    Ok((summary, decoy_meta, hidden_meta, created_parts, wipe_plan))
 }
 
 /// Stream-decrypt a Vault v5 file directly through AEAD chunk verification into an
@@ -752,23 +975,36 @@ pub fn decrypt_vault_v5_with_stealth_kdf_and_threads(
     let (mut pipe_tx, mut pipe_rx) = bounded_pipe(8);
     let staging_owned = staging_dir.clone();
     let cancel_unpack = Arc::clone(&cancel);
+    let progress_unpack = Arc::clone(&progress);
+    let unpacked_bytes = Arc::new(AtomicU64::new(0));
     let is_selective = selected_owned.is_some();
     let unpack_handle = thread::spawn(move || -> Result<u64, StorageError> {
+        let mut on_bytes = |delta: u64| {
+            let done = unpacked_bytes
+                .fetch_add(delta, Ordering::Relaxed)
+                .saturating_add(delta);
+            if total_expected > 0 {
+                progress_unpack(done.min(total_expected.saturating_sub(1)), total_expected);
+            }
+        };
         let count = if let Some(paths) = selected_owned {
-            unpack_vault_stream_selected(
+            unpack_vault_stream_selected_with_progress(
                 &mut pipe_rx,
                 &staging_owned,
                 compressed,
                 &paths,
                 UnpackLimits::default(),
                 Some(&cancel_unpack),
+                &mut on_bytes,
             )?
         } else {
-            unpack_vault_stream(
+            unpack_vault_stream_with_limits_and_progress(
                 &mut pipe_rx,
                 &staging_owned,
                 compressed,
+                UnpackLimits::default(),
                 Some(&cancel_unpack),
+                &mut on_bytes,
             )?
         };
         // A tar end marker can precede the final authenticated chunk frame.
@@ -789,7 +1025,7 @@ pub fn decrypt_vault_v5_with_stealth_kdf_and_threads(
         &mut pipe_tx,
         &unlocked,
         threads,
-        |done| progress(done, total_expected),
+        |_| {},
         Some(&cancel),
     );
     drop(pipe_tx);
@@ -799,7 +1035,7 @@ pub fn decrypt_vault_v5_with_stealth_kdf_and_threads(
         .map_err(|_| StorageError::Io(io::Error::other("unpacker thread panicked")))?;
 
     if cancel.load(Ordering::Relaxed) {
-        let _ = fs::remove_dir_all(&staging_dir);
+        let _ = fs::remove_dir_all(long_fs_path(&staging_dir));
         if created_root {
             let _ = fs::remove_dir(output_root);
         }
@@ -811,21 +1047,21 @@ pub fn decrypt_vault_v5_with_stealth_kdf_and_threads(
         (Err(CryptoError::Io(io_err)), Err(unpack_err))
             if io_err.kind() == io::ErrorKind::BrokenPipe =>
         {
-            let _ = fs::remove_dir_all(&staging_dir);
+            let _ = fs::remove_dir_all(long_fs_path(&staging_dir));
             if created_root {
                 let _ = fs::remove_dir(output_root);
             }
             return Err(unpack_err);
         }
         (Err(e), _) => {
-            let _ = fs::remove_dir_all(&staging_dir);
+            let _ = fs::remove_dir_all(long_fs_path(&staging_dir));
             if created_root {
                 let _ = fs::remove_dir(output_root);
             }
             return Err(StorageError::Crypto(e));
         }
         (Ok(_), Err(e)) => {
-            let _ = fs::remove_dir_all(&staging_dir);
+            let _ = fs::remove_dir_all(long_fs_path(&staging_dir));
             if created_root {
                 let _ = fs::remove_dir(output_root);
             }
@@ -863,13 +1099,18 @@ pub fn decrypt_vault_v5_with_stealth_kdf_and_threads(
     })();
 
     match promote {
-        Ok(output_path) => Ok(DecryptSummary {
-            metadata,
-            files_extracted: verified_count,
-            output_path,
-        }),
+        Ok(output_path) => {
+            if !cancel.load(Ordering::Relaxed) {
+                progress(total_expected, total_expected);
+            }
+            Ok(DecryptSummary {
+                metadata,
+                files_extracted: verified_count,
+                output_path,
+            })
+        }
         Err(err) => {
-            let _ = fs::remove_dir_all(&staging_dir);
+            let _ = fs::remove_dir_all(long_fs_path(&staging_dir));
             if created_root {
                 let _ = fs::remove_dir(output_root);
             }

@@ -57,12 +57,23 @@ impl TransferMeter {
     pub fn update_at(&mut self, now: Instant, done: u64, total: u64) -> TransferSnapshot {
         let effective_done = if total > 0 { done.min(total) } else { done };
         let fraction = if total > 0 {
-            (effective_done as f32 / total as f32).clamp(0.0, 1.0)
+            if effective_done >= total {
+                1.0
+            } else {
+                (effective_done as f32 / total as f32).clamp(0.0, 0.999)
+            }
         } else {
             1.0
         };
 
-        if let Some(prev_t) = self.last_time {
+        if total > 0 && effective_done >= total {
+            let elapsed = now.saturating_duration_since(self.started_at).as_secs_f64();
+            if elapsed >= 0.05 {
+                self.smoothed_bps = Some(effective_done as f64 / elapsed);
+            }
+            self.last_time = Some(now);
+            self.last_done = effective_done;
+        } else if let Some(prev_t) = self.last_time {
             if effective_done > self.last_done {
                 let dt = now.saturating_duration_since(prev_t).as_secs_f64();
                 if dt >= 0.001 {
@@ -187,7 +198,7 @@ pub fn format_transfer_summary(snap: &TransferSnapshot, lang: AppLanguage) -> Op
     let mut details = Vec::with_capacity(2);
     if let Some(bps) = snap.bytes_per_sec {
         details.push(format_rate(bps));
-        if let Some(eta) = snap.eta {
+        if let Some(eta) = snap.eta.filter(|d| !d.is_zero()) {
             let formatted = format_eta(eta, lang);
             match lang {
                 AppLanguage::Tr => details.push(format!("Kalan: {formatted}")),

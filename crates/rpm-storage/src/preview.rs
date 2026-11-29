@@ -31,6 +31,7 @@ fn read_member(
     target: &Path,
     max: usize,
     cancel: &AtomicBool,
+    mut on_bytes: impl FnMut(u64),
 ) -> Result<Zeroizing<Vec<u8>>, StorageError> {
     let limits = UnpackLimits::default();
     let mut found = None;
@@ -64,7 +65,10 @@ fn read_member(
                             "unexpected EOF reading preview entry",
                         )));
                     }
-                    Ok(n) => filled += n,
+                    Ok(n) => {
+                        filled += n;
+                        on_bytes(n as u64);
+                    }
                     Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
                     Err(e) => return Err(StorageError::Io(e)),
                 }
@@ -73,6 +77,8 @@ fn read_member(
                 return Err(StorageError::Cancelled);
             }
             found = Some(bytes);
+        } else if entry.header().entry_type().is_file() && entry.size() > 0 {
+            on_bytes(entry.size());
         }
         Ok(())
     })?;
@@ -150,13 +156,22 @@ pub fn extract_entry_to_memory_v5_with_stealth_kdf_and_threads(
     let total = unlocked.metadata().original_size;
     let (mut writer, mut reader) = bounded_pipe(2);
     let stop = Arc::clone(&cancel);
+    let progress_worker = Arc::clone(&progress);
     let worker = std::thread::spawn(move || {
+        let mut done = 0u64;
         let bytes = crate::packager::with_tar_reader(
             &mut reader,
             compressed,
             UnpackLimits::default(),
             Some(&stop),
-            |tar| read_member(tar, &target, max_bytes, &stop),
+            |tar| {
+                read_member(tar, &target, max_bytes, &stop, |delta| {
+                    done = done.saturating_add(delta);
+                    if total > 0 {
+                        progress_worker(done.min(total.saturating_sub(1)), total);
+                    }
+                })
+            },
         )?;
         // A tar end marker can precede the final authenticated frame.
         let mut scratch = Zeroizing::new([0u8; 8192]);
@@ -175,7 +190,7 @@ pub fn extract_entry_to_memory_v5_with_stealth_kdf_and_threads(
         &mut writer,
         &unlocked,
         threads,
-        |n| progress(n, total),
+        |_| {},
         Some(&cancel),
     );
     drop(writer);
@@ -192,5 +207,9 @@ pub fn extract_entry_to_memory_v5_with_stealth_kdf_and_threads(
         }
     }
     verified?;
-    extracted
+    let bytes = extracted?;
+    if !cancel.load(Ordering::Relaxed) {
+        progress(total, total);
+    }
+    Ok(bytes)
 }

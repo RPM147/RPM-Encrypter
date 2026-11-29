@@ -148,20 +148,16 @@ pub fn path_dedup_key(path: &Path) -> PathDedupKey {
     PathDedupKey(os_name_key(canonicalize_best_effort(path).as_os_str()))
 }
 
+#[cfg(windows)]
 fn is_link_metadata(meta: &fs::Metadata) -> bool {
-    if meta.file_type().is_symlink() {
-        return true;
-    }
-    #[cfg(windows)]
-    {
-        use std::os::windows::fs::MetadataExt;
-        const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x0400;
-        (meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT) != 0
-    }
-    #[cfg(not(windows))]
-    {
-        false
-    }
+    use std::os::windows::fs::MetadataExt;
+    const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x0400;
+    meta.file_type().is_symlink() || (meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT) != 0
+}
+
+#[cfg(not(windows))]
+fn is_link_metadata(meta: &fs::Metadata) -> bool {
+    meta.file_type().is_symlink()
 }
 
 fn resolve_path_best_effort(path: &Path) -> PathBuf {

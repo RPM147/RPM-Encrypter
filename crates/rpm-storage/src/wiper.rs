@@ -250,23 +250,20 @@ pub(crate) fn open_regular_nofollow_readonly(path: &Path) -> Result<File, OpenRe
     open_regular_file(path, false, true)
 }
 
+#[cfg(unix)]
 fn unix_path_identity_changed(fs_path: &Path, expected: FileIdentity) -> bool {
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::MetadataExt;
-        if let Ok(curr_meta) = fs::symlink_metadata(fs_path) {
-            return curr_meta.file_type().is_symlink()
-                || !curr_meta.is_file()
-                || curr_meta.dev() != expected.volume_id
-                || curr_meta.ino() != expected.file_id;
-        }
-        false
-    }
-    #[cfg(not(unix))]
-    {
-        let _ = (fs_path, expected);
-        false
-    }
+    use std::os::unix::fs::MetadataExt;
+    fs::symlink_metadata(fs_path).is_ok_and(|curr_meta| {
+        curr_meta.file_type().is_symlink()
+            || !curr_meta.is_file()
+            || curr_meta.dev() != expected.volume_id
+            || curr_meta.ino() != expected.file_id
+    })
+}
+
+#[cfg(not(unix))]
+fn unix_path_identity_changed(_fs_path: &Path, _expected: FileIdentity) -> bool {
+    false
 }
 
 fn inspect_unwritable_change(

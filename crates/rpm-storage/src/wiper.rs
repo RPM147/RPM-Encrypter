@@ -937,6 +937,7 @@ impl SecureWiper {
             }
 
             let mut remaining_children = Vec::new();
+            let mut dir_read_failed = false;
             match fs::read_dir(&fs_dir) {
                 Ok(entries) => {
                     for entry in entries {
@@ -945,7 +946,10 @@ impl SecureWiper {
                         }
                         match entry {
                             Ok(e) => remaining_children.push(dir.join(e.file_name())),
-                            Err(err) => report.errors.push((dir.clone(), err.to_string())),
+                            Err(err) => {
+                                report.errors.push((dir.clone(), err.to_string()));
+                                dir_read_failed = true;
+                            }
                         }
                     }
                 }
@@ -956,7 +960,8 @@ impl SecureWiper {
                 }
             }
 
-            if !remaining_children.is_empty() {
+            let has_remaining_children = !remaining_children.is_empty();
+            if has_remaining_children || dir_read_failed {
                 remaining_children.sort();
                 for child in remaining_children {
                     let child_key = path_dedup_key(&child);
@@ -967,7 +972,7 @@ impl SecureWiper {
                         });
                     }
                 }
-                if reported_preserved_keys.insert(dir_key) {
+                if reported_preserved_keys.insert(dir_key) && has_remaining_children {
                     report.preserved.push(WipePreservedEntry {
                         path: dir.clone(),
                         reason: WipePreservedReason::DirectoryNotEmpty,
@@ -980,20 +985,33 @@ impl SecureWiper {
                 Ok(()) => report.removed_dirs += 1,
                 Err(err) if err.kind() == io::ErrorKind::NotFound => {}
                 Err(err) if err.kind() == io::ErrorKind::DirectoryNotEmpty => {
-                    if let Ok(entries) = fs::read_dir(&fs_dir) {
-                        let mut late_children: Vec<PathBuf> = entries
-                            .filter_map(Result::ok)
-                            .map(|e| dir.join(e.file_name()))
-                            .collect();
-                        late_children.sort();
-                        for child in late_children {
-                            let child_key = path_dedup_key(&child);
-                            if reported_preserved_keys.insert(child_key) {
-                                report.preserved.push(WipePreservedEntry {
-                                    path: child,
-                                    reason: WipePreservedReason::NotArchived,
-                                });
+                    match fs::read_dir(&fs_dir) {
+                        Ok(entries) => {
+                            let mut late_children = Vec::new();
+                            for entry in entries {
+                                if is_cancelled(cancel) {
+                                    return Err(StorageError::Cancelled);
+                                }
+                                match entry {
+                                    Ok(e) => late_children.push(dir.join(e.file_name())),
+                                    Err(read_err) => {
+                                        report.errors.push((dir.clone(), read_err.to_string()));
+                                    }
+                                }
                             }
+                            late_children.sort();
+                            for child in late_children {
+                                let child_key = path_dedup_key(&child);
+                                if reported_preserved_keys.insert(child_key) {
+                                    report.preserved.push(WipePreservedEntry {
+                                        path: child,
+                                        reason: WipePreservedReason::NotArchived,
+                                    });
+                                }
+                            }
+                        }
+                        Err(read_err) => {
+                            report.errors.push((dir.clone(), read_err.to_string()));
                         }
                     }
                     if reported_preserved_keys.insert(dir_key) {

@@ -57,7 +57,7 @@ fn streaming_pack_encrypt_decrypt_unpack_round_trip_with_zero_temp_files() {
     // No temp .part left behind
     let leftovers: Vec<_> = fs::read_dir(dir.path())
         .unwrap()
-        .filter_map(Result::ok)
+        .map(Result::unwrap)
         .filter(|e| e.file_name().to_string_lossy().contains(".rpm_tmp_"))
         .collect();
     assert!(leftovers.is_empty());

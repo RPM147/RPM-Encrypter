@@ -727,41 +727,6 @@ fn append_wipe_notice_suffix(status: &mut String, report: Option<&WipeReport>, l
     status.push_str(suffix);
 }
 
-#[cfg(test)]
-fn wipe_sources(
-    sources: &[PathBuf],
-    wipe_passes: u8,
-    tx: &mpsc::Sender<WorkerUpdate>,
-    ctx: &egui::Context,
-    scope: Option<WorkerScope>,
-    cancel: &AtomicBool,
-    lang: AppLanguage,
-) -> bool {
-    let wiper = SecureWiper::new(wipe_passes);
-    for s in sources {
-        if cancel.load(Ordering::Relaxed) {
-            return true;
-        }
-        let wres = if s.is_dir() {
-            wiper.wipe_folder_cancellable(s, Some(cancel))
-        } else {
-            wiper.wipe_file_cancellable(s, Some(cancel))
-        };
-        match wres {
-            Ok(()) => {}
-            Err(err) if is_storage_cancelled(&err) => return true,
-            Err(err) => {
-                let warn = match lang {
-                    AppLanguage::Tr => format!("Güvenli silme uyarısı: {err}"),
-                    AppLanguage::En => format!("Wipe warning: {err}"),
-                };
-                send_scoped(tx, ctx, scope, WorkerUpdate::Log(warn));
-            }
-        }
-    }
-    cancel.load(Ordering::Relaxed)
-}
-
 #[allow(clippy::too_many_arguments)]
 pub fn spawn_encrypt(
     ctx: egui::Context,
@@ -3287,8 +3252,26 @@ pub(crate) fn spawn_queued_job_scoped(
 mod tests {
     use super::*;
 
+    fn packed_plan_for_test(sources: &[PathBuf], vault: &Path) -> PackedWipePlan {
+        encrypt_sources_v5_with_threads_and_wipe_plan(
+            sources,
+            vault,
+            b"test password",
+            &EncryptOptions {
+                kdf: KdfParams::fast_test(),
+                ..Default::default()
+            },
+            1,
+            Arc::new(|_, _| {}),
+            Arc::new(AtomicBool::new(false)),
+            |_| {},
+        )
+        .unwrap()
+        .2
+    }
+
     #[test]
-    fn wipe_sources_honors_cancel_without_deleting_files_or_logging_warning() {
+    fn packed_wipe_honors_cancel_without_deleting_files_or_logging_warning() {
         let dir = tempfile::tempdir().unwrap();
         let f1 = dir.path().join("first.txt");
         let sub = dir.path().join("folder");
@@ -3301,26 +3284,20 @@ mod tests {
         let ctx = egui::Context::default();
         let cancel = AtomicBool::new(true);
 
-        let cancelled = wipe_sources(
-            &[f1.clone(), sub.clone()],
-            3,
-            &tx,
-            &ctx,
-            None,
-            &cancel,
-            AppLanguage::En,
-        );
-        assert!(cancelled);
+        let plan = packed_plan_for_test(&[f1.clone(), sub.clone()], &dir.path().join("test.vault"));
+        let (cancelled, report) =
+            wipe_packed_plan_for_gui(&plan, 3, &tx, &ctx, None, &cancel, AppLanguage::En);
+        assert!(cancelled && report.is_none());
         assert_eq!(std::fs::read(&f1).unwrap(), b"first");
         assert_eq!(std::fs::read(&f2).unwrap(), b"nested");
         assert!(
             rx.try_recv().is_err(),
-            "cancelled wipe_sources must not emit misleading wipe warnings"
+            "cancelled packed wipe must not emit misleading wipe warnings"
         );
     }
 
     #[test]
-    fn wipe_sources_stops_mid_batch_when_cancelled_concurrently() {
+    fn packed_wipe_stops_mid_batch_when_cancelled_concurrently() {
         let dir = tempfile::tempdir().unwrap();
         let mut files = Vec::new();
         let data = vec![0x5Au8; 2 * 1024 * 1024];
@@ -3339,6 +3316,7 @@ mod tests {
         let ctx = egui::Context::default();
         let cancel = Arc::new(AtomicBool::new(false));
         let cancel_bg = Arc::clone(&cancel);
+        let plan = packed_plan_for_test(&files, &dir.path().join("test.vault"));
         let first_file = files[0].clone();
         let stopper = thread::spawn(move || {
             let deadline = Instant::now() + Duration::from_secs(5);
@@ -3348,10 +3326,19 @@ mod tests {
             cancel_bg.store(true, Ordering::Relaxed);
         });
 
-        let cancelled = wipe_sources(&files, 3, &tx, &ctx, None, &cancel, AppLanguage::En);
+        let (cancelled, report) =
+            wipe_packed_plan_for_gui(&plan, 3, &tx, &ctx, None, &cancel, AppLanguage::En);
         stopper.join().unwrap();
+        assert!(report.is_none());
+        assert!(
+            !files[0].exists(),
+            "expected first file to be wiped before cancellation"
+        );
 
-        assert!(cancelled, "expected concurrent cancel to halt wipe_sources");
+        assert!(
+            cancelled,
+            "expected concurrent cancel to halt wipe_packed_plan_for_gui"
+        );
         assert_eq!(
             std::fs::read(&tail_file).unwrap(),
             b"untouched tail",
@@ -3359,7 +3346,7 @@ mod tests {
         );
         assert!(
             rx.try_recv().is_err(),
-            "concurrently cancelled wipe_sources must not emit wipe warnings"
+            "concurrently cancelled packed wipe must not emit wipe warnings"
         );
     }
 

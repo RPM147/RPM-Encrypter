@@ -1670,9 +1670,21 @@ fn cli_finding5_compressed_and_incompressible_progress_reach_100_without_positiv
         &mut fail_err,
         Some(KdfParams::fast_test()),
     );
-    assert_ne!(fail_code, 0);
+    assert_eq!(fail_code, 1);
     let fail_txt = String::from_utf8(fail_err).unwrap();
-    for line in fail_txt.lines().filter(|l| l.starts_with("Encrypting:")) {
+    assert!(
+        fail_txt.contains("exceeds target container size"),
+        "{fail_txt}"
+    );
+    let mut lines = fail_txt
+        .lines()
+        .filter(|l| l.starts_with("Encrypting:"))
+        .peekable();
+    assert!(
+        lines.peek().is_some(),
+        "missing enabled progress: {fail_txt}"
+    );
+    for line in lines {
         assert!(
             !line.contains("100%"),
             "failed encryption must never show 100% completion, got: {line:?}"

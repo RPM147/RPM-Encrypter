@@ -37,7 +37,7 @@ function Invoke-Checked {
     )
     Write-Host "==> $Label" -ForegroundColor Cyan
     $sw = [System.Diagnostics.Stopwatch]::StartNew()
-    & cargo @CommandArgs
+    & cargo @CommandArgs | Out-Host
     $code = $LASTEXITCODE
     $sw.Stop()
     if ($code -ne 0) {
@@ -63,7 +63,7 @@ try {
         @{ Label = 'rpm-gui combinatorial_gui_matrix'; Args = @('test', '--locked') + $extraProfileArgs + @('-p', 'rpm-gui', '--test', 'combinatorial_gui_matrix') }
     )
 
-    if (-not $FullWorkspace -or $Release) {
+    if (-not $FullWorkspace) {
         foreach ($s in $suites) {
             $results += Invoke-Checked -Label $s.Label -CommandArgs $s.Args
         }
@@ -75,7 +75,8 @@ try {
         if (-not $Release) {
             $results += Invoke-Checked -Label 'cargo test --workspace --lib (fast)' -CommandArgs @('test', '--locked', '--workspace', '--lib')
         }
-        $results += Invoke-Checked -Label 'cargo test --workspace' -CommandArgs @('test', '--locked', '--workspace')
+        $workspaceArgs = @('test', '--locked', '--workspace') + $extraProfileArgs
+        $results += Invoke-Checked -Label ('cargo ' + ($workspaceArgs -join ' ')) -CommandArgs $workspaceArgs
     }
 
     Write-Host "`nCombinatorial Test Kit Summary:" -ForegroundColor Green

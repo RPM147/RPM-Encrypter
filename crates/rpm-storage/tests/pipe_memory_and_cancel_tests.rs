@@ -60,39 +60,38 @@ fn bounded_pipe_caps_peak_heap_on_16mib_chunk_writes() {
 
     // Pre-allocate the 16 MiB source payload outside the measured window.
     let payload: Vec<u8> = (0..(16 * MIB)).map(|i| (i % 251) as u8).collect();
-    let expected_sum: u64 = payload.iter().map(|&b| u64::from(b)).sum();
-
     let baseline = reset_peak();
-    let (mut tx, mut rx) = bounded_pipe(8);
-
-    // Direct write() must cap each individual message at PIPE_MAX_CHUNK_BYTES (64 KiB).
-    let first_written = tx.write(&payload).unwrap();
-    assert_eq!(first_written, PIPE_MAX_CHUNK_BYTES);
-
-    let reader = thread::spawn(move || {
-        // Brief delay lets the writer completely saturate all 8 sync_channel slots before draining.
-        thread::sleep(Duration::from_millis(20));
+    let capacity = 8;
+    let (mut tx, rx) = bounded_pipe(capacity);
+    let (filled, ready) = std::sync::mpsc::channel();
+    thread::scope(|scope| {
+        let source = payload.as_slice();
+        scope.spawn(move || {
+            let mut offset = 0;
+            for _ in 0..capacity {
+                let written = tx.write(&source[offset..]).unwrap();
+                assert_eq!(written, PIPE_MAX_CHUNK_BYTES);
+                offset += written;
+            }
+            filled.send(()).unwrap();
+            tx.write_all(&source[offset..]).unwrap();
+        });
+        // Own the reader inside the scope so a timeout also unblocks the writer.
+        let mut reader = rx;
+        ready.recv_timeout(Duration::from_secs(10)).unwrap();
         let mut buf = [0u8; 32 * 1024];
-        let mut total = 0usize;
-        let mut sum = 0u64;
+        let mut offset = 0;
         loop {
-            let n = rx.read(&mut buf).unwrap();
+            let n = reader.read(&mut buf).unwrap();
             if n == 0 {
                 break;
             }
-            total += n;
-            sum += buf[..n].iter().map(|&b| u64::from(b)).sum::<u64>();
+            assert_eq!(&buf[..n], &payload[offset..offset + n]);
+            offset += n;
         }
-        (total, sum)
+        assert_eq!(offset, payload.len());
     });
-
-    tx.write_all(&payload[first_written..]).unwrap();
-    drop(tx);
-
-    let (read_total, read_sum) = reader.join().unwrap();
     let delta = peak_delta(baseline);
-    assert_eq!(read_total, payload.len());
-    assert_eq!(read_sum, expected_sum);
     // Previously `bounded_pipe(8)` held up to 10 * 16 MiB = 160 MiB in flight!
     // With 64 KiB chunking, peak pipe delta stays well under 2 MiB.
     assert!(

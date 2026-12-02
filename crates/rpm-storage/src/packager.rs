@@ -199,6 +199,17 @@ pub fn assign_unique_roots(paths: &[PathBuf]) -> Vec<(PathBuf, String)> {
     out
 }
 
+fn sorted_children(
+    dir: &Path,
+    entries: impl Iterator<Item = io::Result<fs::DirEntry>>,
+) -> io::Result<Vec<PathBuf>> {
+    let mut children = entries
+        .map(|entry| Ok(dir.join(entry?.file_name())))
+        .collect::<io::Result<Vec<_>>>()?;
+    children.sort();
+    Ok(children)
+}
+
 fn collect_recursive(
     fs_path: &Path,
     arc_path: &str,
@@ -254,11 +265,7 @@ fn collect_recursive(
                 limits.max_file_count
             )));
         }
-        let mut children: Vec<_> = fs::read_dir(&fs_access)?
-            .filter_map(Result::ok)
-            .map(|e| fs_path.join(e.file_name()))
-            .collect();
-        children.sort();
+        let children = sorted_children(fs_path, fs::read_dir(&fs_access)?)?;
         for child in children {
             let name = child.file_name().unwrap_or_default().to_string_lossy();
             let next_arc = if arc_path.is_empty() {
@@ -547,11 +554,7 @@ fn append_recursive<W: Write>(
             plan.dirs.push(fs_path.to_path_buf());
         }
         let dir_key = state.excluded.map(|_| path_dedup_key(fs_path));
-        let mut children: Vec<_> = fs::read_dir(&fs_access)?
-            .filter_map(Result::ok)
-            .map(|e| fs_path.join(e.file_name()))
-            .collect();
-        children.sort();
+        let children = sorted_children(fs_path, fs::read_dir(&fs_access)?)?;
         for child in children {
             let name = child.file_name().unwrap_or_default().to_string_lossy();
             let next_arc = format!("{arc_path}/{name}");
@@ -964,6 +967,18 @@ pub fn unpack_vault_stream<R: Read>(
 #[cfg(test)]
 mod tests {
     use super::format_unix_rfc3339;
+
+    #[test]
+    fn directory_iteration_error_aborts_partial_listing() {
+        use std::{fs, io};
+        let dir = tempfile::tempdir().unwrap();
+        fs::write(dir.path().join("first"), b"data").unwrap();
+        let entries = fs::read_dir(dir.path())
+            .unwrap()
+            .chain(std::iter::once(Err(io::ErrorKind::PermissionDenied.into())));
+        let error = super::sorted_children(dir.path(), entries).unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::PermissionDenied);
+    }
 
     #[test]
     fn utc_rfc3339_formatting_handles_epoch_and_leap_day() {

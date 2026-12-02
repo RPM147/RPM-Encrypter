@@ -441,6 +441,20 @@ fn diff_metadata_fuzz_and_boundaries() {
         assert_eq!(fwd.added, rev.removed);
         assert_eq!(fwd.removed, rev.added);
         assert_eq!(fwd.changed.len(), rev.changed.len());
+        for (forward, reverse) in fwd.changed.iter().zip(&rev.changed) {
+            assert_eq!(forward.before.path, forward.after.path);
+            assert_ne!(forward.before, forward.after);
+            assert_eq!(forward.before, reverse.after);
+            assert_eq!(forward.after, reverse.before);
+        }
+        assert_eq!(
+            left.files.len(),
+            fwd.unchanged.len() + fwd.changed.len() + fwd.removed.len()
+        );
+        assert_eq!(
+            right.files.len(),
+            fwd.unchanged.len() + fwd.changed.len() + fwd.added.len()
+        );
         assert_eq!(fwd.unchanged, rev.unchanged);
         assert!(fwd.added.windows(2).all(|w| w[0].path < w[1].path));
         assert!(fwd.removed.windows(2).all(|w| w[0].path < w[1].path));

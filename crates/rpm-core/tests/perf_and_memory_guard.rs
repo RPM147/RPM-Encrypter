@@ -43,12 +43,21 @@ fn reset_peak() -> usize {
     baseline
 }
 
-struct RepeatingStreamReader(usize);
-impl Read for RepeatingStreamReader {
+struct PatternReader {
+    position: usize,
+    len: usize,
+}
+impl Read for PatternReader {
     fn read(&mut self, out: &mut [u8]) -> io::Result<usize> {
-        let n = self.0.min(out.len());
-        out[..n].fill(0xa7);
-        self.0 -= n;
+        let n = (self.len - self.position).min(out.len());
+        let mut pending = &mut out[..n];
+        while !pending.is_empty() {
+            let count = pending.len().min(4096 - self.position % 4096);
+            let (block, tail) = pending.split_at_mut(count);
+            block.fill(((self.position / 4096) % 251) as u8);
+            self.position += count;
+            pending = tail;
+        }
         Ok(n)
     }
 }
@@ -122,7 +131,14 @@ fn scenario(name: &str, size: usize, guards: bool) {
         files: vec![],
     };
     let mut expected = Sha256Sink::default();
-    io::copy(&mut RepeatingStreamReader(size), &mut expected).unwrap();
+    io::copy(
+        &mut PatternReader {
+            position: 0,
+            len: size,
+        },
+        &mut expected,
+    )
+    .unwrap();
     let expected = expected.0.finalize();
     let mut file = tempfile::tempfile().unwrap();
 
@@ -147,7 +163,10 @@ fn scenario(name: &str, size: usize, guards: bool) {
     let baseline = reset_peak();
     let start = Instant::now();
     encrypt_stream(
-        &mut RepeatingStreamReader(size),
+        &mut PatternReader {
+            position: 0,
+            len: size,
+        },
         &mut file,
         &meta,
         b"test",

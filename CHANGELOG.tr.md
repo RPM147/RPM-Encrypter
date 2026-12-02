@@ -2,6 +2,11 @@
 
 > [English](CHANGELOG.md) (varsayılan) · **Türkçe**
 
+## v4.7.9
+
+- **Paketleme ve Silmede Hata Anında Durdurma (`rpm-storage`):** `collect_recursive` ve `append_recursive` (`packager.rs`) içindeki sessiz `.filter_map(Result::ok)` atlamaları ortak `sorted_children` yardımcısıyla değiştirilerek yineleme ortasında oluşan herhangi bir `read_dir` hatasında eksik kasa yayımlanmadan işlemin durdurulması sağlandı; `SecureWiper::wipe_packed_plan` (`wiper.rs`) içinde dizin temizliği sırasında oluşan okuma hatalarında `remove_dir` atlanacak, hatalar tutarlı kaydedilecek ve `DirectoryNotEmpty` dalında iptal denetlenecek şekilde hizalandı.
+- **Test Paketi ve Kombinasyonel Test Betiği Sertleştirmesi (`rpm-core`, `rpm-storage`, `rpm-cli`, `rpm-gui`, `scripts`):** GUI silme iptal testleri eski test-özel `wipe_sources` kopyası yerine gerçek üretim yolu `wipe_packed_plan_for_gui` üzerine taşındı; sınırlı boru bellek testindeki sabit bekleme ve aritmetik toplam yerine deterministik kanal senkronizasyonu ve bayt bayt doğrulama getirildi; `diff_metadata` simetri/farklılık denetimi, CLI konteyner taşma ilerleme testi ve konuma bağlı `PatternReader` doğrulaması güçlendirildi; `scripts/run-combinatorial-tests.ps1` içindeki `-FullWorkspace -Release` profil uyumsuzluğu ve özet tablo çıktısı düzeltildi.
+
 ## v4.7.8
 
 - Paketleme sırasında bir kaynak dosya arşiv başlığındaki boyuta ulaşmadan biterse şifreleme durur. Yarım kasa kaldırılır ve kaynak silme adımı atlanır. Denetim sıkıştırılmış ve sıkıştırılmamış arşivlerde uygulanır.

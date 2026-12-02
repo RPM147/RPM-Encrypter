@@ -2,6 +2,11 @@
 
 > **English** (default) · [Türkçe](CHANGELOG.tr.md)
 
+## v4.7.9
+
+- **Fail-Closed Directory Iteration During Packing & Wiping (`rpm-storage`):** Replaced silent `.filter_map(Result::ok)` skips in `collect_recursive` and `append_recursive` (`packager.rs`) with a shared `sorted_children` helper so any mid-iteration `read_dir` error aborts encryption cleanly before publishing a partial vault; aligned `SecureWiper::wipe_packed_plan` (`wiper.rs`) so entry-read errors during directory cleanup skip `remove_dir`, record errors consistently, and honor cancellation in `DirectoryNotEmpty` race inspection.
+- **Test Suite & Combinatorial Runner Hardening (`rpm-core`, `rpm-storage`, `rpm-cli`, `rpm-gui`, `scripts`):** Updated GUI wipe cancellation tests to exercise the real production `wipe_packed_plan_for_gui` path (removing the test-only `wipe_sources` duplicate and joining background threads before assertions); replaced sleep/sum checks in bounded-pipe memory tests with deterministic channel synchronization and byte-for-byte slice verification; strengthened `diff_metadata` symmetry/inequality checks, CLI container-overflow progress checks, and position-dependent `PatternReader` throughput verification; fixed `scripts/run-combinatorial-tests.ps1` so `-FullWorkspace -Release` tests the full workspace in release mode with clean summary table output.
+
 ## v4.7.8
 
 - Encryption now stops if a source file ends before its declared archive size. The incomplete vault is discarded and source wiping is skipped. This applies to both compressed and uncompressed archives.

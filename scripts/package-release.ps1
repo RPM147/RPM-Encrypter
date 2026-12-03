@@ -34,7 +34,8 @@ try {
         'rpm-encrypter-cli.exe' = 'target/release/rpm-encrypter-cli.exe'
         'README.md'             = 'README.md'
         'SECURITY.md'           = 'SECURITY.md'
-        'LICENSE'               = 'LICENSE'
+        'LICENSE-MIT'           = 'LICENSE-MIT'
+        'LICENSE-APACHE'        = 'LICENSE-APACHE'
         'docs/USER_GUIDE.md'    = 'docs/USER_GUIDE.md'
         'docs/USER_GUIDE.tr.md' = 'docs/USER_GUIDE.tr.md'
     }

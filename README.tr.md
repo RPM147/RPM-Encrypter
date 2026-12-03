@@ -92,4 +92,7 @@ cargo run -p rpm-cli -- decrypt ./klasor.vault --keyfile ./anahtar.key -o ./seci
 
 ## Lisans
 
-Bu proje GNU Affero General Public License v3.0 (`AGPL-3.0-or-later`) ile lisanslanmıştır — ayrıntılar için [LICENSE](LICENSE) dosyasına bakın.
+Bu proje tercihinize göre aşağıdaki iki lisanstan biri altında çift lisanslıdır (`MIT OR Apache-2.0`):
+
+- MIT Lisansı ([LICENSE-MIT](LICENSE-MIT))
+- Apache Lisansı, Sürüm 2.0 ([LICENSE-APACHE](LICENSE-APACHE))

@@ -54,7 +54,7 @@ BEGIN
             VALUE "FileDescription", "RPM Encrypter (Vault Format v5)"
             VALUE "FileVersion", "{pkg_ver}"
             VALUE "InternalName", "rpm-encrypter"
-            VALUE "LegalCopyright", "AGPL-3.0-or-later"
+            VALUE "LegalCopyright", "MIT OR Apache-2.0"
             VALUE "OriginalFilename", "rpm-encrypter.exe"
             VALUE "ProductName", "RPM Encrypter"
             VALUE "ProductVersion", "{pkg_ver}"

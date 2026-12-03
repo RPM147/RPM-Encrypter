@@ -92,4 +92,9 @@ cargo run -p rpm-cli -- decrypt ./folder.vault --keyfile ./my.key -o ./selected 
 
 ## License
 
-This project is licensed under the GNU Affero General Public License v3.0 (AGPL-3.0-or-later) — see [LICENSE](LICENSE).
+This project is dual-licensed under either of:
+
+- MIT License ([LICENSE-MIT](LICENSE-MIT))
+- Apache License, Version 2.0 ([LICENSE-APACHE](LICENSE-APACHE))
+
+at your option.

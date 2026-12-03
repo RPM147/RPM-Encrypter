@@ -102,8 +102,8 @@ PublisherUrl: https://github.com/RPM147
 PublisherSupportUrl: https://github.com/RPM147/RPM-Encrypter/issues
 PackageName: RPM Encrypter
 PackageUrl: https://github.com/RPM147/RPM-Encrypter
-License: AGPL-3.0-or-later
-LicenseUrl: https://github.com/RPM147/RPM-Encrypter/blob/main/LICENSE
+License: MIT OR Apache-2.0
+LicenseUrl: https://github.com/RPM147/RPM-Encrypter/blob/main/LICENSE-MIT
 ShortDescription: Pure-Rust local file and folder encryption tool using Chunked AES-256-GCM and Argon2id.
 Tags:
   - encryption

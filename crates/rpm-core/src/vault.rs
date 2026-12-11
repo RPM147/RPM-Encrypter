@@ -18,7 +18,7 @@ use crate::constants::{
 };
 use crate::error::CryptoError;
 use crate::header::{
-    build_password_slot_and_kdf, build_recovery_slot, decrypt_metadata, encrypt_metadata,
+    build_password_slot_kdf_and_kek, build_recovery_slot, decrypt_metadata, encrypt_metadata,
     payload_context_with_container, random_dek, random_vault_id, read_header_and_meta,
     validate_header, write_header_and_meta, Auth, VaultHeader, VaultMetadata,
 };
@@ -210,7 +210,7 @@ fn write_standard_header(
     password: &[u8],
     opts: &EncryptOptions,
     dek: &SecretKey,
-) -> Result<OuterHeaderContext, CryptoError> {
+) -> Result<(OuterHeaderContext, SecretKey), CryptoError> {
     let container_salt_raw = if opts.container_size_bytes.is_some() {
         let mut s = [0u8; SALT_SIZE];
         OsRng.fill_bytes(&mut s);
@@ -230,7 +230,7 @@ fn write_standard_header(
         container_salt_raw.as_ref(),
     );
 
-    let (hdr_kdf, password_slot) = build_password_slot_and_kdf(
+    let (hdr_kdf, password_slot, kek) = build_password_slot_kdf_and_kek(
         dek,
         password,
         &opts.kdf,
@@ -272,7 +272,14 @@ fn write_standard_header(
     };
     write_header_and_meta(writer, &header, &enc_meta)?;
 
-    Ok((vault_id, payload_ctx, container_salt_raw))
+    Ok(((vault_id, payload_ctx, container_salt_raw), kek))
+}
+
+pub(crate) struct OuterEncryptOutput {
+    pub(crate) summary: EncryptSummary,
+    pub(crate) container_salt: Option<[u8; SALT_SIZE]>,
+    pub(crate) outer_kek: SecretKey,
+    pub(crate) outer_dek: SecretKey,
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -285,7 +292,7 @@ pub(crate) fn encrypt_outer_stream_raw(
     threads: usize,
     progress_cb: impl FnMut(u64),
     cancel: Option<&AtomicBool>,
-) -> Result<(EncryptSummary, Option<[u8; SALT_SIZE]>), CryptoError> {
+) -> Result<OuterEncryptOutput, CryptoError> {
     if opts.chunk_size < MIN_CHUNK_SIZE || opts.chunk_size > MAX_CHUNK_SIZE {
         return Err(CryptoError::InvalidFormat(format!(
             "chunk_size {} outside [{MIN_CHUNK_SIZE}, {MAX_CHUNK_SIZE}]",
@@ -302,7 +309,7 @@ pub(crate) fn encrypt_outer_stream_raw(
     opts.kdf.validate()?;
 
     let dek = random_dek();
-    let (vault_id, payload_ctx, container_salt_raw) = if opts.stealth {
+    let ((vault_id, payload_ctx, container_salt_raw), outer_kek) = if opts.stealth {
         crate::stealth::write_header(writer, metadata, password, opts, &dek)?
     } else {
         write_standard_header(writer, metadata, password, opts, &dek)?
@@ -329,14 +336,16 @@ pub(crate) fn encrypt_outer_stream_raw(
         cancel,
     )?;
 
-    Ok((
-        EncryptSummary {
+    Ok(OuterEncryptOutput {
+        summary: EncryptSummary {
             vault_id,
             bytes_encrypted: total_bytes,
             chunks_written,
         },
-        container_salt_raw,
-    ))
+        container_salt: container_salt_raw,
+        outer_kek,
+        outer_dek: dek,
+    })
 }
 
 /// Encrypt a plaintext byte stream into Vault Format v5 (`Chunked AEAD`),
@@ -375,6 +384,32 @@ pub fn encrypt_stream_with_threads(
     progress_cb: impl FnMut(u64),
     cancel: Option<&AtomicBool>,
 ) -> Result<EncryptSummary, CryptoError> {
+    let (summary, _verify) = encrypt_stream_with_threads_for_verify(
+        reader,
+        writer,
+        metadata,
+        password,
+        opts,
+        threads,
+        progress_cb,
+        cancel,
+    )?;
+    Ok(summary)
+}
+
+/// Encrypt a plaintext byte stream into Vault Format v5 and return zeroized key material
+/// for post-encryption disk readback AEAD verification without re-running Argon2id.
+#[allow(clippy::too_many_arguments)]
+pub fn encrypt_stream_with_threads_for_verify(
+    reader: &mut impl Read,
+    writer: &mut impl Write,
+    metadata: &VaultMetadata,
+    password: &[u8],
+    opts: &EncryptOptions,
+    threads: usize,
+    progress_cb: impl FnMut(u64),
+    cancel: Option<&AtomicBool>,
+) -> Result<(EncryptSummary, crate::hidden::EncryptVerificationMaterial), CryptoError> {
     if is_cancelled(cancel) {
         return Err(CryptoError::Cancelled);
     }
@@ -383,7 +418,7 @@ pub fn encrypt_stream_with_threads(
         let (aead_threads, rs_threads) =
             crate::pipeline::split_nested_threads(threads, opts.chunk_size);
         let mut rs = crate::RsEncoderWriter::with_threads(writer, rs_threads)?;
-        let summary = encrypt_inner(
+        let (summary, material) = encrypt_inner(
             reader,
             &mut rs,
             metadata,
@@ -403,7 +438,7 @@ pub fn encrypt_stream_with_threads(
                 e.into()
             }
         })?;
-        Ok(summary)
+        Ok((summary, material))
     } else {
         encrypt_inner(
             reader,
@@ -428,9 +463,9 @@ fn encrypt_inner(
     threads: usize,
     progress_cb: impl FnMut(u64),
     cancel: Option<&AtomicBool>,
-) -> Result<EncryptSummary, CryptoError> {
+) -> Result<(EncryptSummary, crate::hidden::EncryptVerificationMaterial), CryptoError> {
     let mut cw = CountingWriter::new(writer);
-    let (summary, _csalt) = encrypt_outer_stream_raw(
+    let out = encrypt_outer_stream_raw(
         reader,
         &mut cw,
         metadata,
@@ -453,7 +488,19 @@ fn encrypt_inner(
     }
 
     cw.flush()?;
-    Ok(summary)
+    let material = crate::hidden::EncryptVerificationMaterial {
+        reed_solomon: opts.reed_solomon,
+        stealth: opts.stealth,
+        chunk_size: opts.chunk_size,
+        container_size: opts.container_size_bytes,
+        outer_kek: out.outer_kek,
+        outer_dek: out.outer_dek,
+        recovery_key: opts.recovery_key.clone(),
+        has_keyfile: opts.keyfile_hash.is_some(),
+        expected_outer_bytes: out.summary.bytes_encrypted,
+        hidden: None,
+    };
+    Ok((out.summary, material))
 }
 
 /// Decrypt a Vault Format v5 stream. Each chunk is authenticated in RAM before
@@ -1087,7 +1134,7 @@ pub fn rekey_stream(
     let kdf = opts.new_kdf.unwrap_or_else(|| header.kdf_params());
     kdf.validate()?;
     let payload_ctx = header.payload_context();
-    let (hdr_kdf, new_slot) = build_password_slot_and_kdf(
+    let (hdr_kdf, new_slot, _kek) = build_password_slot_kdf_and_kek(
         &dek,
         opts.new_password,
         &kdf,

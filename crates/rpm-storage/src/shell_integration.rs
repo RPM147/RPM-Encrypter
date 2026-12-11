@@ -5,7 +5,7 @@
 //! the real Windows registry.
 
 use std::collections::HashMap;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 use crate::error::StorageError;
 
@@ -117,13 +117,30 @@ pub fn is_supported() -> bool {
     cfg!(windows)
 }
 
+/// Locate `rpm-encrypter.exe` alongside `current_exe`, refusing to fall back to the CLI binary
+/// (which does not accept `--gui-encrypt` / `--gui-decrypt`).
+pub fn find_gui_exe_next_to(current_exe: &Path) -> Result<PathBuf, StorageError> {
+    let gui_sibling = current_exe.with_file_name("rpm-encrypter.exe");
+    if gui_sibling.is_file() {
+        Ok(gui_sibling)
+    } else {
+        Err(StorageError::ShellIntegration(format!(
+            "GUI executable 'rpm-encrypter.exe' not found next to '{}'; place rpm-encrypter.exe alongside this binary before installing Windows shell integration.",
+            current_exe.display()
+        )))
+    }
+}
+
+pub fn resolve_gui_exe_path() -> Result<PathBuf, StorageError> {
+    let exe = std::env::current_exe().map_err(|e| {
+        StorageError::ShellIntegration(format!("failed to determine current executable path: {e}"))
+    })?;
+    find_gui_exe_next_to(&exe)
+}
+
 pub fn resolve_gui_exe_prefix() -> String {
-    if let Ok(exe) = std::env::current_exe() {
-        let gui_sibling = exe.with_file_name("rpm-encrypter.exe");
-        if gui_sibling.is_file() {
-            return format!("\"{}\"", gui_sibling.display());
-        }
-        return format!("\"{}\"", exe.display());
+    if let Ok(gui_exe) = resolve_gui_exe_path() {
+        return format!("\"{}\"", gui_exe.display());
     }
     "\"rpm-encrypter.exe\"".to_string()
 }
@@ -224,12 +241,9 @@ pub fn install_shell_integration() -> Result<ShellIntegrationStatus, StorageErro
     #[cfg(windows)]
     {
         let mut backend = WinRegBackend;
-        let prefix = resolve_gui_exe_prefix();
-        let gui_exe = std::env::current_exe()
-            .ok()
-            .map(|e| e.with_file_name("rpm-encrypter.exe"))
-            .filter(|p| p.is_file());
-        install_with_backend(&mut backend, &prefix, gui_exe.as_deref())
+        let gui_exe = resolve_gui_exe_path()?;
+        let prefix = format!("\"{}\"", gui_exe.display());
+        install_with_backend(&mut backend, &prefix, Some(&gui_exe))
     }
     #[cfg(not(windows))]
     {
@@ -250,5 +264,27 @@ pub fn uninstall_shell_integration() -> Result<ShellIntegrationStatus, StorageEr
         Err(StorageError::ShellIntegration(
             "Windows shell integration is only supported on Windows.".into(),
         ))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn find_gui_exe_next_to_refuses_cli_fallback_when_gui_missing() {
+        let dir = tempfile::tempdir().unwrap();
+        let cli = dir.path().join("rpm-encrypter-cli.exe");
+        std::fs::write(&cli, b"cli").unwrap();
+
+        let err = find_gui_exe_next_to(&cli).unwrap_err();
+        assert!(
+            err.to_string().contains("rpm-encrypter.exe"),
+            "unexpected error: {err}"
+        );
+
+        let gui = dir.path().join("rpm-encrypter.exe");
+        std::fs::write(&gui, b"gui").unwrap();
+        assert_eq!(find_gui_exe_next_to(&cli).unwrap(), gui);
     }
 }

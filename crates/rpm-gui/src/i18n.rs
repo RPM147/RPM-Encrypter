@@ -362,6 +362,9 @@ pub struct Strings {
     pub modal_rec_sheet_note: &'static str,
     pub status_rec_sheet_saved: &'static str,
     pub err_rec_sheet_save: &'static str,
+    pub err_rec_sheet_in_source_wipe: &'static str,
+    pub err_rec_sheet_in_source: &'static str,
+    pub err_rec_sheet_conflicts_keyfile: &'static str,
 }
 
 pub const TR: Strings = Strings {
@@ -704,6 +707,9 @@ pub const TR: Strings = Strings {
     modal_rec_sheet_note: "İsteğe bağlı: Kartı HTML olarak kaydedip çevrimdışı yazdırın; yazdırdıktan sonra HTML dosyasını diskten silin.",
     status_rec_sheet_saved: "Yazdırılabilir kurtarma kartı kaydedildi — çevrimdışı yazdırıp HTML dosyasını silin",
     err_rec_sheet_save: "Kurtarma kartı kaydedilemedi",
+    err_rec_sheet_in_source_wipe: "Kurtarma kartı kaynak klasörün içine kaydedilemez (güvenli silme açıkken kasaya paketlenip diskten silinir). Farklı bir klasör seçin.",
+    err_rec_sheet_in_source: "Kurtarma kartı şifrelenecek kaynak dosya/klasörün içine kaydedilemez. Farklı bir klasör seçin.",
+    err_rec_sheet_conflicts_keyfile: "Kurtarma kartı anahtar dosyası (keyfile) ile aynı yola kaydedilemez.",
 };
 
 pub const EN: Strings = Strings {
@@ -1046,6 +1052,9 @@ pub const EN: Strings = Strings {
     modal_rec_sheet_note: "Optional: Save a printable HTML sheet, print offline, then delete the HTML file from disk.",
     status_rec_sheet_saved: "Printable recovery sheet saved — print offline and delete the HTML file",
     err_rec_sheet_save: "Failed to save recovery sheet",
+    err_rec_sheet_in_source_wipe: "Cannot save recovery sheet inside a source folder while secure wipe is enabled (it would be packed and wiped from disk). Choose a different folder.",
+    err_rec_sheet_in_source: "Cannot save recovery sheet inside a source file/folder being encrypted. Choose a different folder.",
+    err_rec_sheet_conflicts_keyfile: "Cannot save recovery sheet over a selected keyfile.",
 };
 
 pub fn strings(lang: AppLanguage) -> &'static Strings {

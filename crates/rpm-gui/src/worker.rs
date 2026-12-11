@@ -19,13 +19,14 @@ use rpm_storage::{
     check_compartment_sources, check_vault_integrity_with_parts_threads_and_cancel,
     check_wipe_targets, decrypt_vault_v5_with_stealth_kdf_and_threads, discover_split_parts,
     encrypt_hidden_sources_v5_split_with_threads,
-    encrypt_hidden_sources_v5_split_with_threads_and_wipe_plan,
-    encrypt_hidden_sources_v5_with_threads, encrypt_hidden_sources_v5_with_threads_and_wipe_plan,
-    encrypt_sources_v5_split_with_threads, encrypt_sources_v5_split_with_threads_and_wipe_plan,
-    encrypt_sources_v5_with_threads, encrypt_sources_v5_with_threads_and_wipe_plan,
+    encrypt_hidden_sources_v5_split_with_threads_for_wipe, encrypt_hidden_sources_v5_with_threads,
+    encrypt_hidden_sources_v5_with_threads_for_wipe, encrypt_sources_v5_split_with_threads,
+    encrypt_sources_v5_split_with_threads_for_wipe, encrypt_sources_v5_with_threads,
+    encrypt_sources_v5_with_threads_for_wipe,
     extract_entry_to_memory_v5_with_stealth_kdf_and_threads, join_vault_parts, open_vault_reader,
     rekey_vault_v5, repair_vault_v5_with_threads, split_vault_file, unique_path, unique_split_base,
-    PackedWipePlan, SecureWiper, StorageError, WipePreservedReason, WipeReport,
+    verify_encrypted_vault_for_wipe, PackedWipePlan, SecureWiper, StorageError,
+    WipePreservedReason, WipeReport,
 };
 use zeroize::Zeroizing;
 
@@ -971,7 +972,7 @@ pub(crate) fn spawn_encrypt_scoped(
 
         let res = if let Some(part_bytes) = split_part_bytes {
             if secure_wipe {
-                encrypt_sources_v5_split_with_threads_and_wipe_plan(
+                encrypt_sources_v5_split_with_threads_for_wipe(
                     &sources,
                     &out_vault,
                     part_bytes,
@@ -982,7 +983,7 @@ pub(crate) fn spawn_encrypt_scoped(
                     Arc::clone(&cancel),
                     on_skip,
                 )
-                .map(|(_summary, meta, parts, plan)| (meta, parts, plan))
+                .map(|(_summary, meta, parts, plan, verify)| (meta, parts, plan, Some(verify)))
             } else {
                 encrypt_sources_v5_split_with_threads(
                     &sources,
@@ -995,10 +996,10 @@ pub(crate) fn spawn_encrypt_scoped(
                     Arc::clone(&cancel),
                     on_skip,
                 )
-                .map(|(_summary, meta, parts)| (meta, parts, PackedWipePlan::default()))
+                .map(|(_summary, meta, parts)| (meta, parts, PackedWipePlan::default(), None))
             }
         } else if secure_wipe {
-            encrypt_sources_v5_with_threads_and_wipe_plan(
+            encrypt_sources_v5_with_threads_for_wipe(
                 &sources,
                 &out_vault,
                 password.as_bytes(),
@@ -1008,7 +1009,9 @@ pub(crate) fn spawn_encrypt_scoped(
                 Arc::clone(&cancel),
                 on_skip,
             )
-            .map(|(_summary, meta, plan)| (meta, vec![out_vault.clone()], plan))
+            .map(|(_summary, meta, plan, verify)| {
+                (meta, vec![out_vault.clone()], plan, Some(verify))
+            })
         } else {
             encrypt_sources_v5_with_threads(
                 &sources,
@@ -1020,11 +1023,18 @@ pub(crate) fn spawn_encrypt_scoped(
                 Arc::clone(&cancel),
                 on_skip,
             )
-            .map(|(_summary, meta)| (meta, vec![out_vault.clone()], PackedWipePlan::default()))
+            .map(|(_summary, meta)| {
+                (
+                    meta,
+                    vec![out_vault.clone()],
+                    PackedWipePlan::default(),
+                    None,
+                )
+            })
         };
 
         match res {
-            Ok((meta, outputs, wipe_plan)) => {
+            Ok((meta, outputs, wipe_plan, verify_material)) => {
                 if cancel.load(Ordering::Relaxed) {
                     send_scoped(
                         &tx,
@@ -1034,8 +1044,47 @@ pub(crate) fn spawn_encrypt_scoped(
                     );
                     return;
                 }
+                let primary_out = outputs.first().cloned().unwrap_or(out_vault);
                 let mut wipe_report = None;
                 if secure_wipe {
+                    if let Some(material) = verify_material.as_ref() {
+                        let verify_log = match lang {
+                            AppLanguage::Tr => {
+                                "Güvenli silme öncesi kasa diskten AEAD ile doğrulanıyor..."
+                            }
+                            AppLanguage::En => {
+                                "Verifying written vault from disk (AEAD) before secure wipe..."
+                            }
+                        };
+                        send_scoped(&tx, &ctx, scope, WorkerUpdate::Log(verify_log.into()));
+                        if let Err(err) = verify_encrypted_vault_for_wipe(
+                            &primary_out,
+                            material,
+                            threads,
+                            Some(&cancel),
+                        ) {
+                            if is_storage_cancelled(&err) || cancel.load(Ordering::Relaxed) {
+                                send_scoped(
+                                    &tx,
+                                    &ctx,
+                                    scope,
+                                    WorkerUpdate::Error(cancelled_status_msg(lang)),
+                                );
+                            } else {
+                                let msg = match lang {
+                                    AppLanguage::Tr => format!(
+                                        "Güvenli silme iptal edildi — kasa doğrulaması başarısız (kaynak dosyalar korundu): {err}"
+                                    ),
+                                    AppLanguage::En => format!(
+                                        "Secure wipe aborted — post-encryption vault verification failed (source files preserved): {err}"
+                                    ),
+                                };
+                                send_scoped(&tx, &ctx, scope, WorkerUpdate::Error(msg));
+                            }
+                            return;
+                        }
+                    }
+                    drop(verify_material);
                     let (cancelled, report) = wipe_packed_plan_for_gui(
                         &wipe_plan,
                         wipe_passes,
@@ -1065,7 +1114,6 @@ pub(crate) fn spawn_encrypt_scoped(
                     );
                     return;
                 }
-                let primary_out = outputs.first().cloned().unwrap_or(out_vault);
                 let vault_name = primary_out
                     .file_name()
                     .map(|s| s.to_string_lossy().into_owned())
@@ -1419,7 +1467,7 @@ pub(crate) fn spawn_encrypt_hidden_scoped(
 
         let res = if let Some(part_bytes) = split_part_bytes {
             if secure_wipe {
-                encrypt_hidden_sources_v5_split_with_threads_and_wipe_plan(
+                encrypt_hidden_sources_v5_split_with_threads_for_wipe(
                     &decoy_sources,
                     &hidden_sources,
                     &out_vault,
@@ -1432,6 +1480,9 @@ pub(crate) fn spawn_encrypt_hidden_scoped(
                     Arc::clone(&cancel),
                     on_skip,
                 )
+                .map(|(summary, d, h, parts, plan, verify)| {
+                    (summary, d, h, parts, plan, Some(verify))
+                })
             } else {
                 encrypt_hidden_sources_v5_split_with_threads(
                     &decoy_sources,
@@ -1446,10 +1497,12 @@ pub(crate) fn spawn_encrypt_hidden_scoped(
                     Arc::clone(&cancel),
                     on_skip,
                 )
-                .map(|(summary, d, h, parts)| (summary, d, h, parts, PackedWipePlan::default()))
+                .map(|(summary, d, h, parts)| {
+                    (summary, d, h, parts, PackedWipePlan::default(), None)
+                })
             }
         } else if secure_wipe {
-            encrypt_hidden_sources_v5_with_threads_and_wipe_plan(
+            encrypt_hidden_sources_v5_with_threads_for_wipe(
                 &decoy_sources,
                 &hidden_sources,
                 &out_vault,
@@ -1461,7 +1514,9 @@ pub(crate) fn spawn_encrypt_hidden_scoped(
                 Arc::clone(&cancel),
                 on_skip,
             )
-            .map(|(summary, d, h, plan)| (summary, d, h, vec![out_vault.clone()], plan))
+            .map(|(summary, d, h, plan, verify)| {
+                (summary, d, h, vec![out_vault.clone()], plan, Some(verify))
+            })
         } else {
             encrypt_hidden_sources_v5_with_threads(
                 &decoy_sources,
@@ -1482,12 +1537,13 @@ pub(crate) fn spawn_encrypt_hidden_scoped(
                     h,
                     vec![out_vault.clone()],
                     PackedWipePlan::default(),
+                    None,
                 )
             })
         };
 
         match res {
-            Ok((summary, decoy_meta, hidden_meta, outputs, wipe_plan)) => {
+            Ok((summary, decoy_meta, hidden_meta, outputs, wipe_plan, verify_material)) => {
                 if cancel.load(Ordering::Relaxed) {
                     send_scoped(
                         &tx,
@@ -1497,8 +1553,47 @@ pub(crate) fn spawn_encrypt_hidden_scoped(
                     );
                     return;
                 }
+                let primary_out = outputs.first().cloned().unwrap_or(out_vault);
                 let mut wipe_report = None;
                 if secure_wipe {
+                    if let Some(material) = verify_material.as_ref() {
+                        let verify_log = match lang {
+                            AppLanguage::Tr => {
+                                "Güvenli silme öncesi kasa diskten AEAD ile doğrulanıyor..."
+                            }
+                            AppLanguage::En => {
+                                "Verifying written vault from disk (AEAD) before secure wipe..."
+                            }
+                        };
+                        send_scoped(&tx, &ctx, scope, WorkerUpdate::Log(verify_log.into()));
+                        if let Err(err) = verify_encrypted_vault_for_wipe(
+                            &primary_out,
+                            material,
+                            threads,
+                            Some(&cancel),
+                        ) {
+                            if is_storage_cancelled(&err) || cancel.load(Ordering::Relaxed) {
+                                send_scoped(
+                                    &tx,
+                                    &ctx,
+                                    scope,
+                                    WorkerUpdate::Error(cancelled_status_msg(lang)),
+                                );
+                            } else {
+                                let msg = match lang {
+                                    AppLanguage::Tr => format!(
+                                        "Güvenli silme iptal edildi — kasa doğrulaması başarısız (kaynak dosyalar korundu): {err}"
+                                    ),
+                                    AppLanguage::En => format!(
+                                        "Secure wipe aborted — post-encryption vault verification failed (source files preserved): {err}"
+                                    ),
+                                };
+                                send_scoped(&tx, &ctx, scope, WorkerUpdate::Error(msg));
+                            }
+                            return;
+                        }
+                    }
+                    drop(verify_material);
                     let (cancelled, report) = wipe_packed_plan_for_gui(
                         &wipe_plan,
                         wipe_passes,
@@ -1528,7 +1623,6 @@ pub(crate) fn spawn_encrypt_hidden_scoped(
                     );
                     return;
                 }
-                let primary_out = outputs.first().cloned().unwrap_or(out_vault);
                 let vault_name = primary_out
                     .file_name()
                     .map(|s| s.to_string_lossy().into_owned())
@@ -3251,6 +3345,7 @@ pub(crate) fn spawn_queued_job_scoped(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use rpm_storage::encrypt_sources_v5_with_threads_and_wipe_plan;
 
     fn packed_plan_for_test(sources: &[PathBuf], vault: &Path) -> PackedWipePlan {
         encrypt_sources_v5_with_threads_and_wipe_plan(

@@ -16,7 +16,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use rpm_core::mnemonic_to_entropy;
 use zeroize::Zeroizing;
 
-use crate::atomic::atomic_write_private;
+use crate::atomic::{atomic_write_private, atomic_write_private_new};
 use crate::config::AppLanguage;
 use crate::error::StorageError;
 use crate::packager::format_unix_rfc3339;
@@ -484,6 +484,23 @@ pub fn write_recovery_sheet_html(
     path: &Path,
     info: &RecoverySheetInfo<'_>,
 ) -> Result<(), StorageError> {
+    write_recovery_sheet_html_impl(path, info, false)
+}
+
+/// Atomically create a printable HTML recovery sheet without overwriting an existing file.
+/// Returns `StorageError::Io(ErrorKind::AlreadyExists)` if `path` already exists.
+pub fn write_recovery_sheet_html_new(
+    path: &Path,
+    info: &RecoverySheetInfo<'_>,
+) -> Result<(), StorageError> {
+    write_recovery_sheet_html_impl(path, info, true)
+}
+
+fn write_recovery_sheet_html_impl(
+    path: &Path,
+    info: &RecoverySheetInfo<'_>,
+    no_replace: bool,
+) -> Result<(), StorageError> {
     if path.is_dir() {
         return Err(StorageError::InvalidPath(format!(
             "recovery sheet output path is a directory: {}",
@@ -491,10 +508,17 @@ pub fn write_recovery_sheet_html(
         )));
     }
     let html = render_recovery_sheet_html(info)?;
-    atomic_write_private(path, |writer| {
-        writer.write_all(html.as_bytes())?;
-        Ok(())
-    })?;
+    if no_replace {
+        atomic_write_private_new(path, |writer| {
+            writer.write_all(html.as_bytes())?;
+            Ok(())
+        })?;
+    } else {
+        atomic_write_private(path, |writer| {
+            writer.write_all(html.as_bytes())?;
+            Ok(())
+        })?;
+    }
     Ok(())
 }
 

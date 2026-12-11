@@ -978,3 +978,140 @@ fn rekey_stream_validates_chunk_frames_final_flag_and_exact_eof() {
         Err(CryptoError::InvalidFormat(_))
     ));
 }
+
+#[test]
+fn post_encryption_verify_covers_standard_stealth_rs_and_hidden_and_rejects_corruption() {
+    use rpm_core::{
+        encrypt_hidden_stream_with_threads_for_verify, encrypt_stream_with_threads_for_verify,
+        verify_encrypted_vault_reader, HiddenEncryptOptions,
+    };
+
+    let kf = hash_keyfile_reader(&mut Cursor::new(b"verify-kf-bytes")).unwrap();
+    let rec = generate_recovery_entropy();
+    let data = b"verify payload bytes across multiple chunks!".repeat(800);
+
+    // 1) Standard + keyfile + recovery
+    let mut std_opts = fast_opts();
+    std_opts.keyfile_hash = Some(kf.clone());
+    std_opts.recovery_key = Some(rec.clone());
+    let mut std_vault = Vec::new();
+    let (_, std_mat) = encrypt_stream_with_threads_for_verify(
+        &mut Cursor::new(&data),
+        &mut std_vault,
+        &sample_metadata(),
+        b"VerifyStd!1",
+        &std_opts,
+        2,
+        |_| {},
+        None,
+    )
+    .unwrap();
+    verify_encrypted_vault_reader(&mut Cursor::new(&std_vault), &std_mat, 2, None).unwrap();
+
+    // Flipping a payload byte fails verification.
+    let mut bad_payload = std_vault.clone();
+    let last_idx = bad_payload.len() - 1;
+    bad_payload[last_idx] ^= 0x01;
+    assert!(
+        verify_encrypted_vault_reader(&mut Cursor::new(&bad_payload), &std_mat, 2, None).is_err()
+    );
+
+    // Appending a trailing byte fails verification.
+    let mut trailing = std_vault.clone();
+    trailing.push(0xAA);
+    assert!(verify_encrypted_vault_reader(&mut Cursor::new(&trailing), &std_mat, 2, None).is_err());
+
+    // 2) Stealth + recovery
+    let mut stealth_opts = fast_opts();
+    stealth_opts.stealth = true;
+    stealth_opts.recovery_key = Some(rec.clone());
+    let mut stealth_vault = Vec::new();
+    let (_, stealth_mat) = encrypt_stream_with_threads_for_verify(
+        &mut Cursor::new(&data),
+        &mut stealth_vault,
+        &sample_metadata(),
+        b"VerifyStealth!1",
+        &stealth_opts,
+        2,
+        |_| {},
+        None,
+    )
+    .unwrap();
+    verify_encrypted_vault_reader(&mut Cursor::new(&stealth_vault), &stealth_mat, 2, None).unwrap();
+
+    // Flipping a byte in the stealth recovery slot (offset 32 + 108 + 5) fails verification.
+    let mut bad_stealth_rec = stealth_vault.clone();
+    bad_stealth_rec[32 + 108 + 5] ^= 0x80;
+    assert!(verify_encrypted_vault_reader(
+        &mut Cursor::new(&bad_stealth_rec),
+        &stealth_mat,
+        2,
+        None
+    )
+    .is_err());
+
+    // 3) Reed-Solomon standard: fresh vault passes, even 1-byte RS-repairable bitflip is rejected!
+    let mut rs_opts = fast_opts();
+    rs_opts.reed_solomon = true;
+    let mut rs_vault = Vec::new();
+    let (_, rs_mat) = encrypt_stream_with_threads_for_verify(
+        &mut Cursor::new(&data),
+        &mut rs_vault,
+        &sample_metadata(),
+        b"VerifyRs!1",
+        &rs_opts,
+        2,
+        |_| {},
+        None,
+    )
+    .unwrap();
+    verify_encrypted_vault_reader(&mut Cursor::new(&rs_vault), &rs_mat, 2, None).unwrap();
+    let mut rs_flipped = rs_vault.clone();
+    let mid = rs_flipped.len() / 2;
+    rs_flipped[mid] ^= 0x01;
+    assert!(
+        verify_encrypted_vault_reader(&mut Cursor::new(&rs_flipped), &rs_mat, 2, None).is_err(),
+        "post-encryption verification must fail if RS had to repair corrupted bytes on a fresh write"
+    );
+
+    // 4) Hidden (standard + stealth + RS)
+    for (stealth, reed_solomon) in [(false, false), (true, false), (false, true)] {
+        let h_opts = HiddenEncryptOptions {
+            stealth,
+            reed_solomon,
+            kdf: KdfParams::fast_test(),
+            chunk_size: 16 * 1024,
+            container_size_bytes: 256 * 1024,
+            decoy_recovery_key: Some(rec.clone()),
+            decoy_keyfile_hash: Some(kf.clone()),
+            decoy_compressed: false,
+            hidden_keyfile_hash: None,
+            hidden_compressed: false,
+        };
+        let mut hv = Vec::new();
+        let (_, h_mat) = encrypt_hidden_stream_with_threads_for_verify(
+            &mut Cursor::new(b"outer-decoy-data".repeat(200)),
+            &mut Cursor::new(b"secret-hidden-data".repeat(200)),
+            &mut hv,
+            &sample_metadata(),
+            &sample_metadata(),
+            b"DecoyPw!1",
+            b"HiddenPw!2",
+            &h_opts,
+            2,
+            |_| {},
+            |_| {},
+            None,
+        )
+        .unwrap();
+        verify_encrypted_vault_reader(&mut Cursor::new(&hv), &h_mat, 2, None).unwrap();
+
+        // Corrupting the last byte (hidden mini-header / RS tail) must fail verification.
+        let mut hv_corrupt = hv.clone();
+        let tail = hv_corrupt.len() - 1;
+        hv_corrupt[tail] ^= 0xFF;
+        assert!(
+            verify_encrypted_vault_reader(&mut Cursor::new(&hv_corrupt), &h_mat, 2, None).is_err()
+        );
+    }
+}

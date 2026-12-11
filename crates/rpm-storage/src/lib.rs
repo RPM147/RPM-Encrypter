@@ -17,14 +17,14 @@ pub mod split;
 pub mod wiper;
 pub mod workflow;
 
-pub use atomic::{atomic_write, atomic_write_private};
+pub use atomic::{atomic_write, atomic_write_private, atomic_write_private_new};
 pub use config::{load_config_from, save_config_to, AppConfig, EncryptProfile, ThemeMode};
 pub use error::StorageError;
 pub use launch::{parse_gui_launch_args, GuiLaunchIntent, LaunchTab};
 pub use packager::UnpackLimits;
 pub use recovery_sheet::{
     render_recovery_sheet_html, suggested_recovery_sheet_filename, write_recovery_sheet_html,
-    RecoverySheetInfo,
+    write_recovery_sheet_html_new, RecoverySheetInfo,
 };
 pub use split::{
     check_encrypt_output_conflicts, check_recovery_targets_against_outputs, check_vault_integrity,
@@ -45,9 +45,12 @@ pub use workflow::{
     encrypt_hidden_sources_v5, encrypt_hidden_sources_v5_split,
     encrypt_hidden_sources_v5_split_with_threads,
     encrypt_hidden_sources_v5_split_with_threads_and_wipe_plan,
-    encrypt_hidden_sources_v5_with_threads, encrypt_hidden_sources_v5_with_threads_and_wipe_plan,
-    encrypt_sources_v5, encrypt_sources_v5_split, encrypt_sources_v5_split_with_threads,
-    encrypt_sources_v5_split_with_threads_and_wipe_plan, encrypt_sources_v5_with_threads,
-    encrypt_sources_v5_with_threads_and_wipe_plan, rekey_vault_v5, repair_vault_v5,
-    repair_vault_v5_with_threads, unique_path, DecryptSummary,
+    encrypt_hidden_sources_v5_split_with_threads_for_wipe, encrypt_hidden_sources_v5_with_threads,
+    encrypt_hidden_sources_v5_with_threads_and_wipe_plan,
+    encrypt_hidden_sources_v5_with_threads_for_wipe, encrypt_sources_v5, encrypt_sources_v5_split,
+    encrypt_sources_v5_split_with_threads, encrypt_sources_v5_split_with_threads_and_wipe_plan,
+    encrypt_sources_v5_split_with_threads_for_wipe, encrypt_sources_v5_with_threads,
+    encrypt_sources_v5_with_threads_and_wipe_plan, encrypt_sources_v5_with_threads_for_wipe,
+    rekey_vault_v5, repair_vault_v5, repair_vault_v5_with_threads, unique_path,
+    verify_encrypted_vault_for_wipe, DecryptSummary,
 };

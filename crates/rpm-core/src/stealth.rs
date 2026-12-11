@@ -92,7 +92,7 @@ pub(crate) fn write_header(
     password: &[u8],
     opts: &EncryptOptions,
     dek: &SecretKey,
-) -> Result<crate::vault::OuterHeaderContext, CryptoError> {
+) -> Result<(crate::vault::OuterHeaderContext, SecretKey), CryptoError> {
     let mut salt = [0; SALT_SIZE];
     loop {
         OsRng.fill_bytes(&mut salt);
@@ -149,7 +149,10 @@ pub(crate) fn write_header(
     }
     writer.write_all(&nonce)?;
     writer.write_all(&meta)?;
-    Ok((id_string(&id), ctx, opts.container_size_bytes.map(|_| salt)))
+    Ok((
+        (id_string(&id), ctx, opts.container_size_bytes.map(|_| salt)),
+        kek,
+    ))
 }
 
 pub(crate) fn unlock<R: Read + Seek>(
@@ -323,4 +326,164 @@ pub(crate) fn unlock<R: Read + Seek>(
         ctx,
         payload_offset: META_OFFSET + meta_len as u64,
     })
+}
+
+/// Verify and unlock a Stealth outer header directly from disk using a cached KEK
+/// (skipping Argon2id re-derivation) for post-encryption pre-wipe verification.
+pub(crate) fn unlock_with_kek<R: Read + Seek>(
+    reader: &mut R,
+    outer_kek: &SecretKey,
+    expected_dek: &SecretKey,
+    has_keyfile: bool,
+    recovery_key: Option<&SecretKey>,
+    cancel: Option<&AtomicBool>,
+) -> Result<(UnlockedVault, [u8; SALT_SIZE], u64), CryptoError> {
+    if crate::vault::is_cancelled(cancel) {
+        return Err(CryptoError::Cancelled);
+    }
+    let size = reader.seek(SeekFrom::End(0))?;
+    if size < META_OFFSET {
+        return Err(CryptoError::AuthenticationFailed);
+    }
+    reader.seek(SeekFrom::Start(0))?;
+    let mut salt = [0u8; SALT_SIZE];
+    reader.read_exact(&mut salt).map_err(|e| {
+        if crate::vault::is_cancelled(cancel) {
+            CryptoError::Cancelled
+        } else {
+            map_eof(e)
+        }
+    })?;
+
+    let mut pw_wire = [0u8; SLOT_SIZE];
+    reader.read_exact(&mut pw_wire).map_err(|e| {
+        if crate::vault::is_cancelled(cancel) {
+            CryptoError::Cancelled
+        } else {
+            map_eof(e)
+        }
+    })?;
+    let mut rec_wire = [0u8; SLOT_SIZE];
+    reader.read_exact(&mut rec_wire).map_err(|e| {
+        if crate::vault::is_cancelled(cancel) {
+            CryptoError::Cancelled
+        } else {
+            map_eof(e)
+        }
+    })?;
+
+    let pw_cipher = Aes256Gcm::new(outer_kek.as_bytes().into());
+    let plain = Zeroizing::new(
+        pw_cipher
+            .decrypt(
+                Nonce::from_slice(&pw_wire[..AES_NONCE_SIZE]),
+                Payload {
+                    msg: &pw_wire[AES_NONCE_SIZE..],
+                    aad: &[PASSWORD_DOMAIN, &salt].concat(),
+                },
+            )
+            .map_err(|_| CryptoError::AuthenticationFailed)?,
+    );
+
+    if let Some(entropy) = recovery_key {
+        let rec_kek = derive_stealth_recovery_kek(entropy, &salt)?;
+        let rec_cipher = Aes256Gcm::new(rec_kek.as_bytes().into());
+        let rec_plain = Zeroizing::new(
+            rec_cipher
+                .decrypt(
+                    Nonce::from_slice(&rec_wire[..AES_NONCE_SIZE]),
+                    Payload {
+                        msg: &rec_wire[AES_NONCE_SIZE..],
+                        aad: &[RECOVERY_DOMAIN, &salt].concat(),
+                    },
+                )
+                .map_err(|_| CryptoError::AuthenticationFailed)?,
+        );
+        if !crate::hidden::ct_bytes_eq(&plain, &rec_plain) {
+            return Err(CryptoError::AuthenticationFailed);
+        }
+    }
+
+    let flags = plain[5];
+    let chunk_size = u32::from_be_bytes(plain[8..12].try_into().unwrap());
+    let container = u64::from_be_bytes(plain[12..20].try_into().unwrap());
+    let meta_len = u32::from_be_bytes(plain[28..32].try_into().unwrap()) as usize;
+    let padded = flags & PADDED != 0;
+    if (flags & FLAG_HAS_KEYFILE != 0) != has_keyfile
+        || (flags & FLAG_HAS_RECOVERY != 0) != recovery_key.is_some()
+        || &plain[..4] != b"RPMS"
+        || plain[4] != VAULT_VERSION
+        || plain[6..8] != [0; 2]
+        || flags & !(ALL_KNOWN_FLAGS | PADDED) != 0
+        || !(MIN_CHUNK_SIZE..=MAX_CHUNK_SIZE).contains(&chunk_size)
+        || plain[20..28] != META_OFFSET.to_be_bytes()
+        || !(AES_TAG_SIZE + AES_NONCE_SIZE..=MAX_HEADER_SIZE).contains(&meta_len)
+        || META_OFFSET + meta_len as u64 + 5 + AES_TAG_SIZE as u64 > size
+        || (padded
+            && (container != size
+                || !(MIN_CONTAINER_SIZE..=MAX_CONTAINER_SIZE).contains(&container)))
+        || (!padded && container != 0)
+    {
+        return Err(CryptoError::AuthenticationFailed);
+    }
+
+    let dek = SecretKey::from_slice(&plain[32..64]).ok_or(CryptoError::AuthenticationFailed)?;
+    if !crate::hidden::ct_bytes_eq(dek.as_bytes(), expected_dek.as_bytes()) {
+        return Err(CryptoError::AuthenticationFailed);
+    }
+    let id = &plain[64..80];
+    let ctx = context(&salt, id, chunk_size, flags, container);
+    reader.seek(SeekFrom::Start(META_OFFSET))?;
+    let mut meta = vec![0u8; meta_len];
+    reader.read_exact(&mut meta).map_err(|e| {
+        if crate::vault::is_cancelled(cancel) {
+            CryptoError::Cancelled
+        } else {
+            map_eof(e)
+        }
+    })?;
+    if crate::vault::is_cancelled(cancel) {
+        return Err(CryptoError::Cancelled);
+    }
+    let decrypted = Zeroizing::new(
+        Aes256Gcm::new(dek.as_bytes().into())
+            .decrypt(
+                Nonce::from_slice(&meta[..AES_NONCE_SIZE]),
+                Payload {
+                    msg: &meta[AES_NONCE_SIZE..],
+                    aad: &ctx,
+                },
+            )
+            .map_err(|_| CryptoError::AuthenticationFailed)?,
+    );
+    let metadata =
+        serde_json::from_slice(&decrypted).map_err(|_| CryptoError::AuthenticationFailed)?;
+    let info = VaultInfo {
+        version: VAULT_VERSION,
+        vault_id: id_string(id),
+        cipher: CHUNKED_CIPHER_NAME.into(),
+        chunk_size,
+        has_keyfile: flags & FLAG_HAS_KEYFILE != 0,
+        has_recovery: flags & FLAG_HAS_RECOVERY != 0,
+        compressed: flags & FLAG_COMPRESSED != 0,
+        argon_memory_kib: STEALTH_KDF_PARAMS.memory_kib,
+        argon_iterations: STEALTH_KDF_PARAMS.iterations,
+        argon_parallelism: STEALTH_KDF_PARAMS.parallelism,
+        is_hidden_compartment: false,
+        has_reed_solomon: false,
+        rs_repaired_bytes: 0,
+        is_stealth: true,
+        container_size: padded.then_some(container),
+        metadata,
+    };
+    Ok((
+        UnlockedVault::Stealth {
+            info,
+            dek,
+            ctx,
+            payload_offset: META_OFFSET + meta_len as u64,
+        },
+        salt,
+        size,
+    ))
 }

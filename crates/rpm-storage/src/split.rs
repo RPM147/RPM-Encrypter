@@ -864,11 +864,16 @@ impl SplitVolumeReader {
             self.active_file = Some(reader);
             self.active_file_pos = offset_in_part;
         } else if self.active_file_pos != offset_in_part {
-            let reader = self.active_file.as_mut().expect("active file present");
+            let reader = self
+                .active_file
+                .as_mut()
+                .ok_or_else(|| io::Error::other("split volume reader missing active part file"))?;
             reader.seek(SeekFrom::Start(offset_in_part))?;
             self.active_file_pos = offset_in_part;
         }
-        Ok(self.active_file.as_mut().expect("active file present"))
+        self.active_file
+            .as_mut()
+            .ok_or_else(|| io::Error::other("split volume reader missing active part file"))
     }
 }
 
@@ -1281,7 +1286,10 @@ impl Write for SplitVolumeWriter {
         }
         let remaining_in_part = self.part_size_bytes - self.written_in_current;
         let chunk = (buf.len() as u64).min(remaining_in_part) as usize;
-        let writer = self.current_writer.as_mut().expect("active part writer");
+        let writer = self
+            .current_writer
+            .as_mut()
+            .ok_or_else(|| io::Error::other("split volume writer missing active part handle"))?;
         let n = writer.write(&buf[..chunk])?;
         self.written_in_current += n as u64;
         self.total_written += n as u64;

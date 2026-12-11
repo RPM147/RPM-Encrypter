@@ -6,7 +6,7 @@ use clap::CommandFactory;
 use rpm_cli::progress::{
     format_bytes, format_eta, format_progress_line, format_rate, CliProgressMeter,
 };
-use rpm_cli::{run_cli_args, run_cli_args_with_pre_wipe_hook, Cli};
+use rpm_cli::{run_cli_args, run_cli_args_with_hooks, run_cli_args_with_pre_wipe_hook, Cli};
 use rpm_core::KdfParams;
 
 #[test]
@@ -1830,4 +1830,361 @@ fn cli_finding2_and_3_blocks_recovery_inside_source_dirs_without_wipe_and_guards
     let hw_stderr = String::from_utf8(hw_err).unwrap();
     assert!(hw_stderr.contains("edited.txt"), "stderr: {hw_stderr}");
     assert!(hw_stderr.contains("late.txt"), "stderr: {hw_stderr}");
+}
+
+#[test]
+fn cli_recovery_files_refuse_overwrite_by_default_and_allow_force() {
+    let dir = tempfile::tempdir().unwrap();
+    let src = dir.path().join("doc.txt");
+    fs::write(&src, b"important data").unwrap();
+    let out_dir = dir.path().join("vaults");
+    fs::create_dir_all(&out_dir).unwrap();
+
+    let rec_txt = dir.path().join("existing-rec.txt");
+    let rec_html = dir.path().join("existing-sheet.html");
+    fs::write(&rec_txt, b"PREVIOUS VAULT RECOVERY PHRASE").unwrap();
+    fs::write(&rec_html, b"<html>PREVIOUS SHEET</html>").unwrap();
+
+    // 1) Refuses existing --recovery-out without --force and creates NO vault.
+    let mut err = Vec::new();
+    let code = run_cli_args(
+        [
+            "rpm-encrypter-cli",
+            "encrypt",
+            src.to_str().unwrap(),
+            "-o",
+            out_dir.to_str().unwrap(),
+            "--recovery-out",
+            rec_txt.to_str().unwrap(),
+            "--password-stdin",
+        ],
+        &mut Cursor::new(b"NoClobber!1\n".to_vec()),
+        &mut Vec::new(),
+        &mut err,
+        Some(KdfParams::fast_test()),
+    );
+    assert_ne!(code, 0);
+    assert!(String::from_utf8_lossy(&err).contains("--force"));
+    assert_eq!(
+        fs::read(&rec_txt).unwrap(),
+        b"PREVIOUS VAULT RECOVERY PHRASE"
+    );
+    assert_eq!(fs::read_dir(&out_dir).unwrap().count(), 0);
+
+    // 2) Refuses existing --recovery-sheet without --force and creates NO vault.
+    let mut err = Vec::new();
+    let code = run_cli_args(
+        [
+            "rpm-encrypter-cli",
+            "encrypt",
+            src.to_str().unwrap(),
+            "-o",
+            out_dir.to_str().unwrap(),
+            "--recovery-sheet",
+            rec_html.to_str().unwrap(),
+            "--password-stdin",
+        ],
+        &mut Cursor::new(b"NoClobber!1\n".to_vec()),
+        &mut Vec::new(),
+        &mut err,
+        Some(KdfParams::fast_test()),
+    );
+    assert_ne!(code, 0);
+    assert!(String::from_utf8_lossy(&err).contains("--force"));
+    assert_eq!(fs::read(&rec_html).unwrap(), b"<html>PREVIOUS SHEET</html>");
+    assert_eq!(fs::read_dir(&out_dir).unwrap().count(), 0);
+
+    // 3) Rejects non-directory parent path BEFORE creating any vault.
+    let not_a_dir = dir.path().join("regular_file");
+    fs::write(&not_a_dir, b"not a directory").unwrap();
+    let bad_rec = not_a_dir.join("rec.txt");
+    let mut err = Vec::new();
+    let code = run_cli_args(
+        [
+            "rpm-encrypter-cli",
+            "encrypt",
+            src.to_str().unwrap(),
+            "-o",
+            out_dir.to_str().unwrap(),
+            "--recovery-out",
+            bad_rec.to_str().unwrap(),
+            "--password-stdin",
+        ],
+        &mut Cursor::new(b"NoClobber!1\n".to_vec()),
+        &mut Vec::new(),
+        &mut err,
+        Some(KdfParams::fast_test()),
+    );
+    assert_ne!(code, 0);
+    assert_eq!(fs::read_dir(&out_dir).unwrap().count(), 0);
+
+    // 4) Succeeds when --force is explicitly passed.
+    let mut err = Vec::new();
+    let code = run_cli_args(
+        [
+            "rpm-encrypter-cli",
+            "encrypt",
+            src.to_str().unwrap(),
+            "-o",
+            out_dir.to_str().unwrap(),
+            "--recovery-out",
+            rec_txt.to_str().unwrap(),
+            "--recovery-sheet",
+            rec_html.to_str().unwrap(),
+            "--force",
+            "--password-stdin",
+        ],
+        &mut Cursor::new(b"ForceOk!1\n".to_vec()),
+        &mut Vec::new(),
+        &mut err,
+        Some(KdfParams::fast_test()),
+    );
+    assert_eq!(code, 0, "stderr: {}", String::from_utf8_lossy(&err));
+    let new_phrase = fs::read_to_string(&rec_txt).unwrap();
+    assert_eq!(new_phrase.split_whitespace().count(), 24);
+    assert!(fs::read_to_string(&rec_html)
+        .unwrap()
+        .contains("Emergency Recovery Sheet"));
+
+    // 5) Standalone `recovery-sheet -o` refuses overwrite without --force and succeeds with --force.
+    let mut err = Vec::new();
+    let code = run_cli_args(
+        [
+            "rpm-encrypter-cli",
+            "recovery-sheet",
+            "-o",
+            rec_html.to_str().unwrap(),
+            "--recovery-stdin",
+        ],
+        &mut Cursor::new(format!("{}\n", new_phrase.trim()).into_bytes()),
+        &mut Vec::new(),
+        &mut err,
+        Some(KdfParams::fast_test()),
+    );
+    assert_ne!(code, 0);
+    assert!(String::from_utf8_lossy(&err).contains("--force"));
+
+    let mut err = Vec::new();
+    let code = run_cli_args(
+        [
+            "rpm-encrypter-cli",
+            "recovery-sheet",
+            "-o",
+            rec_html.to_str().unwrap(),
+            "--recovery-stdin",
+            "--force",
+        ],
+        &mut Cursor::new(format!("{}\n", new_phrase.trim()).into_bytes()),
+        &mut Vec::new(),
+        &mut err,
+        Some(KdfParams::fast_test()),
+    );
+    assert_eq!(code, 0, "stderr: {}", String::from_utf8_lossy(&err));
+}
+
+#[test]
+fn cli_post_encrypt_recovery_write_failure_prints_phrase_and_skips_wipe() {
+    let dir = tempfile::tempdir().unwrap();
+    let src = dir.path().join("keep_me.txt");
+    fs::write(&src, b"precious plaintext").unwrap();
+    let out_dir = dir.path().join("vaults");
+    fs::create_dir_all(&out_dir).unwrap();
+
+    let rec_txt = dir.path().join("rec.txt");
+    let rec_sheet = dir.path().join("sheet.html");
+    let race_sheet = rec_sheet.clone();
+
+    // Simulate a TOCTOU conflict appearing at --recovery-sheet AFTER encryption commits.
+    let mut stdout = Vec::new();
+    let mut stderr = Vec::new();
+    let code = run_cli_args_with_hooks(
+        [
+            "rpm-encrypter-cli",
+            "encrypt",
+            src.to_str().unwrap(),
+            "-o",
+            out_dir.to_str().unwrap(),
+            "--wipe",
+            "--recovery-out",
+            rec_txt.to_str().unwrap(),
+            "--recovery-sheet",
+            rec_sheet.to_str().unwrap(),
+            "--password-stdin",
+        ],
+        &mut Cursor::new(b"PhraseSafe!1\n".to_vec()),
+        &mut stdout,
+        &mut stderr,
+        Some(KdfParams::fast_test()),
+        false,
+        Some(move || {
+            fs::write(&race_sheet, b"CONCURRENT FILE").unwrap();
+        }),
+        None::<fn()>,
+    );
+    assert_ne!(code, 0);
+    // Source file MUST NOT be wiped when recovery output fails.
+    assert_eq!(fs::read(&src).unwrap(), b"precious plaintext");
+    // Concurrent file at rec_sheet MUST NOT be clobbered.
+    assert_eq!(fs::read(&rec_sheet).unwrap(), b"CONCURRENT FILE");
+    // rec_txt DID succeed and stdout MUST report both rec_txt AND the 24-word fallback phrase!
+    assert!(rec_txt.is_file());
+    let rec_phrase = fs::read_to_string(&rec_txt).unwrap();
+    let stdout_str = String::from_utf8(stdout).unwrap();
+    assert!(
+        stdout_str.contains(rec_phrase.trim()),
+        "recovery phrase missing from stdout fallback:\n{stdout_str}"
+    );
+    assert!(
+        stdout_str.contains(&rec_txt.display().to_string()),
+        "succeeded --recovery-out path should still be reported:\n{stdout_str}"
+    );
+    // Verify the printed phrase actually decrypts the created vault!
+    let vault_path = out_dir.join("keep_me.txt.vault");
+    let dec_dir = dir.path().join("restored");
+    fs::create_dir_all(&dec_dir).unwrap();
+    let mut dec_err = Vec::new();
+    let dec_code = run_cli_args(
+        [
+            "rpm-encrypter-cli",
+            "decrypt",
+            vault_path.to_str().unwrap(),
+            "-o",
+            dec_dir.to_str().unwrap(),
+            "--recovery-stdin",
+        ],
+        &mut Cursor::new(format!("{}\n", rec_phrase.trim()).into_bytes()),
+        &mut Vec::new(),
+        &mut dec_err,
+        Some(KdfParams::fast_test()),
+    );
+    assert_eq!(dec_code, 0, "stderr: {}", String::from_utf8_lossy(&dec_err));
+    assert_eq!(
+        fs::read(dec_dir.join("keep_me.txt")).unwrap(),
+        b"precious plaintext"
+    );
+}
+
+#[test]
+fn cli_wipe_aborts_if_post_encryption_vault_verification_fails() {
+    // 1) Single vault corrupted right before wipe -> source preserved.
+    let dir = tempfile::tempdir().unwrap();
+    let src = dir.path().join("secret.txt");
+    fs::write(&src, b"must survive bad disk write").unwrap();
+    let out_dir = dir.path().join("vaults");
+    fs::create_dir_all(&out_dir).unwrap();
+    let vault_path = out_dir.join("secret.txt.vault");
+    let vault_corrupt = vault_path.clone();
+
+    let mut err = Vec::new();
+    let code = run_cli_args_with_pre_wipe_hook(
+        [
+            "rpm-encrypter-cli",
+            "encrypt",
+            src.to_str().unwrap(),
+            "-o",
+            out_dir.to_str().unwrap(),
+            "--wipe",
+            "--password-stdin",
+        ],
+        &mut Cursor::new(b"VerifyWipe!1\n".to_vec()),
+        &mut Vec::new(),
+        &mut err,
+        Some(KdfParams::fast_test()),
+        false,
+        Some(move || {
+            let mut bytes = fs::read(&vault_corrupt).unwrap();
+            let last = bytes.len() - 1;
+            bytes[last] ^= 0xFF;
+            fs::write(&vault_corrupt, bytes).unwrap();
+        }),
+    );
+    assert_ne!(code, 0);
+    let err_str = String::from_utf8_lossy(&err);
+    assert!(
+        err_str.contains("aborting --wipe"),
+        "expected aborting --wipe message, got: {err_str}"
+    );
+    assert_eq!(
+        fs::read(&src).unwrap(),
+        b"must survive bad disk write",
+        "source file MUST be preserved when vault verification fails"
+    );
+
+    // 2) Hidden vault trailing mini-header corrupted right before wipe -> both compartments preserved.
+    let decoy = dir.path().join("decoy.txt");
+    let hidden = dir.path().join("hidden.txt");
+    fs::write(&decoy, b"decoy-intact").unwrap();
+    fs::write(&hidden, b"hidden-intact").unwrap();
+    let h_out = dir.path().join("hidden_vaults");
+    fs::create_dir_all(&h_out).unwrap();
+    let h_vault = h_out.join("decoy.txt.vault");
+    let h_corrupt = h_vault.clone();
+
+    let mut h_err = Vec::new();
+    let h_code = run_cli_args_with_pre_wipe_hook(
+        [
+            "rpm-encrypter-cli",
+            "encrypt",
+            decoy.to_str().unwrap(),
+            "--hidden",
+            hidden.to_str().unwrap(),
+            "--container-mb",
+            "1",
+            "-o",
+            h_out.to_str().unwrap(),
+            "--wipe",
+            "--password-stdin",
+        ],
+        &mut Cursor::new(b"DecoyVerify!1\nHiddenVerify!2\n".to_vec()),
+        &mut Vec::new(),
+        &mut h_err,
+        Some(KdfParams::fast_test()),
+        false,
+        Some(move || {
+            let mut bytes = fs::read(&h_corrupt).unwrap();
+            let last = bytes.len() - 1;
+            bytes[last] ^= 0x01;
+            fs::write(&h_corrupt, bytes).unwrap();
+        }),
+    );
+    assert_ne!(h_code, 0);
+    assert_eq!(fs::read(&decoy).unwrap(), b"decoy-intact");
+    assert_eq!(fs::read(&hidden).unwrap(), b"hidden-intact");
+
+    // 3) Split vault missing/corrupted part right before wipe -> source preserved.
+    let split_src = dir.path().join("big.bin");
+    fs::write(&split_src, vec![0x5Au8; 1_600_000]).unwrap();
+    let s_out = dir.path().join("split_vaults");
+    fs::create_dir_all(&s_out).unwrap();
+    let part2 = s_out.join("big.bin.vault.002");
+    let part2_rm = part2.clone();
+
+    let mut s_err = Vec::new();
+    let s_code = run_cli_args_with_pre_wipe_hook(
+        [
+            "rpm-encrypter-cli",
+            "encrypt",
+            split_src.to_str().unwrap(),
+            "--no-compress",
+            "--split-mb",
+            "1",
+            "-o",
+            s_out.to_str().unwrap(),
+            "--wipe",
+            "--password-stdin",
+        ],
+        &mut Cursor::new(b"SplitVerify!1\n".to_vec()),
+        &mut Vec::new(),
+        &mut s_err,
+        Some(KdfParams::fast_test()),
+        false,
+        Some(move || {
+            fs::remove_file(&part2_rm).unwrap();
+        }),
+    );
+    assert_ne!(s_code, 0);
+    assert!(
+        split_src.is_file(),
+        "split source MUST be preserved when part 2 disappears"
+    );
 }

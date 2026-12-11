@@ -244,13 +244,13 @@ pub fn unwrap_dek(kek: &SecretKey, slot: &KeySlot, aad: &[u8]) -> Result<SecretK
     SecretKey::from_slice(&plain).ok_or(CryptoError::AuthenticationFailed)
 }
 
-pub fn build_password_slot_and_kdf(
+pub(crate) fn build_password_slot_kdf_and_kek(
     dek: &SecretKey,
     password: &[u8],
     kdf: &KdfParams,
     keyfile_hash: Option<&SecretKey>,
     payload_ctx: &[u8; 32],
-) -> Result<(HeaderKdf, KeySlot), CryptoError> {
+) -> Result<(HeaderKdf, KeySlot, SecretKey), CryptoError> {
     let mut salt = Zeroizing::new([0u8; SALT_SIZE]);
     OsRng.fill_bytes(salt.as_mut());
     let kek = derive_kek(password, &salt, kdf, keyfile_hash)?;
@@ -263,6 +263,18 @@ pub fn build_password_slot_and_kdf(
         iterations: kdf.iterations,
         parallelism: kdf.parallelism,
     };
+    Ok((hdr_kdf, slot, kek))
+}
+
+pub fn build_password_slot_and_kdf(
+    dek: &SecretKey,
+    password: &[u8],
+    kdf: &KdfParams,
+    keyfile_hash: Option<&SecretKey>,
+    payload_ctx: &[u8; 32],
+) -> Result<(HeaderKdf, KeySlot), CryptoError> {
+    let (hdr_kdf, slot, _kek) =
+        build_password_slot_kdf_and_kek(dek, password, kdf, keyfile_hash, payload_ctx)?;
     Ok((hdr_kdf, slot))
 }
 

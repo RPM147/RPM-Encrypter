@@ -8,8 +8,9 @@ use eframe::egui;
 use rpm_core::{entropy_to_mnemonic, generate_recovery_entropy};
 use rpm_storage::config::{normalize_profile_name_key, AppLanguage};
 use rpm_storage::{
-    check_compartment_sources, check_wipe_targets, suggested_recovery_sheet_filename,
-    write_recovery_sheet_html, RecoverySheetInfo, StorageError, MAX_SPLIT_PARTS,
+    check_compartment_sources, check_wipe_targets, path_is_within_dir,
+    suggested_recovery_sheet_filename, write_recovery_sheet_html, RecoverySheetInfo, StorageError,
+    MAX_SPLIT_PARTS,
 };
 use zeroize::Zeroizing;
 
@@ -22,6 +23,40 @@ use crate::state::{
     ContainerSizePreset, RecoveryPrompt, SplitSizeError, SplitSizePreset, Tab, WorkerUpdate,
 };
 use crate::{theme, worker};
+
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub(crate) enum RecoverySheetPathConflict {
+    InsideSourceWillBeWiped,
+    InsideSource,
+    OverwritesKeyfile,
+}
+
+/// Prevent saving the HTML recovery sheet over a keyfile or inside a source directory
+/// (which would pack it into the vault and, when `secure_wipe` is enabled, wipe it from disk).
+pub(crate) fn check_recovery_sheet_save_path(
+    sheet_path: &Path,
+    sources: &[PathBuf],
+    hidden_sources: &[PathBuf],
+    keyfile: Option<&Path>,
+    hidden_keyfile: Option<&Path>,
+    secure_wipe: bool,
+) -> Result<(), RecoverySheetPathConflict> {
+    for kf in keyfile.into_iter().chain(hidden_keyfile) {
+        if path_is_within_dir(sheet_path, kf) {
+            return Err(RecoverySheetPathConflict::OverwritesKeyfile);
+        }
+    }
+    for src in sources.iter().chain(hidden_sources) {
+        if path_is_within_dir(sheet_path, src) {
+            return Err(if secure_wipe {
+                RecoverySheetPathConflict::InsideSourceWillBeWiped
+            } else {
+                RecoverySheetPathConflict::InsideSource
+            });
+        }
+    }
+    Ok(())
+}
 
 fn container_size_error_msg(err: ContainerSizeError, s: &'static Strings) -> &'static str {
     match err {
@@ -1030,19 +1065,49 @@ pub fn ui(
             .set_file_name(&default_name)
             .save_file()
         {
-            let info = RecoverySheetInfo {
-                phrase: phrase.as_str(),
-                vault_label: Some(&vault_label),
-                created_at_utc: None,
-                has_keyfile: state.encrypt.keyfile.is_some(),
-                language: state.config.language,
+            let hidden_srcs: &[PathBuf] = if state.encrypt.enable_hidden {
+                &state.encrypt.hidden_sources
+            } else {
+                &[]
             };
-            match write_recovery_sheet_html(&path, &info) {
-                Ok(()) => state.set_status(
-                    format!("{}: {}", s.status_rec_sheet_saved, path.display()),
-                    false,
-                ),
-                Err(err) => state.set_status(format!("{}: {err}", s.err_rec_sheet_save), true),
+            let hidden_kf = if state.encrypt.enable_hidden {
+                state.encrypt.hidden_keyfile.as_deref()
+            } else {
+                None
+            };
+            if let Err(conflict) = check_recovery_sheet_save_path(
+                &path,
+                &state.encrypt.sources,
+                hidden_srcs,
+                state.encrypt.keyfile.as_deref(),
+                hidden_kf,
+                state.encrypt.secure_wipe,
+            ) {
+                let msg = match conflict {
+                    RecoverySheetPathConflict::InsideSourceWillBeWiped => {
+                        s.err_rec_sheet_in_source_wipe
+                    }
+                    RecoverySheetPathConflict::InsideSource => s.err_rec_sheet_in_source,
+                    RecoverySheetPathConflict::OverwritesKeyfile => {
+                        s.err_rec_sheet_conflicts_keyfile
+                    }
+                };
+                state.set_status(msg, true);
+            } else {
+                let info = RecoverySheetInfo {
+                    phrase: phrase.as_str(),
+                    vault_label: Some(&vault_label),
+                    created_at_utc: None,
+                    has_keyfile: state.encrypt.keyfile.is_some(),
+                    language: state.config.language,
+                };
+                match write_recovery_sheet_html(&path, &info) {
+                    Ok(()) => state.set_status(
+                        format!("{}: {}", s.status_rec_sheet_saved, path.display()),
+                        false,
+                    ),
+                    Err(err) => state.set_status(format!("{}: {err}", s.err_rec_sheet_save), true),
+                }
             }
         }
     }
@@ -1193,5 +1258,81 @@ pub fn ui(
                 }
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn recovery_sheet_save_path_rejects_sources_hidden_sources_and_keyfiles() {
+        let dir = tempfile::tempdir().unwrap();
+        let src_dir = dir.path().join("docs");
+        let hidden_dir = dir.path().join("secret_docs");
+        let safe_dir = dir.path().join("outside");
+        std::fs::create_dir_all(&src_dir).unwrap();
+        std::fs::create_dir_all(&hidden_dir).unwrap();
+        std::fs::create_dir_all(&safe_dir).unwrap();
+        let keyfile = dir.path().join("my.key");
+        let hidden_keyfile = dir.path().join("hidden.key");
+        std::fs::write(&keyfile, b"k1").unwrap();
+        std::fs::write(&hidden_keyfile, b"k2").unwrap();
+
+        assert_eq!(
+            check_recovery_sheet_save_path(
+                &src_dir.join("sheet.html"),
+                std::slice::from_ref(&src_dir),
+                std::slice::from_ref(&hidden_dir),
+                Some(&keyfile),
+                Some(&hidden_keyfile),
+                true,
+            ),
+            Err(RecoverySheetPathConflict::InsideSourceWillBeWiped)
+        );
+        assert_eq!(
+            check_recovery_sheet_save_path(
+                &hidden_dir.join("sub").join("sheet.html"),
+                std::slice::from_ref(&src_dir),
+                std::slice::from_ref(&hidden_dir),
+                Some(&keyfile),
+                Some(&hidden_keyfile),
+                false,
+            ),
+            Err(RecoverySheetPathConflict::InsideSource)
+        );
+        assert_eq!(
+            check_recovery_sheet_save_path(
+                &keyfile,
+                std::slice::from_ref(&src_dir),
+                std::slice::from_ref(&hidden_dir),
+                Some(&keyfile),
+                Some(&hidden_keyfile),
+                false,
+            ),
+            Err(RecoverySheetPathConflict::OverwritesKeyfile)
+        );
+        assert_eq!(
+            check_recovery_sheet_save_path(
+                &hidden_keyfile,
+                std::slice::from_ref(&src_dir),
+                std::slice::from_ref(&hidden_dir),
+                Some(&keyfile),
+                Some(&hidden_keyfile),
+                true,
+            ),
+            Err(RecoverySheetPathConflict::OverwritesKeyfile)
+        );
+        assert_eq!(
+            check_recovery_sheet_save_path(
+                &safe_dir.join("sheet.html"),
+                std::slice::from_ref(&src_dir),
+                std::slice::from_ref(&hidden_dir),
+                Some(&keyfile),
+                Some(&hidden_keyfile),
+                true,
+            ),
+            Ok(())
+        );
     }
 }

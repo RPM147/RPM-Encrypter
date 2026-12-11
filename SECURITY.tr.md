@@ -31,11 +31,14 @@ Saf Rust, Python/Dart çöp toplayıcısından kaynaklı dize kalıntılarını 
 
 - İşletim sistemi sayfa kilitleme sınırları (`RLIMIT_MEMLOCK` / çalışma kümesi kotaları) yük altında kilitlemenin kilitlenmemiş belleğe düşmesine yol açabilir.
 - Windows hazırda bekletme (`hiberfil.sys`), çökme dökümleri, GPU/OS metin çizim önbellekleri (`egui`) veya IME geçmişi uygulama kontrolü dışındaki geçici arayüz girdilerini tutabilir.
+- GUI parola ve kurtarma cümlesi tamponları `String` bellek yeniden tahsislerini (reallocation) en aza indirmek için ön-ayrılır (`256` bayt) ve her çizim karesinde `egui::TextEditState` geri alma (undo) geçmişi açıkça temizlenir; ancak 256 baytı aşan parolalar yine de standart ayırıcıda yeniden tahsis tetikleyebilir ve serbest bırakılan bellek sayfaları ile OS/GPU/IME önbellekleri uygulama kontrolü dışındadır.
 - RAM-içi önizleme (`İncele → Önizle`) girdileri yalnızca sıfırlanan bellek tamponlarına alır ve pencere kapatma, `Esc`, sekme değişimi veya kasa değişiminde tamponları/dokuları temizler; ancak işletim sistemi takas/hazırda bekletme alanı ve GPU sürücüsü doku tahsisleri uygulama kontrolü dışındadır.
 - Tehdit modeliniz uyku/hazırda bekletme sonrası fiziksel bellek adli incelemesini içeriyorsa işletim sistemi tam disk şifrelemesini açın ve hazırda bekletmeyi kapatın.
 
 ### Diğer sınırlar
 
+- **Anahtar Değiştirme (`rekey`) DEK'i veya kurtarma slotunu yenilemez.** `rekey` yalnızca mevcut Veri Şifreleme Anahtarını (DEK) yeni parola/keyfile ile yeniden sarar; DEK, şifreli veri parçaları ve 24 kelimelik kurtarma slotu değişmeden kalır. Saldırgan eski `.vault` dosyasının bir kopyasına ve eski parolaya (veya sızmış 24 kelimelik kurtarma cümlesine) sahipse, DEK'i çıkarıp yenilenmiş kasayı hâlâ çözebilir. Kimlik bilgisi sızıntısı sonrasında **kasayı çözüp yeni bir kasa olarak yeniden şifreleyin** (böylece yeni DEK ve yeni kurtarma cümlesi üretilir).
+- **Parolasız kontroller şifre bütünlüğünü (AEAD) doğrulamaz.** CLI `inspect --integrity-only` ve GUI **Yapısal Kontrol (Parolasız)** yalnızca dosya çerçevesini, Reed-Solomon paritesini ve SHA-256 özetini denetler — kimlik bilgisi olmadan AES-256-GCM kimlik doğrulama etiketlerini doğrulamaz.
 - **Kayıp kimlik bilgisi = kayıp veri.** Parolanızı, bağlı keyfile’ınızı veya 24 kelimelik kurtarma cümlenizi kaybederseniz kasa açılamaz.
 - **Çevrimdışı kaba kuvvet (brute-force).** `.vault` dosyanızın bir kopyasını elinde bulunduran herkes Argon2id ayarlarınızın hızıyla sınırlı olacak şekilde çevrimdışı parola denemesi yapabilir. Güçlü bir parola seçin (veya yüksek entropili bir keyfile bağlayın).
 - **v4 geriye dönük uyumluluğu yok.** Vault Format v5, eski Python v4 arşivlerinin yerini bilinçli olarak almıştır (eski v4 kod tabanı önceki Git geçmişinde korunmaktadır).

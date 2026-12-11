@@ -233,7 +233,7 @@ pub fn format_integrity_report_with_split(
                 extra.push_str(&format!("\nBölünmüş Parça    : {parts}"));
             }
             format!(
-                "BÜTÜNLÜK KONTROLÜ\nDosya Boyutu      : {} bayt\nSürüm             : v{}\nAEAD Blok Sayısı  : {}\nAnahtar Dosyası   : {kf}\nKurtarma Slotu    : {rec}\nReed-Solomon      : {rs}{extra}\n\n{}",
+                "YAPISAL BÜTÜNLÜK KONTROLÜ (Parolasız — AEAD bütünlüğü doğrulanmadı)\nDosya Boyutu      : {} bayt\nSürüm             : v{}\nAEAD Blok Sayısı  : {}\nAnahtar Dosyası   : {kf}\nKurtarma Slotu    : {rec}\nReed-Solomon      : {rs}{extra}\n\n{}",
                 rep.file_size, rep.version, rep.chunk_count, rep.message
             )
         }
@@ -247,7 +247,7 @@ pub fn format_integrity_report_with_split(
                 extra.push_str(&format!("\nSplit Parts      : {parts}"));
             }
             format!(
-                "INTEGRITY CHECK\nFile Size        : {} bytes\nVersion          : v{}\nChunks           : {}\nKeyfile Slot     : {kf}\nRecovery Slot    : {rec}\nReed-Solomon     : {rs}{extra}\n\n{}",
+                "STRUCTURAL INTEGRITY CHECK (Passwordless — AEAD ciphertext not authenticated)\nFile Size        : {} bytes\nVersion          : v{}\nChunks           : {}\nKeyfile Slot     : {kf}\nRecovery Slot    : {rec}\nReed-Solomon     : {rs}{extra}\n\n{}",
                 rep.file_size, rep.version, rep.chunk_count, rep.message
             )
         }

@@ -632,7 +632,7 @@ pub fn decrypt_stream_with_threads(
         header.container_size,
         hdr_len,
         &dek,
-        header.payload_context(),
+        header.payload_context()?,
         false,
         threads,
         progress_cb,
@@ -677,7 +677,7 @@ pub fn decrypt_chunks_with_key_at(
         header.container_size,
         hdr_bytes_read,
         dek,
-        header.payload_context(),
+        header.payload_context()?,
         false,
         0,
         progress_cb,
@@ -1135,7 +1135,7 @@ pub(crate) fn scan_structure(
                             true,
                             hdr.version,
                             format!(
-                                "Structure valid (v{}, {}, {} KiB chunk, {chunks} chunk(s){container_note})",
+                                "Structure valid (passwordless — AEAD ciphertext NOT authenticated; v{}, {}, {} KiB chunk, {chunks} chunk(s){container_note})",
                                 hdr.version,
                                 hdr.cipher,
                                 hdr.chunk_size / 1024
@@ -1234,7 +1234,7 @@ pub fn rekey_stream_with_policy(
 
     let kdf = opts.new_kdf.unwrap_or_else(|| header.kdf_params());
     kdf.validate()?;
-    let payload_ctx = header.payload_context();
+    let payload_ctx = header.payload_context()?;
     let (hdr_kdf, new_slot, _kek) = build_password_slot_kdf_and_kek(
         &dek,
         opts.new_password,

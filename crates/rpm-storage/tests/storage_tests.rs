@@ -1728,3 +1728,89 @@ fn failed_decrypt_cleans_up_staging_and_all_newly_created_intermediate_directori
         "no leftover staging or intermediate entries should remain under existing_parent"
     );
 }
+
+#[test]
+fn faz3_mtime_preservation_and_concurrent_unique_noreplace_decrypt() {
+    use std::time::{Duration, UNIX_EPOCH};
+
+    let dir = tempfile::tempdir().unwrap();
+    let src = dir.path().join("dated.txt");
+    fs::write(&src, b"preserve-my-timestamp").unwrap();
+    let expected_secs: u64 = 1_592_222_400; // 2020-06-15T12:00:00Z
+    let target_time = UNIX_EPOCH + Duration::from_secs(expected_secs);
+    fs::File::options()
+        .write(true)
+        .open(&src)
+        .unwrap()
+        .set_modified(target_time)
+        .unwrap();
+
+    let vault = dir.path().join("dated.vault");
+    let cancel = Arc::new(AtomicBool::new(false));
+    encrypt_sources_v5(
+        std::slice::from_ref(&src),
+        &vault,
+        b"Timestamp!2026",
+        &EncryptOptions {
+            kdf: KdfParams::fast_test(),
+            compressed: false,
+            ..Default::default()
+        },
+        Arc::new(|_, _| {}),
+        Arc::clone(&cancel),
+        |_| {},
+    )
+    .unwrap();
+
+    // 1. Concurrent decryptions into the same output directory must never clobber one another
+    //    thanks to `rename_unique_noreplace` (#17), and every restored copy preserves `mtime` (#20.9).
+    let out_dir = dir.path().join("concurrent_out");
+    fs::create_dir_all(&out_dir).unwrap();
+
+    let handles: Vec<_> = (0..4)
+        .map(|_| {
+            let v = vault.clone();
+            let o = out_dir.clone();
+            std::thread::spawn(move || {
+                decrypt_vault_v5(
+                    &v,
+                    &o,
+                    Auth::Password {
+                        password: b"Timestamp!2026",
+                        keyfile_hash: None,
+                    },
+                    Arc::new(|_, _| {}),
+                    Arc::new(AtomicBool::new(false)),
+                )
+                .unwrap()
+                .output_path
+            })
+        })
+        .collect();
+
+    let mut paths: Vec<std::path::PathBuf> =
+        handles.into_iter().map(|h| h.join().unwrap()).collect();
+    paths.sort();
+    paths.dedup();
+    assert_eq!(
+        paths.len(),
+        4,
+        "4 concurrent decrypts must produce 4 distinct non-clobbering files: {paths:?}"
+    );
+    for restored in &paths {
+        assert_eq!(fs::read(restored).unwrap(), b"preserve-my-timestamp");
+        let got_secs = fs::metadata(restored)
+            .unwrap()
+            .modified()
+            .unwrap()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_secs();
+        assert_eq!(
+            got_secs,
+            expected_secs,
+            "restored mtime mismatch on {}",
+            restored.display()
+        );
+    }
+}

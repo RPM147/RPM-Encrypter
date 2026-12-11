@@ -13,8 +13,9 @@ use rand::Rng;
 use rpm_core::constants::{MAX_CONTAINER_SIZE, MIN_CONTAINER_SIZE};
 use rpm_core::{CryptoError, FileManifestEntry, KdfParams, SecretKey};
 use rpm_storage::config::{
-    default_config_path, load_config_from, normalize_profile_name_key, save_config_to, AppConfig,
-    AppLanguage, EncryptProfile, ThemeMode, MAX_ENCRYPT_PROFILES, MAX_IDLE_CLEAR_MINUTES,
+    default_config_path, load_config_with_status, normalize_profile_name_key, save_config_to,
+    AppConfig, AppLanguage, EncryptProfile, ThemeMode, MAX_ENCRYPT_PROFILES,
+    MAX_IDLE_CLEAR_MINUTES,
 };
 use rpm_storage::shell_integration::{self, ShellIntegrationStatus};
 use rpm_storage::{
@@ -286,8 +287,58 @@ impl BuiltinEncryptPreset {
     }
 }
 
-pub const ARGON_ITERATIONS_RANGE: RangeInclusive<u32> = 1..=10;
+pub const ARGON_ITERATIONS_RANGE: RangeInclusive<u32> = 2..=10;
 pub const ARGON_PARALLELISM_RANGE: RangeInclusive<u32> = 1..=16;
+
+/// Pre-allocated capacity for password/recovery buffers to minimize heap reallocations
+/// that could leave transient plaintext copies in freed allocator slabs (#20.13).
+pub const SECRET_STRING_CAPACITY: usize = 256;
+
+fn new_secret_string() -> String {
+    String::with_capacity(SECRET_STRING_CAPACITY)
+}
+
+fn scrub_secret_string(buf: &mut String) {
+    buf.zeroize();
+    if buf.capacity() < SECRET_STRING_CAPACITY {
+        *buf = new_secret_string();
+    }
+}
+
+/// SHA-256 keyed cache for `zxcvbn` password strength evaluation so idle/progress repaints
+/// never re-run `zxcvbn` on unchanged passwords and never retain plaintext (#20.1).
+#[derive(Default)]
+pub struct PasswordStrengthCache {
+    cached: Option<([u8; 32], usize, zxcvbn::Score)>,
+}
+
+impl PasswordStrengthCache {
+    pub fn score(&mut self, password: &str) -> Option<zxcvbn::Score> {
+        if password.is_empty() {
+            self.cached = None;
+            return None;
+        }
+        let digest = *secret_digest(password);
+        let len = password.len();
+        if let Some((prev_digest, prev_len, prev_score)) = self.cached {
+            if prev_digest == digest && prev_len == len {
+                return Some(prev_score);
+            }
+        }
+        let score = zxcvbn::zxcvbn(password, &[]).score();
+        self.cached = Some((digest, len, score));
+        Some(score)
+    }
+
+    pub fn is_weak(&mut self, password: &str) -> bool {
+        self.score(password)
+            .is_some_and(|score| score < zxcvbn::Score::Two)
+    }
+
+    pub fn clear(&mut self) {
+        self.cached = None;
+    }
+}
 pub const PIPELINE_THREADS_PRESETS: [u16; 8] = [0, 1, 2, 4, 8, 16, 32, 64];
 
 pub const PWGEN_UPPERCASE: &[u8] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZ";
@@ -540,6 +591,8 @@ pub struct EncryptFields {
     pub password: String,
     pub confirm_password: String,
     pub show_password: bool,
+    pub allow_weak_password: bool,
+    pub pw_strength_cache: PasswordStrengthCache,
     pub compress: bool,
     pub secure_wipe: bool,
     pub save_next_to_source: bool,
@@ -555,6 +608,7 @@ pub struct EncryptFields {
     pub hidden_password: String,
     pub hidden_confirm_password: String,
     pub show_hidden_password: bool,
+    pub hidden_pw_strength_cache: PasswordStrengthCache,
     pub hidden_compress: bool,
     pub profile_name_input: String,
     pub selected_profile_name: Option<String>,
@@ -870,6 +924,8 @@ pub struct RekeyFields {
     pub new_password: String,
     pub confirm_password: String,
     pub show_password: bool,
+    pub allow_weak_new_password: bool,
+    pub new_pw_strength_cache: PasswordStrengthCache,
 }
 
 impl Drop for RekeyFields {
@@ -888,6 +944,7 @@ pub struct PasswordGenFields {
     pub include_symbols: bool,
     pub exclude_ambiguous: bool,
     pub generated: String,
+    pub pw_strength_cache: PasswordStrengthCache,
 }
 
 impl Default for PasswordGenFields {
@@ -899,7 +956,8 @@ impl Default for PasswordGenFields {
             include_digits: true,
             include_symbols: true,
             exclude_ambiguous: true,
-            generated: String::new(),
+            generated: new_secret_string(),
+            pw_strength_cache: PasswordStrengthCache::default(),
         }
     }
 }
@@ -1010,17 +1068,33 @@ pub struct AppState {
 impl Default for AppState {
     fn default() -> Self {
         let cfg_path = default_config_path();
-        let config = cfg_path
-            .as_deref()
-            .map(load_config_from)
-            .unwrap_or_default();
-        let mut state = Self::from_config(config, cfg_path);
+        let mut state = match cfg_path {
+            Some(path) => Self::from_config_path(path),
+            None => Self::from_config(AppConfig::default(), None),
+        };
         state.shell_status = shell_integration::get_status();
         state
     }
 }
 
 impl AppState {
+    /// Load `config.json` from `config_path`, preserving corrupt files aside as
+    /// `config.json.corrupt-<timestamp>` and surfacing a visible warning in the status bar (#18).
+    pub fn from_config_path(config_path: PathBuf) -> Self {
+        let (config, corrupt_backup) = load_config_with_status(&config_path);
+        let mut state = Self::from_config(config, Some(config_path));
+        if let Some(backup) = corrupt_backup {
+            let msg = format!(
+                "{}: {}",
+                state.strings().warn_corrupt_config_backed_up,
+                backup.display()
+            );
+            state.push_log(msg.clone());
+            state.set_status(msg, true);
+        }
+        state
+    }
+
     /// Construct an `AppState` directly from an in-memory `AppConfig` and optional
     /// config path without reading host `%APPDATA%` preferences or querying the OS registry.
     pub fn from_config(mut config: AppConfig, config_path: Option<PathBuf>) -> Self {
@@ -1074,9 +1148,11 @@ impl AppState {
                 stealth: false,
                 sources: Vec::new(),
                 keyfile: None,
-                password: String::new(),
-                confirm_password: String::new(),
+                password: new_secret_string(),
+                confirm_password: new_secret_string(),
                 show_password: false,
+                allow_weak_password: false,
+                pw_strength_cache: PasswordStrengthCache::default(),
                 compress,
                 secure_wipe: false,
                 save_next_to_source: true,
@@ -1089,9 +1165,10 @@ impl AppState {
                 enable_hidden: false,
                 hidden_sources: Vec::new(),
                 hidden_keyfile: None,
-                hidden_password: String::new(),
-                hidden_confirm_password: String::new(),
+                hidden_password: new_secret_string(),
+                hidden_confirm_password: new_secret_string(),
                 show_hidden_password: false,
+                hidden_pw_strength_cache: PasswordStrengthCache::default(),
                 hidden_compress: compress,
                 profile_name_input: String::new(),
                 selected_profile_name: None,
@@ -1106,9 +1183,9 @@ impl AppState {
                 vaults: Vec::new(),
                 keyfile: None,
                 use_recovery: false,
-                password: String::new(),
+                password: new_secret_string(),
                 show_password: false,
-                recovery_phrase: String::new(),
+                recovery_phrase: new_secret_string(),
                 output_dir: String::new(),
             },
             inspect: InspectFields {
@@ -1118,9 +1195,9 @@ impl AppState {
                 vault_path: String::new(),
                 keyfile: None,
                 use_recovery: false,
-                password: String::new(),
+                password: new_secret_string(),
                 show_password: false,
-                recovery_phrase: String::new(),
+                recovery_phrase: new_secret_string(),
                 results: s.ins_default_results.into(),
                 manifest: Vec::new(),
                 manifest_vault: None,
@@ -1137,15 +1214,15 @@ impl AppState {
                 vault_a_path: String::new(),
                 keyfile_a: None,
                 use_recovery_a: false,
-                password_a: String::new(),
+                password_a: new_secret_string(),
                 show_password_a: false,
-                recovery_phrase_a: String::new(),
+                recovery_phrase_a: new_secret_string(),
                 vault_b_path: String::new(),
                 keyfile_b: None,
                 use_recovery_b: false,
-                password_b: String::new(),
+                password_b: new_secret_string(),
                 show_password_b: false,
-                recovery_phrase_b: String::new(),
+                recovery_phrase_b: new_secret_string(),
                 results: s.diff_default_results.into(),
             },
             split_join: SplitJoinFields::default(),
@@ -1154,10 +1231,12 @@ impl AppState {
                 current_keyfile: None,
                 new_keyfile: None,
                 keep_same_keyfile: true,
-                current_password: String::new(),
-                new_password: String::new(),
-                confirm_password: String::new(),
+                current_password: new_secret_string(),
+                new_password: new_secret_string(),
+                confirm_password: new_secret_string(),
                 show_password: false,
+                allow_weak_new_password: false,
+                new_pw_strength_cache: PasswordStrengthCache::default(),
             },
             pwgen: PasswordGenFields::default(),
         }
@@ -1327,7 +1406,7 @@ impl AppState {
 
     pub fn validate_kdf_params(&self) -> Result<KdfParams, CryptoError> {
         let params = self.config.kdf_params();
-        params.validate()?;
+        params.validate_for_encrypt()?;
         Ok(params)
     }
 
@@ -1342,7 +1421,7 @@ impl AppState {
             iterations,
             parallelism,
         };
-        candidate.validate()?;
+        candidate.validate_for_encrypt()?;
         self.config.argon_memory_kib = candidate.memory_kib;
         self.config.argon_iterations = candidate.iterations;
         self.config.argon_parallelism = candidate.parallelism;
@@ -1372,34 +1451,39 @@ impl AppState {
     }
 
     pub fn clear_encrypt_secrets(&mut self) {
-        self.encrypt.password.zeroize();
-        self.encrypt.confirm_password.zeroize();
-        self.encrypt.hidden_password.zeroize();
-        self.encrypt.hidden_confirm_password.zeroize();
+        scrub_secret_string(&mut self.encrypt.password);
+        scrub_secret_string(&mut self.encrypt.confirm_password);
+        scrub_secret_string(&mut self.encrypt.hidden_password);
+        scrub_secret_string(&mut self.encrypt.hidden_confirm_password);
+        self.encrypt.allow_weak_password = false;
+        self.encrypt.pw_strength_cache.clear();
+        self.encrypt.hidden_pw_strength_cache.clear();
         self.encrypt.recovery_prompt = None;
     }
 
     pub fn clear_decrypt_secrets(&mut self) {
-        self.decrypt.password.zeroize();
-        self.decrypt.recovery_phrase.zeroize();
+        scrub_secret_string(&mut self.decrypt.password);
+        scrub_secret_string(&mut self.decrypt.recovery_phrase);
     }
 
     pub fn clear_diff_secrets(&mut self) {
-        self.diff.password_a.zeroize();
-        self.diff.recovery_phrase_a.zeroize();
-        self.diff.password_b.zeroize();
-        self.diff.recovery_phrase_b.zeroize();
+        scrub_secret_string(&mut self.diff.password_a);
+        scrub_secret_string(&mut self.diff.recovery_phrase_a);
+        scrub_secret_string(&mut self.diff.password_b);
+        scrub_secret_string(&mut self.diff.recovery_phrase_b);
     }
 
     pub fn clear_rekey_secrets(&mut self) {
-        self.rekey.current_password.zeroize();
-        self.rekey.new_password.zeroize();
-        self.rekey.confirm_password.zeroize();
+        scrub_secret_string(&mut self.rekey.current_password);
+        scrub_secret_string(&mut self.rekey.new_password);
+        scrub_secret_string(&mut self.rekey.confirm_password);
+        self.rekey.allow_weak_new_password = false;
+        self.rekey.new_pw_strength_cache.clear();
     }
 
     pub fn clear_inspect_secrets(&mut self) {
-        self.inspect.password.zeroize();
-        self.inspect.recovery_phrase.zeroize();
+        scrub_secret_string(&mut self.inspect.password);
+        scrub_secret_string(&mut self.inspect.recovery_phrase);
     }
 
     pub fn has_sensitive_session_data(&self) -> bool {
@@ -1464,7 +1548,8 @@ impl AppState {
         self.clear_inspect_secrets();
         self.clear_diff_secrets();
         self.clear_rekey_secrets();
-        self.pwgen.generated.zeroize();
+        scrub_secret_string(&mut self.pwgen.generated);
+        self.pwgen.pw_strength_cache.clear();
         self.clear_preview_and_busy();
         self.show_shell_install_modal = false;
         self.expensive_kdf_prompt = None;
@@ -2078,20 +2163,27 @@ pub fn strength_label_and_color(pw: &str) -> (&'static str, egui::Color32) {
     (lbl, color)
 }
 
-pub fn strength_label_and_color_for(
-    pw: &str,
+pub fn strength_label_and_color_from_score(
+    score: Option<zxcvbn::Score>,
     lang: AppLanguage,
 ) -> (&'static str, f32, egui::Color32) {
     let s = i18n::strings(lang);
-    if pw.is_empty() {
+    let Some(score) = score else {
         return (s.str_empty, 0.0, egui::Color32::GRAY);
-    }
-    let est = zxcvbn::zxcvbn(pw, &[]);
-    match u8::from(est.score()) {
+    };
+    match u8::from(score) {
         0 => (s.str_very_weak, 0.15, egui::Color32::from_rgb(239, 68, 68)),
         1 => (s.str_weak, 0.35, egui::Color32::from_rgb(249, 115, 22)),
         2 => (s.str_fair, 0.58, egui::Color32::from_rgb(245, 158, 11)),
         3 => (s.str_good, 0.80, egui::Color32::from_rgb(59, 130, 246)),
         _ => (s.str_strong, 1.0, egui::Color32::from_rgb(34, 197, 94)),
     }
+}
+
+pub fn strength_label_and_color_for(
+    pw: &str,
+    lang: AppLanguage,
+) -> (&'static str, f32, egui::Color32) {
+    let score = (!pw.is_empty()).then(|| zxcvbn::zxcvbn(pw, &[]).score());
+    strength_label_and_color_from_score(score, lang)
 }

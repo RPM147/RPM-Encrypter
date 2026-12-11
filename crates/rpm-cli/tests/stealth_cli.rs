@@ -43,6 +43,7 @@ fn stealth_commands_on_unpadded_padded_and_hidden_files() {
             "--stealth",
             "--recovery-out",
             &recovery,
+            "--allow-weak-password",
             "--password-stdin",
         ];
         if padded {
@@ -128,7 +129,10 @@ fn stealth_commands_on_unpadded_padded_and_hidden_files() {
                 b"private data"
             );
         }
-        let (code, _, err) = run(&["rekey", vault, "--password-stdin"], "outer\nchange\n");
+        let (code, _, err) = run(
+            &["rekey", vault, "--allow-weak-password", "--password-stdin"],
+            "outer\nchange\n",
+        );
         assert_ne!(code, 0);
         assert!(err.contains("not available"));
         assert_eq!(fs::read(vault).unwrap(), bytes);

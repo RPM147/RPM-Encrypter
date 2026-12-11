@@ -110,6 +110,9 @@ pub enum Commands {
         /// Abort encryption if any source entry is skipped (e.g. symlinks or special files).
         #[arg(long)]
         strict: bool,
+        /// Allow weak passwords (zxcvbn score < 2) without blocking encryption.
+        #[arg(long)]
+        allow_weak_password: bool,
         /// Read the outer password on line one and, with --hidden, the hidden password on line two.
         #[arg(long)]
         password_stdin: bool,
@@ -147,9 +150,10 @@ pub enum Commands {
         #[arg(long)]
         allow_expensive_kdf: bool,
     },
-    /// Inspect vault integrity (passwordless) or encrypted metadata (header-only).
+    /// Inspect vault structure (passwordless, unauthenticated) or encrypted metadata (header-only).
     Inspect {
         vault: PathBuf,
+        /// Passwordless structural framing + SHA-256 check only (does NOT authenticate AEAD ciphertext).
         #[arg(long)]
         integrity_only: bool,
         #[arg(long)]
@@ -181,6 +185,12 @@ pub enum Commands {
         threads: u16,
     },
     /// Rotate a vault password (and optionally keyfile) in O(1) without decrypting payload.
+    ///
+    /// Security note: rekey only re-wraps the existing Data Encryption Key (DEK); it does NOT
+    /// rotate the DEK or the 24-word recovery slot. If an attacker already holds both an older
+    /// copy of the vault and the old password (or the leaked recovery phrase), they can still
+    /// recover the DEK and decrypt the rekeyed vault. After a credential compromise, decrypt and
+    /// re-encrypt into a fresh vault instead.
     Rekey {
         vault: PathBuf,
         #[arg(long)]
@@ -194,6 +204,9 @@ pub enum Commands {
         /// Allow unlocking vault headers requesting expensive Argon2id KDF parameters (> 1 GiB RAM, > 16 iterations, or > 16 lanes).
         #[arg(long)]
         allow_expensive_kdf: bool,
+        /// Allow setting a weak new password (zxcvbn score < 2) without blocking rekey.
+        #[arg(long)]
+        allow_weak_password: bool,
     },
     /// Split an existing .vault file into numbered multi-part volumes (.001, .002, ...).
     Split {
@@ -297,6 +310,23 @@ fn check_wipe_nonexistent_targets<'a>(
                 "--wipe would remove a recovery output or recovery sheet target path".into(),
             );
         }
+    }
+    Ok(())
+}
+
+fn check_weak_password_policy(
+    label: &str,
+    password: &str,
+    allow_weak_password: bool,
+) -> Result<(), String> {
+    if allow_weak_password || password.is_empty() {
+        return Ok(());
+    }
+    let score = zxcvbn::zxcvbn(password, &[]).score();
+    if score < zxcvbn::Score::Two {
+        return Err(format!(
+            "{label} is too weak (zxcvbn score {score}/4; minimum recommended is 2/4). Choose a stronger passphrase or pass --allow-weak-password to proceed intentionally."
+        ));
     }
     Ok(())
 }
@@ -670,6 +700,7 @@ where
             recovery_sheet_lang,
             force,
             strict,
+            allow_weak_password,
             password_stdin,
             progress,
             threads,
@@ -790,6 +821,12 @@ where
                     return 1;
                 }
             };
+            if let Err(msg) =
+                check_weak_password_policy("Vault password", &password, allow_weak_password)
+            {
+                let _ = writeln!(stderr, "Error: {msg}");
+                return 1;
+            }
 
             let hidden_creds = if hidden.is_empty() {
                 None
@@ -806,6 +843,14 @@ where
                         return 1;
                     }
                 };
+                if let Err(msg) = check_weak_password_policy(
+                    "Hidden password",
+                    &hidden_password,
+                    allow_weak_password,
+                ) {
+                    let _ = writeln!(stderr, "Error: {msg}");
+                    return 1;
+                }
                 let hidden_keyfile_hash = match load_keyfile(hidden_keyfile.as_deref()) {
                     Ok(k) => k,
                     Err(e) => {
@@ -1669,6 +1714,7 @@ where
             clear_keyfile,
             password_stdin,
             allow_expensive_kdf,
+            allow_weak_password,
         } => {
             if !vault.is_file() {
                 let _ = writeln!(stderr, "Error: vault not found: {}", vault.display());
@@ -1716,6 +1762,12 @@ where
                         return 1;
                     }
                 };
+            if let Err(msg) =
+                check_weak_password_policy("New password", &new_pw, allow_weak_password)
+            {
+                let _ = writeln!(stderr, "Error: {msg}");
+                return 1;
+            }
 
             match rekey_vault_v5_with_policy(
                 &vault,
@@ -1729,6 +1781,10 @@ where
             ) {
                 Ok(()) => {
                     let _ = writeln!(stdout, "Re-keyed: {}", vault.display());
+                    let _ = writeln!(
+                        stderr,
+                        "Note: rekey re-wrapped the existing DEK only; the 24-word recovery slot and DEK are unchanged. If the old password + an old vault copy or the recovery phrase leaked, decrypt and re-encrypt into a fresh vault."
+                    );
                     0
                 }
                 Err(err) => {

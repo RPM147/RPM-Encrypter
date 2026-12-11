@@ -1301,7 +1301,7 @@ fn decrypt_inner<R: Read + Seek, W: Write>(
                 header.container_size,
                 *hdr_len,
                 dek,
-                header.payload_context(),
+                header.payload_context()?,
                 false,
                 threads,
                 progress_cb,
@@ -1553,7 +1553,7 @@ fn verify_inner<R: Read + Seek>(
             None
         };
 
-        let payload_ctx = header.payload_context();
+        let payload_ctx = header.payload_context()?;
         let salt = header.password_salt()?;
         let aad = password_slot_aad(
             &payload_ctx,

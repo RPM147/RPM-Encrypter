@@ -308,10 +308,14 @@ impl RpmApp {
                     }
                     let label = match (sha256_only, self.state.config.language, ok) {
                         (true, ..) => self.state.strings().digest_computed,
-                        (false, AppLanguage::Tr, true) => "Bütünlük doğrulaması başarılı",
-                        (false, AppLanguage::Tr, false) => "Bütünlük doğrulaması başarısız",
-                        (false, AppLanguage::En, true) => "Integrity check passed",
-                        (false, AppLanguage::En, false) => "Integrity check failed",
+                        (false, AppLanguage::Tr, true) => {
+                            "Yapısal kontrol başarılı (parolasız — AEAD doğrulanmadı)"
+                        }
+                        (false, AppLanguage::Tr, false) => "Yapısal bütünlük kontrolü başarısız",
+                        (false, AppLanguage::En, true) => {
+                            "Structural check passed (passwordless — AEAD not authenticated)"
+                        }
+                        (false, AppLanguage::En, false) => "Structural integrity check failed",
                     };
                     self.state.set_status(label, !sha256_only && !ok);
                     completed_transfer = true;

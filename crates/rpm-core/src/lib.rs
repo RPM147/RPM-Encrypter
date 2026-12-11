@@ -39,7 +39,8 @@ pub use hidden::{
     HiddenEncryptSummary, UnlockedVault,
 };
 pub use kdf::{
-    hash_keyfile_reader, KdfParams, UNCONFIRMED_MAX_KDF_ITERATIONS, UNCONFIRMED_MAX_KDF_MEMORY_KIB,
+    hash_keyfile_reader, KdfParams, MIN_ENCRYPT_KDF_ITERATIONS, MIN_ENCRYPT_KDF_MEMORY_KIB,
+    MIN_ENCRYPT_KDF_PARALLELISM, UNCONFIRMED_MAX_KDF_ITERATIONS, UNCONFIRMED_MAX_KDF_MEMORY_KIB,
     UNCONFIRMED_MAX_KDF_PARALLELISM,
 };
 pub use mem::{SecretBuf, SecretKey};

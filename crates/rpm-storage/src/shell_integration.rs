@@ -193,6 +193,8 @@ pub fn install_with_backend(
 
     for menu_key in [FILE_MENU_KEY, DIR_MENU_KEY] {
         backend.set_value(menu_key, "", "Encrypt with RPM Encrypter")?;
+        // Prevent Explorer from spawning N parallel GUI windows on multi-selection (#20.2).
+        backend.set_value(menu_key, "MultiSelectModel", "Single")?;
         if let Some(ico) = icon_str.as_deref() {
             backend.set_value(menu_key, "Icon", ico)?;
         }
@@ -286,5 +288,25 @@ mod tests {
         let gui = dir.path().join("rpm-encrypter.exe");
         std::fs::write(&gui, b"gui").unwrap();
         assert_eq!(find_gui_exe_next_to(&cli).unwrap(), gui);
+    }
+
+    #[test]
+    fn install_sets_multi_select_model_single_on_file_and_dir_menus() {
+        let mut backend = MemoryRegistryBackend::default();
+        let status =
+            install_with_backend(&mut backend, "\"C:\\RPM\\rpm-encrypter.exe\"", None).unwrap();
+        assert!(status.installed);
+        assert_eq!(
+            backend
+                .get_value(FILE_MENU_KEY, "MultiSelectModel")
+                .as_deref(),
+            Some("Single")
+        );
+        assert_eq!(
+            backend
+                .get_value(DIR_MENU_KEY, "MultiSelectModel")
+                .as_deref(),
+            Some("Single")
+        );
     }
 }

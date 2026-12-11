@@ -69,7 +69,7 @@ Terminal equivalent (supports `--json`, `--keyfile-a`, `--keyfile-b`, `--recover
 
 - **Idle Auto-Lock & Clear Session (`Ctrl+L`):** Click **Clear Session (Ctrl+L)** at the bottom of the left sidebar (or press `Ctrl+L`) anytime to scrub all in-app passwords, recovery phrases, RAM previews, loaded manifests, diff results, logs, and pending queued credentials. **Settings → Auto-Clear Idle Session** triggers the same cleanup automatically after `1–30` minutes of inactivity (default `5 min`; active background transfers defer the timer). This cleanup **never touches or overwrites your OS clipboard**.
 - **Batch Job Queue & Quick Actions:** Click **Add to Queue** on **Encrypt** / **Decrypt** (or **+ Queue** beside Repair / Integrity Check on **Inspect**) to run multiple operations sequentially with reorder/pause/cancel-pause support. After Encrypt, Decrypt, Repair, or Re-Key finishes, use **Show in Folder** or **Verify Now** in the bottom quick-action strip; if unfocused, the window can request taskbar attention (configurable in **Settings**).
-- **Settings:** Configure Argon2id memory (`16–256 MiB`), iterations (`1–10`), parallelism (`1–16`), **AEAD / Reed-Solomon Threads** (`Auto` / `1` / `2..=64` for the bounded-memory multi-core pipeline), default gzip compression, secure wipe passes, idle auto-clear duration, unfocused completion alerts, and persistent UI scale (`80–150%`). Click **Save Preferences** to persist settings across restarts.
+- **Settings:** Configure Argon2id memory (`19–256 MiB`, OWASP minimum `19 MiB`), iterations (`2–10`), parallelism (`1–16`), **AEAD / Reed-Solomon Threads** (`Auto` / `1` / `2..=64` for the bounded-memory multi-core pipeline), default gzip compression, secure wipe passes, idle auto-clear duration, unfocused completion alerts, and persistent UI scale (`80–150%`). Click **Save Preferences** to persist settings across restarts.
 - **Password Gen:** Independently toggle uppercase letters, lowercase letters, digits, and symbols, and optionally exclude visually ambiguous characters (`0`, `O`, `1`, `l`, `I`).
 
 ## Changing a password (Re-Key)
@@ -77,6 +77,8 @@ Terminal equivalent (supports `--json`, `--keyfile-a`, `--keyfile-b`, `--recover
 On the **Re-Key** tab, select a standard (non-padded) `.vault` file, enter the current password and any bound keyfile, enter and confirm the new password, choose whether to keep or change the keyfile binding, and click **Re-Key Vault**.
 
 Re-keying only re-wraps the DEK under the new credentials (`O(1)` cryptographic cost) while rewriting the container cleanly on disk. *(Fixed-size padded containers and containers holding a hidden vault reject `rekey` by design.)*
+
+> **Security note:** `rekey` does **not** rotate the underlying Data Encryption Key (DEK) or the 24-word recovery slot. If an attacker already holds both an older copy of the vault and the old password — or holds a leaked 24-word recovery phrase — they can still decrypt the rekeyed vault. After a credential compromise, **decrypt the vault and re-encrypt into a fresh vault** instead.
 
 ## Quick CLI usage
 

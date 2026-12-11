@@ -7,7 +7,7 @@ use std::sync::{mpsc, Arc};
 use eframe::egui;
 use zeroize::Zeroizing;
 
-use crate::state::{strength_label_and_color_for, AppState, WorkerUpdate};
+use crate::state::{strength_label_and_color_from_score, AppState, WorkerUpdate};
 use crate::{theme, worker};
 
 pub fn ui(
@@ -58,7 +58,7 @@ pub fn ui(
         });
 
         form.row(ui, s.lbl_current_pw, |ui| {
-            theme::form_text_edit(
+            theme::form_secret_edit(
                 ui,
                 "rekey_form",
                 &mut state.rekey.current_password,
@@ -90,10 +90,14 @@ pub fn ui(
         ui.separator();
         ui.add_space(6.0);
 
+        let new_pw_score = state
+            .rekey
+            .new_pw_strength_cache
+            .score(&state.rekey.new_password);
         let (lbl, frac, color) =
-            strength_label_and_color_for(&state.rekey.new_password, state.config.language);
+            strength_label_and_color_from_score(new_pw_score, state.config.language);
         form.row(ui, s.lbl_new_pw, |ui| {
-            theme::form_text_edit(
+            let resp = theme::form_secret_edit(
                 ui,
                 "rekey_form",
                 &mut state.rekey.new_password,
@@ -101,6 +105,9 @@ pub fn ui(
                 form.row_h,
                 !state.rekey.show_password,
             );
+            if resp.changed() {
+                state.rekey.allow_weak_new_password = false;
+            }
         });
 
         form.row_with_height(ui, s.lbl_strength, 18.0, |ui| {
@@ -108,7 +115,7 @@ pub fn ui(
         });
 
         form.row(ui, s.lbl_confirm_new, |ui| {
-            theme::form_text_edit(
+            theme::form_secret_edit(
                 ui,
                 "rekey_form",
                 &mut state.rekey.confirm_password,
@@ -117,6 +124,16 @@ pub fn ui(
                 !state.rekey.show_password,
             );
         });
+
+        let new_pw_weak = new_pw_score.is_some_and(|score| score < zxcvbn::Score::Two);
+        if new_pw_weak {
+            ui.add_space(4.0);
+            ui.colored_label(theme::semantic_warn(ui.visuals()), s.warn_weak_pw);
+            ui.checkbox(
+                &mut state.rekey.allow_weak_new_password,
+                s.chk_allow_weak_pw,
+            );
+        }
 
         ui.add_space(6.0);
         ui.checkbox(&mut state.rekey.keep_same_keyfile, s.chk_keep_same_kf);
@@ -152,6 +169,15 @@ pub fn ui(
         }
         if state.rekey.new_password != state.rekey.confirm_password {
             state.set_status(s.err_new_pw_mismatch, true);
+            return;
+        }
+        if state
+            .rekey
+            .new_pw_strength_cache
+            .is_weak(&state.rekey.new_password)
+            && !state.rekey.allow_weak_new_password
+        {
+            state.set_status(s.err_weak_pw_confirm, true);
             return;
         }
         let old_pw = Zeroizing::new(std::mem::take(&mut state.rekey.current_password));

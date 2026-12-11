@@ -31,11 +31,14 @@ While Pure Rust avoids Python/Dart garbage-collector string retention and scrubs
 
 - OS page-locking limits (`RLIMIT_MEMLOCK` / working-set quotas) can cause locking to fall back to unlocked memory under pressure.
 - Windows hibernation (`hiberfil.sys`), crash dumps, GPU/OS text-rendering caches (`egui`), or IME history may still retain transient UI input outside the application's control.
+- GUI password and recovery buffers are pre-allocated (`256` bytes) to minimize `String` heap reallocations and explicitly clear `egui::TextEditState`'s internal undo history after every render; however, passphrases longer than 256 bytes can still trigger standard allocator reallocation, and freed allocator slabs or OS/GPU/IME caches remain outside application control.
 - RAM-only preview (`Inspect → Preview`) streams entries strictly into zeroized memory buffers and clears decrypted buffers/textures on window close, `Esc`, tab change, or vault change, though OS swap/hibernation and GPU driver texture allocations remain outside application control.
 - Use OS full-disk encryption and disable hibernation if your threat model includes physical memory forensics after suspend.
 
 ### Other limitations
 
+- **Re-Key (`rekey`) does not rotate the DEK or recovery slot.** `rekey` only re-wraps the existing Data Encryption Key (DEK) under the new password/keyfile; it leaves the DEK, encrypted payload chunks, and 24-word recovery slot unchanged. If an attacker already possesses an older copy of the `.vault` file plus the old password (or possesses a leaked 24-word recovery phrase), they can still extract the DEK and decrypt the rekeyed vault. After a credential compromise, **decrypt the vault and re-encrypt into a fresh vault** to generate a brand-new DEK and recovery phrase.
+- **Passwordless integrity checks do not authenticate ciphertext.** `inspect --integrity-only` (CLI) and **Structural Check (No Password)** (GUI) verify only container framing, Reed-Solomon parity, and SHA-256 digests — they cannot verify AES-256-GCM authentication tags without unlocking credentials.
 - **Lost credentials = lost data.** If you lose your password, required keyfile, or 24-word recovery phrase, the vault cannot be opened.
 - **Offline brute force.** Anyone with a copy of your `.vault` file can test password guesses offline at hardware speed bounded by your Argon2id settings. Choose a strong passphrase (or bind a high-entropy keyfile).
 - **No v4 backward compatibility.** Vault Format v5 intentionally supersedes legacy Python v4 archives (the retired v4 codebase is preserved in earlier Git history).

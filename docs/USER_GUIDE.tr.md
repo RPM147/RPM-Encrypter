@@ -71,7 +71,7 @@ Terminalde aynı karşılaştırmayı yapmak için aşağıdaki komutu kullanın
 
 **Toplu İş Kuyruğu ve Hızlı Aksiyonlar:** **Şifrele** / **Çöz** sekmelerindeki **Kuyruğa Ekle** veya **İncele** sekmesindeki **+ Kuyruk** düğmeleriyle işleri sıralayıp duraklatabilir veya sırasını değiştirebilirsiniz. İşlem tamamlanınca alt şeritte **Klasörde Göster** ve uygun işlemlerde **Şimdi Doğrula** düğmeleri görünür; pencere odak dışındaysa görev çubuğu uyarısı tetiklenir (ayarlardan kapatılabilir).
 
-**Ayarlar** sekmesinde Argon2id yineleme sayısı (1–10), paroladan anahtar türetirken yapılan iş miktarını; paralellik (1–16) ise bu işin kaç şeride bölüneceğini ayarlar. **AEAD / Reed-Solomon İş Parçacığı** seçicisiyle sınırlı bellekli çok çekirdekli boru hattı için `Otomatik`, `1` (tek iş parçacığı) veya `2–64` çalışan seçebilirsiniz. Arayüzü büyütmek veya küçültmek için %80–150 arasındaki hazır ölçeklerden birini seçin. Tercihlerin sonraki açılışta da kullanılması için **Tercihleri Kaydet** düğmesine basın.
+**Ayarlar** sekmesinde Argon2id bellek (`19–256 MiB`, OWASP asgari `19 MiB`), yineleme sayısı (`2–10`), paroladan anahtar türetirken yapılan iş miktarını; paralellik (`1–16`) ise bu işin kaç şeride bölüneceğini ayarlar. **AEAD / Reed-Solomon İş Parçacığı** seçicisiyle sınırlı bellekli çok çekirdekli boru hattı için `Otomatik`, `1` (tek iş parçacığı) veya `2–64` çalışan seçebilirsiniz. Arayüzü büyütmek veya küçültmek için %80–150 arasındaki hazır ölçeklerden birini seçin. Tercihlerin sonraki açılışta da kullanılması için **Tercihleri Kaydet** düğmesine basın.
 
 **Parola Üretici** sekmesinde büyük harf, küçük harf, rakam ve sembol sınıflarından en az birini seçin. Parolayı elle yazacaksanız karıştırılabilir karakterleri hariç tutarak `0`, `O`, `1`, `l` ve `I` karakterlerini elemeniz mümkün.
 
@@ -80,6 +80,8 @@ Terminalde aynı karşılaştırmayı yapmak için aşağıdaki komutu kullanın
 **Anahtar Değiştir** sekmesinde kasayı seçin. Mevcut parolayı, varsa bağlı anahtar dosyasını ve yeni parolayı girin. Yeni parolayı doğrulayıp **Anahtarı Güncelle** düğmesine basın.
 
 Bu işlem yalnızca standart (dolgusuz) kasalarda kasa anahtarını yeni parolayla yeniden şifreler. Bu adımın maliyeti kasa boyutundan bağımsızdır (O(1)). Uygulama değişikliği kaydederken şifreli içeriği kopyalar. Büyük kasalarda işlem süresi uzayabilir ve diskte yaklaşık bir kasa boyutu kadar boş yer gerekir. *(Sabit boyutlu veya gizli kasa içeren konteynerler güvenlik gerekçesiyle `rekey` işlemini reddeder.)*
+
+> **Güvenlik notu:** `rekey` mevcut Veri Şifreleme Anahtarını (DEK) ve 24 kelimelik kurtarma slotunu **değiştirmez**. Eski parola ile birlikte eski bir kasa kopyasını ele geçirmiş veya 24 kelimelik kurtarma cümlesini bilen biri yenilenmiş kasayı hâlâ çözebilir. Kimlik bilgisi sızıntısı durumunda **kasayı çözüp yeni bir kasa olarak yeniden şifreleyin**.
 
 ## Komut satırından hızlı kullanım
 

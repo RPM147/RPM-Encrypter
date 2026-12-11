@@ -142,6 +142,48 @@ pub fn unique_path(base: &Path) -> PathBuf {
     candidate
 }
 
+/// Atomically rename `src` to a collision-free destination starting from `desired_base`,
+/// retrying with `_1`, `_2`, ... whenever `rename_noreplace` reports `AlreadyExists` (#17).
+fn rename_unique_noreplace(src: &Path, desired_base: &Path) -> io::Result<PathBuf> {
+    let stem = desired_base
+        .file_stem()
+        .map(|s| s.to_string_lossy().into_owned())
+        .unwrap_or_else(|| "output".into());
+    let ext = desired_base
+        .extension()
+        .map(|s| format!(".{}", s.to_string_lossy()))
+        .unwrap_or_default();
+
+    let mut candidate = desired_base.to_path_buf();
+    let mut idx = 1usize;
+    loop {
+        if fs::symlink_metadata(&candidate).is_err() {
+            match crate::atomic::rename_noreplace(src, &candidate) {
+                Ok(()) => {
+                    #[cfg(unix)]
+                    if let Some(parent) = candidate.parent() {
+                        crate::atomic::sync_parent_dir(parent);
+                    }
+                    return Ok(candidate);
+                }
+                Err(e) if e.kind() == io::ErrorKind::AlreadyExists => {}
+                Err(e) => return Err(e),
+            }
+        }
+        candidate = desired_base.with_file_name(format!("{stem}_{idx}{ext}"));
+        idx += 1;
+        if idx > 100_000 {
+            return Err(io::Error::new(
+                io::ErrorKind::AlreadyExists,
+                format!(
+                    "exhausted unique filename candidates for {}",
+                    desired_base.display()
+                ),
+            ));
+        }
+    }
+}
+
 fn random_hex_6() -> String {
     let mut rand_bytes = [0u8; 6];
     OsRng.fill_bytes(&mut rand_bytes);
@@ -223,6 +265,7 @@ where
         let mut on_skip = on_skip_opt
             .take()
             .ok_or_else(|| StorageError::Io(io::Error::other("encrypt sink invoked twice")))?;
+        let expected_files = metadata.files.clone();
         let packer_handle = thread::spawn(move || -> Result<PackedWipePlan, StorageError> {
             pack_sources_with_options(
                 &sources_owned,
@@ -231,6 +274,7 @@ where
                 UnpackLimits::default(),
                 Some(&cancel_pack),
                 Some(&exclusion_pack),
+                Some(&expected_files),
                 capture_wipe_plan,
                 |msg| {
                     on_skip(msg);
@@ -706,6 +750,7 @@ where
         let exclusion_decoy = Arc::clone(&exclusion_for_packers);
         let read_decoy = Arc::clone(&source_bytes_read);
         let progress_decoy = Arc::clone(&progress_for_packers);
+        let expected_decoy = decoy_meta.files.clone();
         let decoy_handle = thread::spawn(move || -> Result<PackedWipePlan, StorageError> {
             pack_sources_with_options(
                 &decoy_owned,
@@ -714,6 +759,7 @@ where
                 UnpackLimits::default(),
                 Some(&cancel_decoy),
                 Some(&exclusion_decoy),
+                Some(&expected_decoy),
                 capture_wipe_plan,
                 |msg| {
                     if let Ok(mut cb) = skip_decoy.lock() {
@@ -738,6 +784,7 @@ where
         let exclusion_hidden = Arc::clone(&exclusion_for_packers);
         let read_hidden = Arc::clone(&source_bytes_read);
         let progress_hidden = Arc::clone(&progress_for_packers);
+        let expected_hidden = hidden_meta.files.clone();
         let hidden_handle = thread::spawn(move || -> Result<PackedWipePlan, StorageError> {
             pack_sources_with_options(
                 &hidden_owned,
@@ -746,6 +793,7 @@ where
                 UnpackLimits::default(),
                 Some(&cancel_hidden),
                 Some(&exclusion_hidden),
+                Some(&expected_hidden),
                 capture_wipe_plan,
                 |msg| {
                     if let Ok(mut cb) = skip_hidden.lock() {
@@ -1552,14 +1600,12 @@ pub fn decrypt_vault_v5_with_options(
                 .file_name()
                 .map(|n| n.to_os_string())
                 .unwrap_or_else(|| std::ffi::OsString::from("restored"));
-            let target = unique_path(&output_root.join(name));
-            fs::rename(single, &target)?;
+            let target = rename_unique_noreplace(single, &output_root.join(name))?;
             let _ = fs::remove_dir(&staging_dir);
             Ok(target)
         } else {
             let stem = vault_display_stem(vault_path);
-            let target = unique_path(&output_root.join(stem));
-            fs::rename(&staging_dir, &target)?;
+            let target = rename_unique_noreplace(&staging_dir, &output_root.join(stem))?;
             Ok(target)
         }
     })()?;

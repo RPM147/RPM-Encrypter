@@ -35,6 +35,146 @@ impl Drop for TempFileGuard {
     }
 }
 
+#[cfg(unix)]
+pub(crate) fn sync_parent_dir(parent: &Path) {
+    if let Ok(dir) = File::open(parent) {
+        let _ = dir.sync_all();
+    }
+}
+
+/// Restrict an open Windows file handle's DACL to the current user only (`D:P(A;;FA;;;<SID>)`),
+/// preventing other local accounts from reading sensitive recovery outputs (Windows analog of
+/// Unix `0o600`). Gracefully ignores non-ACL filesystems (e.g. FAT32/exFAT).
+#[cfg(windows)]
+fn restrict_handle_to_current_user(file: &File) -> io::Result<()> {
+    use std::os::windows::io::AsRawHandle;
+    use std::ptr;
+    use windows_sys::Win32::Foundation::{
+        CloseHandle, LocalFree, ERROR_INVALID_FUNCTION, ERROR_NOT_SUPPORTED, ERROR_SUCCESS, HANDLE,
+        HLOCAL,
+    };
+    use windows_sys::Win32::Security::Authorization::{
+        ConvertSidToStringSidW, ConvertStringSecurityDescriptorToSecurityDescriptorW,
+        SetSecurityInfo, SDDL_REVISION_1, SE_FILE_OBJECT,
+    };
+    use windows_sys::Win32::Security::{
+        GetSecurityDescriptorDacl, GetTokenInformation, TokenUser, ACL, DACL_SECURITY_INFORMATION,
+        PROTECTED_DACL_SECURITY_INFORMATION, PSECURITY_DESCRIPTOR, TOKEN_QUERY, TOKEN_USER,
+    };
+    use windows_sys::Win32::System::Threading::{GetCurrentProcess, OpenProcessToken};
+
+    struct HandleGuard(HANDLE);
+    impl Drop for HandleGuard {
+        fn drop(&mut self) {
+            if !self.0.is_null() {
+                unsafe {
+                    CloseHandle(self.0);
+                }
+            }
+        }
+    }
+
+    struct LocalMemGuard(*mut std::ffi::c_void);
+    impl Drop for LocalMemGuard {
+        fn drop(&mut self) {
+            if !self.0.is_null() {
+                unsafe {
+                    LocalFree(self.0 as HLOCAL);
+                }
+            }
+        }
+    }
+
+    let mut token: HANDLE = ptr::null_mut();
+    let ok = unsafe { OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &mut token) };
+    if ok == 0 {
+        return Err(io::Error::last_os_error());
+    }
+    let _token_guard = HandleGuard(token);
+
+    let mut needed: u32 = 0;
+    unsafe {
+        GetTokenInformation(token, TokenUser, ptr::null_mut(), 0, &mut needed);
+    }
+    if needed == 0 {
+        return Err(io::Error::last_os_error());
+    }
+    let mut buf = vec![0u8; needed as usize];
+    let ok = unsafe {
+        GetTokenInformation(
+            token,
+            TokenUser,
+            buf.as_mut_ptr().cast(),
+            needed,
+            &mut needed,
+        )
+    };
+    if ok == 0 {
+        return Err(io::Error::last_os_error());
+    }
+    let token_user = unsafe { &*(buf.as_ptr().cast::<TOKEN_USER>()) };
+
+    let mut sid_str_ptr: *mut u16 = ptr::null_mut();
+    let ok = unsafe { ConvertSidToStringSidW(token_user.User.Sid, &mut sid_str_ptr) };
+    if ok == 0 || sid_str_ptr.is_null() {
+        return Err(io::Error::last_os_error());
+    }
+    let _sid_guard = LocalMemGuard(sid_str_ptr.cast());
+
+    let mut sid_len = 0usize;
+    unsafe {
+        while *sid_str_ptr.add(sid_len) != 0 {
+            sid_len += 1;
+        }
+    }
+    let sid_slice = unsafe { std::slice::from_raw_parts(sid_str_ptr, sid_len) };
+    let sid_string = String::from_utf16_lossy(sid_slice);
+
+    let sddl = format!("D:P(A;;FA;;;{sid_string})\0");
+    let sddl_w: Vec<u16> = sddl.encode_utf16().collect();
+
+    let mut sd: PSECURITY_DESCRIPTOR = ptr::null_mut();
+    let ok = unsafe {
+        ConvertStringSecurityDescriptorToSecurityDescriptorW(
+            sddl_w.as_ptr(),
+            SDDL_REVISION_1,
+            &mut sd,
+            ptr::null_mut(),
+        )
+    };
+    if ok == 0 || sd.is_null() {
+        return Err(io::Error::last_os_error());
+    }
+    let _sd_guard = LocalMemGuard(sd);
+
+    let mut dacl_present = 0i32;
+    let mut dacl: *mut ACL = ptr::null_mut();
+    let mut dacl_defaulted = 0i32;
+    let ok =
+        unsafe { GetSecurityDescriptorDacl(sd, &mut dacl_present, &mut dacl, &mut dacl_defaulted) };
+    if ok == 0 || dacl_present == 0 || dacl.is_null() {
+        return Err(io::Error::last_os_error());
+    }
+
+    let status = unsafe {
+        SetSecurityInfo(
+            file.as_raw_handle() as HANDLE,
+            SE_FILE_OBJECT,
+            DACL_SECURITY_INFORMATION | PROTECTED_DACL_SECURITY_INFORMATION,
+            ptr::null_mut(),
+            ptr::null_mut(),
+            dacl,
+            ptr::null_mut(),
+        )
+    };
+    if status == ERROR_SUCCESS || status == ERROR_INVALID_FUNCTION || status == ERROR_NOT_SUPPORTED
+    {
+        Ok(())
+    } else {
+        Err(io::Error::from_raw_os_error(status as i32))
+    }
+}
+
 /// Atomically rename `src` to `dst` without overwriting an existing destination.
 /// Returns `io::ErrorKind::AlreadyExists` if `dst` already exists.
 #[cfg(windows)]
@@ -149,8 +289,9 @@ where
 }
 
 /// Atomically write a sensitive file (e.g. recovery phrase or HTML recovery sheet).
-/// On Unix, creates the staging file with `0o600` permissions before writing any bytes
-/// so secret content is never transiently world-readable.
+/// On Unix, creates the staging file with `0o600` permissions before writing any bytes;
+/// on Windows, applies an owner-only protected DACL (`D:P(A;;FA;;;<current-user>)`) on
+/// the open file handle before writing any bytes.
 pub fn atomic_write_private<F>(target: &Path, write_fn: F) -> Result<(), StorageError>
 where
     F: FnOnce(&mut BufWriter<File>) -> Result<(), StorageError>,
@@ -225,13 +366,23 @@ where
             use std::os::unix::fs::OpenOptionsExt;
             opts.mode(0o600);
         }
-        #[cfg(not(unix))]
+        #[cfg(windows)]
+        if private {
+            use std::os::windows::fs::OpenOptionsExt;
+            use windows_sys::Win32::Storage::FileSystem::{FILE_GENERIC_WRITE, WRITE_DAC};
+            opts.access_mode(FILE_GENERIC_WRITE | WRITE_DAC);
+        }
+        #[cfg(not(any(unix, windows)))]
         let _ = private;
         let file = opts.open(&temp_path)?;
         #[cfg(unix)]
         if private {
             use std::os::unix::fs::PermissionsExt;
             file.set_permissions(fs::Permissions::from_mode(0o600))?;
+        }
+        #[cfg(windows)]
+        if private {
+            restrict_handle_to_current_user(&file)?;
         }
         let mut writer = BufWriter::with_capacity(256 * 1024, file);
         write_fn(&mut writer)?;
@@ -245,6 +396,8 @@ where
     } else {
         fs::rename(&temp_path, target)?;
     }
+    #[cfg(unix)]
+    sync_parent_dir(parent);
     guard.disarm();
     Ok(())
 }
@@ -275,6 +428,10 @@ pub(crate) fn write_vault(
         write_fn(&mut writer)?;
         writer.flush()?;
         writer.get_ref().sync_all()?;
+    }
+    #[cfg(unix)]
+    if let Some(parent) = target.parent().filter(|p| !p.as_os_str().is_empty()) {
+        sync_parent_dir(parent);
     }
     guard.disarm();
     Ok(())
@@ -326,6 +483,67 @@ mod tests {
         assert!(
             leftovers.is_empty(),
             "temp staging file leaked after panic: {leftovers:?}"
+        );
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn atomic_write_private_applies_owner_only_protected_dacl_on_windows() {
+        use std::os::windows::ffi::OsStrExt;
+        use std::ptr;
+        use windows_sys::Win32::Foundation::{LocalFree, ERROR_SUCCESS, HLOCAL};
+        use windows_sys::Win32::Security::Authorization::{GetNamedSecurityInfoW, SE_FILE_OBJECT};
+        use windows_sys::Win32::Security::{
+            AclSizeInformation, GetAclInformation, ACL, ACL_SIZE_INFORMATION,
+            DACL_SECURITY_INFORMATION, PSECURITY_DESCRIPTOR,
+        };
+
+        let dir = tempfile::tempdir().unwrap();
+        let target = dir.path().join("owner_only.txt");
+        atomic_write_private_new(&target, |w| {
+            w.write_all(b"top-secret-recovery")?;
+            Ok(())
+        })
+        .unwrap();
+        // Current user can read and delete the file normally.
+        assert_eq!(fs::read(&target).unwrap(), b"top-secret-recovery");
+
+        let mut wide: Vec<u16> = target.as_os_str().encode_wide().collect();
+        wide.push(0);
+        let mut dacl: *mut ACL = ptr::null_mut();
+        let mut sd: PSECURITY_DESCRIPTOR = ptr::null_mut();
+        let status = unsafe {
+            GetNamedSecurityInfoW(
+                wide.as_ptr(),
+                SE_FILE_OBJECT,
+                DACL_SECURITY_INFORMATION,
+                ptr::null_mut(),
+                ptr::null_mut(),
+                &mut dacl,
+                ptr::null_mut(),
+                &mut sd,
+            )
+        };
+        assert_eq!(status, ERROR_SUCCESS);
+        assert!(!dacl.is_null());
+        let mut acl_info: ACL_SIZE_INFORMATION = unsafe { std::mem::zeroed() };
+        let ok = unsafe {
+            GetAclInformation(
+                dacl,
+                (&mut acl_info as *mut ACL_SIZE_INFORMATION).cast(),
+                std::mem::size_of::<ACL_SIZE_INFORMATION>() as u32,
+                AclSizeInformation,
+            )
+        };
+        unsafe {
+            if !sd.is_null() {
+                LocalFree(sd as HLOCAL);
+            }
+        }
+        assert_ne!(ok, 0);
+        assert_eq!(
+            acl_info.AceCount, 1,
+            "private file DACL should contain exactly 1 ACE (current user owner-only)"
         );
     }
 }

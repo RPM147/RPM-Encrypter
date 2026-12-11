@@ -19,7 +19,9 @@ pub mod wiper;
 pub mod workflow;
 
 pub use atomic::{atomic_write, atomic_write_private, atomic_write_private_new};
-pub use config::{load_config_from, save_config_to, AppConfig, EncryptProfile, ThemeMode};
+pub use config::{
+    load_config_from, load_config_with_status, save_config_to, AppConfig, EncryptProfile, ThemeMode,
+};
 pub use error::StorageError;
 pub use launch::{parse_gui_launch_args, GuiLaunchIntent, LaunchTab};
 pub use packager::UnpackLimits;
@@ -32,9 +34,10 @@ pub use split::{
     check_vault_integrity_with_parts, check_vault_integrity_with_parts_and_threads,
     check_vault_integrity_with_parts_threads_and_cancel, discover_split_parts,
     is_vault_or_split_filename, join_vault_parts, open_vault_reader, parse_split_part_path,
-    path_dedup_key, path_is_within_dir, split_part_path, split_vault_file, unique_split_base,
-    validate_split_bounds, vault_display_stem, PathDedupKey, SplitDiscoveryCache, SplitVolumePart,
-    SplitVolumeReader, SplitVolumeSet, VaultReader, MAX_SPLIT_PARTS, MIN_SPLIT_PART_SIZE,
+    path_dedup_key, path_is_within_dir, recover_split_journal, split_part_path, split_vault_file,
+    unique_split_base, validate_split_bounds, vault_display_stem, PathDedupKey,
+    SplitDiscoveryCache, SplitVolumePart, SplitVolumeReader, SplitVolumeSet, VaultReader,
+    MAX_SPLIT_PARTS, MIN_SPLIT_PART_SIZE,
 };
 pub use wiper::{
     FileIdentity, FileWipeOutcome, PackedFileRecord, PackedWipePlan, SecureWiper,

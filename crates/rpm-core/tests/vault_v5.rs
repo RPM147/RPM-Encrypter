@@ -1293,3 +1293,78 @@ fn expensive_kdf_ceiling_rejects_unconfirmed_headers_without_allocating_and_allo
     rpm_core::decrypt_unlocked_stream(&mut cur2, &mut plain2, &u2, |_| {}, None).unwrap();
     assert_eq!(plain2, payload);
 }
+
+#[test]
+fn faz3_kdf_encrypt_floor_payload_context_validation_and_passwordless_integrity_wording() {
+    use rpm_core::{
+        MIN_ENCRYPT_KDF_ITERATIONS, MIN_ENCRYPT_KDF_MEMORY_KIB, MIN_ENCRYPT_KDF_PARALLELISM,
+    };
+
+    // 1. OWASP encryption floor is 19 MiB / 2 iter / 1 lane, while decrypt validation keeps 8 MiB / 1 / 1.
+    let owasp_min = KdfParams {
+        memory_kib: MIN_ENCRYPT_KDF_MEMORY_KIB,
+        iterations: MIN_ENCRYPT_KDF_ITERATIONS,
+        parallelism: MIN_ENCRYPT_KDF_PARALLELISM,
+    };
+    assert!(owasp_min.validate_for_encrypt().is_ok());
+
+    let fast = KdfParams::fast_test();
+    assert!(fast.validate().is_ok());
+    assert!(fast.validate_for_encrypt().is_err());
+
+    let low_mem = KdfParams {
+        memory_kib: 16 * 1024,
+        iterations: 3,
+        parallelism: 4,
+    };
+    assert!(low_mem.validate().is_ok());
+    assert!(low_mem.validate_for_encrypt().is_err());
+
+    let low_iter = KdfParams {
+        memory_kib: 64 * 1024,
+        iterations: 1,
+        parallelism: 4,
+    };
+    assert!(low_iter.validate().is_ok());
+    assert!(low_iter.validate_for_encrypt().is_err());
+
+    // 2. VaultHeader::payload_context() returns Err on invalid/inconsistent container_salt (#20.4).
+    let mut vault = Vec::new();
+    encrypt_stream(
+        &mut Cursor::new(b"ctx-check"),
+        &mut vault,
+        &sample_metadata(),
+        b"CtxCheck!2026",
+        &fast_opts(),
+        |_| {},
+        None,
+    )
+    .unwrap();
+    let (mut hdr, _, _) = rpm_core::header::read_header_and_meta(&mut Cursor::new(&vault)).unwrap();
+    assert!(hdr.payload_context().is_ok());
+
+    hdr.container_size = Some(256 * 1024);
+    hdr.container_salt = Some("not-valid-base64!!!".into());
+    assert!(matches!(
+        hdr.payload_context(),
+        Err(CryptoError::InvalidFormat(_))
+    ));
+
+    hdr.container_salt = None;
+    assert!(matches!(
+        hdr.payload_context(),
+        Err(CryptoError::InvalidFormat(_))
+    ));
+
+    // 3. Passwordless structural integrity check explicitly states AEAD is NOT authenticated (#20.10).
+    let tmp = tempfile::NamedTempFile::new().unwrap();
+    std::fs::write(tmp.path(), &vault).unwrap();
+    let rep = check_integrity(tmp.path()).unwrap();
+    assert!(rep.ok);
+    assert!(
+        rep.message.contains("passwordless")
+            && rep.message.contains("AEAD ciphertext NOT authenticated"),
+        "unexpected integrity report message: {}",
+        rep.message
+    );
+}

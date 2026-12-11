@@ -10,15 +10,29 @@ use zeroize::{Zeroize, ZeroizeOnDrop};
 struct AlignedKey([u8; 32]);
 
 fn os_page_size() -> usize {
-    #[cfg(unix)]
-    {
-        // SAFETY: POSIX `sysconf(_SC_PAGESIZE)` is thread-safe and has no preconditions.
-        let sz = unsafe { libc::sysconf(libc::_SC_PAGESIZE) };
-        if sz > 0 {
-            return sz as usize;
+    static PAGE_SIZE: OnceLock<usize> = OnceLock::new();
+    *PAGE_SIZE.get_or_init(|| {
+        #[cfg(unix)]
+        {
+            // SAFETY: POSIX `sysconf(_SC_PAGESIZE)` is thread-safe and has no preconditions.
+            let sz = unsafe { libc::sysconf(libc::_SC_PAGESIZE) };
+            if sz > 0 && (sz as usize).is_power_of_two() {
+                return sz as usize;
+            }
         }
-    }
-    4096
+        #[cfg(windows)]
+        {
+            use windows_sys::Win32::System::SystemInformation::{GetSystemInfo, SYSTEM_INFO};
+            // SAFETY: `SYSTEM_INFO` is a plain-old-data C struct initialized via zeroed + GetSystemInfo.
+            let mut info: SYSTEM_INFO = unsafe { std::mem::zeroed() };
+            unsafe { GetSystemInfo(&mut info) };
+            let sz = info.dwPageSize as usize;
+            if sz > 0 && sz.is_power_of_two() {
+                return sz;
+            }
+        }
+        4096
+    })
 }
 
 fn page_locks() -> &'static Mutex<HashMap<usize, usize>> {
@@ -256,5 +270,14 @@ mod tests {
             }
         }
         drop(keys);
+    }
+
+    #[test]
+    fn os_page_size_is_valid_power_of_two() {
+        let sz = os_page_size();
+        assert!(
+            sz >= 4096 && sz.is_power_of_two(),
+            "unexpected page size: {sz}"
+        );
     }
 }

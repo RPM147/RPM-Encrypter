@@ -180,7 +180,7 @@ fn cli_recovery_rekey_keyfile_and_corrupt_integrity_exit_codes() {
                 rec_file.to_str().unwrap(),
                 "--password-stdin",
             ],
-            &mut Cursor::new(b"Alpha!1\n".to_vec()),
+            &mut Cursor::new(b"AlphaVault!2026\n".to_vec()),
             &mut Vec::new(),
             &mut Vec::new(),
             Some(KdfParams::fast_test()),
@@ -201,7 +201,7 @@ fn cli_recovery_rekey_keyfile_and_corrupt_integrity_exit_codes() {
                 kf2.to_str().unwrap(),
                 "--password-stdin",
             ],
-            &mut Cursor::new(b"Alpha!1\nBeta!2\n".to_vec()),
+            &mut Cursor::new(b"AlphaVault!2026\nBetaVault!2026\n".to_vec()),
             &mut Vec::new(),
             &mut Vec::new(),
             Some(KdfParams::fast_test()),
@@ -2486,5 +2486,145 @@ fn cli_skipped_symlink_emits_warning_and_strict_mode_aborts() {
         fs::read(src_folder.join("keep.txt")).unwrap(),
         b"keep-me",
         "--strict abort must never wipe sources"
+    );
+}
+
+#[test]
+fn cli_weak_password_policy_rekey_security_note_and_passwordless_inspect() {
+    let dir = tempfile::tempdir().unwrap();
+    let src = dir.path().join("doc.txt");
+    let hidden = dir.path().join("hid.txt");
+    fs::write(&src, b"weak-policy-check").unwrap();
+    fs::write(&hidden, b"hidden-weak-check").unwrap();
+    let out_dir = dir.path().join("out");
+    fs::create_dir_all(&out_dir).unwrap();
+
+    // 1. Encrypt with weak password fails without --allow-weak-password and leaves no vault.
+    let mut err = Vec::new();
+    let code = run_cli_args(
+        [
+            "rpm-encrypter-cli",
+            "encrypt",
+            src.to_str().unwrap(),
+            "-o",
+            out_dir.to_str().unwrap(),
+            "--password-stdin",
+        ],
+        &mut Cursor::new(b"12345\n".to_vec()),
+        &mut Vec::new(),
+        &mut err,
+        Some(KdfParams::fast_test()),
+    );
+    assert_eq!(code, 1);
+    let err_txt = String::from_utf8_lossy(&err);
+    assert!(
+        err_txt.contains("--allow-weak-password"),
+        "expected weak password hint, got: {err_txt}"
+    );
+    assert!(!out_dir.join("doc.txt.vault").exists());
+
+    // 2. Hidden encrypt with strong outer + weak hidden password also refuses without --allow-weak-password.
+    let mut err_h = Vec::new();
+    let code_h = run_cli_args(
+        [
+            "rpm-encrypter-cli",
+            "encrypt",
+            src.to_str().unwrap(),
+            "--hidden",
+            hidden.to_str().unwrap(),
+            "--container-mb",
+            "1",
+            "-o",
+            out_dir.to_str().unwrap(),
+            "--password-stdin",
+        ],
+        &mut Cursor::new(b"StrongOuter!2026#\nabc\n".to_vec()),
+        &mut Vec::new(),
+        &mut err_h,
+        Some(KdfParams::fast_test()),
+    );
+    assert_eq!(code_h, 1);
+    assert!(String::from_utf8_lossy(&err_h).contains("--allow-weak-password"));
+    assert!(!out_dir.join("doc.txt.vault").exists());
+
+    // 3. Encrypt with --allow-weak-password succeeds intentionally.
+    let mut err_ok = Vec::new();
+    let code_ok = run_cli_args(
+        [
+            "rpm-encrypter-cli",
+            "encrypt",
+            src.to_str().unwrap(),
+            "-o",
+            out_dir.to_str().unwrap(),
+            "--allow-weak-password",
+            "--password-stdin",
+        ],
+        &mut Cursor::new(b"12345\n".to_vec()),
+        &mut Vec::new(),
+        &mut err_ok,
+        Some(KdfParams::fast_test()),
+    );
+    assert_eq!(code_ok, 0, "stderr: {}", String::from_utf8_lossy(&err_ok));
+    let vault = out_dir.join("doc.txt.vault");
+    assert!(vault.is_file());
+
+    // 4. Passwordless inspect --integrity-only explicitly states AEAD is NOT authenticated (#20.10).
+    let mut int_out = Vec::new();
+    let int_code = run_cli_args(
+        [
+            "rpm-encrypter-cli",
+            "inspect",
+            vault.to_str().unwrap(),
+            "--integrity-only",
+        ],
+        &mut Cursor::new(Vec::new()),
+        &mut int_out,
+        &mut Vec::new(),
+        Some(KdfParams::fast_test()),
+    );
+    assert_eq!(int_code, 0);
+    let int_txt = String::from_utf8_lossy(&int_out);
+    assert!(
+        int_txt.contains("passwordless") && int_txt.contains("AEAD ciphertext NOT authenticated"),
+        "expected explicit passwordless non-AEAD wording, got: {int_txt}"
+    );
+
+    // 5. Rekey with weak new password refuses without --allow-weak-password, succeeds with it,
+    //    and prints the DEK/recovery persistence warning (#8).
+    let mut rek_err = Vec::new();
+    let rek_fail = run_cli_args(
+        [
+            "rpm-encrypter-cli",
+            "rekey",
+            vault.to_str().unwrap(),
+            "--password-stdin",
+        ],
+        &mut Cursor::new(b"12345\npassword\n".to_vec()),
+        &mut Vec::new(),
+        &mut rek_err,
+        Some(KdfParams::fast_test()),
+    );
+    assert_eq!(rek_fail, 1);
+    assert!(String::from_utf8_lossy(&rek_err).contains("--allow-weak-password"));
+
+    let mut rek_ok_err = Vec::new();
+    let rek_ok = run_cli_args(
+        [
+            "rpm-encrypter-cli",
+            "rekey",
+            vault.to_str().unwrap(),
+            "--allow-weak-password",
+            "--password-stdin",
+        ],
+        &mut Cursor::new(b"12345\npassword\n".to_vec()),
+        &mut Vec::new(),
+        &mut rek_ok_err,
+        Some(KdfParams::fast_test()),
+    );
+    assert_eq!(rek_ok, 0);
+    let note = String::from_utf8_lossy(&rek_ok_err);
+    assert!(
+        note.contains("DEK") && note.contains("recovery"),
+        "expected rekey DEK/recovery persistence note on stderr, got: {note}"
     );
 }

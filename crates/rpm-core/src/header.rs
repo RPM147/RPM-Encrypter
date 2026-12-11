@@ -117,12 +117,9 @@ impl VaultHeader {
         }
     }
 
-    pub fn payload_context(&self) -> [u8; 32] {
-        let container_salt = self
-            .container_salt
-            .as_deref()
-            .and_then(|s| decode_fixed::<SALT_SIZE>(s, "container_salt").ok());
-        payload_context_with_container(
+    pub fn payload_context(&self) -> Result<[u8; 32], CryptoError> {
+        let container_salt = self.container_salt_bytes()?;
+        Ok(payload_context_with_container(
             self.version,
             &self.cipher,
             self.chunk_size,
@@ -130,7 +127,7 @@ impl VaultHeader {
             &self.vault_id,
             self.container_size,
             container_salt.as_ref(),
-        )
+        ))
     }
 }
 
@@ -325,7 +322,7 @@ pub fn decrypt_metadata(
     encrypted_meta: &[u8],
 ) -> Result<VaultMetadata, CryptoError> {
     let nonce = decode_fixed::<AES_NONCE_SIZE>(&header.meta_nonce, "meta_nonce")?;
-    let payload_ctx = header.payload_context();
+    let payload_ctx = header.payload_context()?;
     let cipher =
         Aes256Gcm::new_from_slice(dek.as_bytes()).map_err(|_| CryptoError::CryptoFailure)?;
     let plain = Zeroizing::new(
@@ -504,7 +501,7 @@ pub fn unlock_dek_with_policy(
     auth: Auth<'_>,
     allow_expensive_kdf: bool,
 ) -> Result<SecretKey, CryptoError> {
-    let payload_ctx = header.payload_context();
+    let payload_ctx = header.payload_context()?;
     match auth {
         Auth::Password {
             password,

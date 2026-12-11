@@ -23,6 +23,7 @@ fn fixture(dir: &Path, name: &str) -> String {
                 key.to_str().unwrap(),
                 "--recovery-out",
                 phrase.to_str().unwrap(),
+                "--allow-weak-password",
                 "--password-stdin"
             ],
             &mut Cursor::new(name),
@@ -152,6 +153,7 @@ fn diff_threads_flag_handles_rs_vaults_and_rejects_out_of_range() {
             "--no-compress",
             "--threads",
             "4",
+            "--allow-weak-password",
             "--password-stdin",
         ],
         &mut Cursor::new(b"pw-a\n".to_vec()),
@@ -183,6 +185,7 @@ fn diff_threads_flag_handles_rs_vaults_and_rejects_out_of_range() {
             "--no-compress",
             "--threads",
             "4",
+            "--allow-weak-password",
             "--password-stdin",
         ],
         &mut Cursor::new(b"pw-b\n".to_vec()),

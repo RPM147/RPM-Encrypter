@@ -170,7 +170,7 @@ pub fn ui(ui: &mut egui::Ui, ctx: &egui::Context, state: &mut AppState) {
                 .selected_text(format!("{} MiB", argon_mem / 1024))
                 .show_ui(ui, |ui| {
                     for (kib, label) in [
-                        (16_384, s.argon_16),
+                        (19_456, s.argon_19),
                         (65_536, s.argon_64),
                         (131_072, s.argon_128),
                         (262_144, s.argon_256),

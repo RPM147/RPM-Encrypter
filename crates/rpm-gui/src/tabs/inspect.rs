@@ -238,17 +238,18 @@ fn diff_vault_side_ui(
             ui.add_space(4.0);
             ui.checkbox(use_recovery, s.chk_unlock_rec);
             if *use_recovery {
-                ui.add(
+                let rec_resp = ui.add(
                     egui::TextEdit::multiline(recovery_phrase)
                         .desired_width(f32::INFINITY)
                         .desired_rows(2)
                         .font(egui::TextStyle::Monospace),
                 );
+                theme::clear_text_edit_undoer(ui.ctx(), rec_resp.id);
             } else {
                 ui.add_space(2.0);
                 ui.weak(s.lbl_password);
                 ui.horizontal(|ui| {
-                    theme::form_text_edit(ui, id_salt, password, field_w, row_h, !*show_password);
+                    theme::form_secret_edit(ui, id_salt, password, field_w, row_h, !*show_password);
                     let toggle_lbl = if *show_password {
                         s.btn_hide
                     } else {
@@ -343,15 +344,16 @@ pub fn ui(
         ui.checkbox(&mut state.inspect.use_recovery, s.chk_unlock_rec);
         ui.add_space(4.0);
         if state.inspect.use_recovery {
-            ui.add(
+            let rec_resp = ui.add(
                 egui::TextEdit::multiline(&mut state.inspect.recovery_phrase)
                     .desired_width(f32::INFINITY)
                     .desired_rows(3)
                     .font(egui::TextStyle::Monospace),
             );
+            theme::clear_text_edit_undoer(ui.ctx(), rec_resp.id);
         } else {
             form.row(ui, s.lbl_password, |ui| {
-                theme::form_text_edit(
+                theme::form_secret_edit(
                     ui,
                     "inspect_top",
                     &mut state.inspect.password,

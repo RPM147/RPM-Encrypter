@@ -16,6 +16,7 @@ use std::sync::Arc;
 use rand::rngs::OsRng;
 use rand::RngCore;
 use rpm_core::IntegrityReport;
+use serde::{Deserialize, Serialize};
 
 use crate::atomic::atomic_write;
 use crate::error::StorageError;
@@ -1215,20 +1216,50 @@ impl SplitVolumeWriter {
         }
 
         // Step B: Move all existing parts aside to sibling backups BEFORE promoting any new part.
-        // If any existing part is locked (e.g. open without share-delete on Windows), restore all
-        // previously moved parts cleanly so the original volume stays intact.
-        let mut backed_up: Vec<(PathBuf, PathBuf)> = Vec::with_capacity(to_backup.len());
-        for (i, orig) in to_backup.iter().enumerate() {
-            let bak_parent = parent_or_dot(orig);
-            let bak = bak_parent.join(format!(".rpm_bak_{}.{:03}.part", self.run_hex, i + 1));
-            if let Err(err) = rename_fn(orig, &bak) {
+        // Record a minimal atomic crash-recovery journal first so a crash during Step B-C can
+        // restore every original part deterministically via `recover_split_journal`.
+        let planned_backups: Vec<(PathBuf, PathBuf)> = to_backup
+            .iter()
+            .enumerate()
+            .map(|(i, orig)| {
+                let bak = split_backup_path(orig, &self.run_hex, i + 1);
+                (orig.clone(), bak)
+            })
+            .collect();
+
+        let journal_path = if !planned_backups.is_empty() {
+            let jparent = parent_or_dot(&self.base_target);
+            let jpath = jparent.join(format!(".rpm_split_journal_{}.json", self.run_hex));
+            let journal = SplitCommitJournal {
+                pairs: planned_backups.clone(),
+                promoted_targets: staged.iter().map(|(_, f)| f.clone()).collect(),
+            };
+            let jbytes = serde_json::to_vec(&journal)?;
+            if let Err(err) = crate::atomic::atomic_write(&jpath, |w| {
+                w.write_all(&jbytes)?;
+                Ok(())
+            }) {
+                cleanup_all_staged(staged);
+                return Err(err);
+            }
+            Some(jpath)
+        } else {
+            None
+        };
+
+        let mut backed_up: Vec<(PathBuf, PathBuf)> = Vec::with_capacity(planned_backups.len());
+        for (orig, bak) in planned_backups {
+            if let Err(err) = rename_fn(&orig, &bak) {
                 for (prev_orig, prev_bak) in backed_up.into_iter().rev() {
                     let _ = fs::rename(prev_bak, prev_orig);
+                }
+                if let Some(ref jp) = journal_path {
+                    let _ = fs::remove_file(jp);
                 }
                 cleanup_all_staged(staged);
                 return Err(StorageError::Io(err));
             }
-            backed_up.push((orig.clone(), bak));
+            backed_up.push((orig, bak));
         }
 
         // Step C: Promote every new staged part into its final destination; on any failure,
@@ -1246,10 +1277,21 @@ impl SplitVolumeWriter {
                 for (orig, bak) in backed_up.into_iter().rev() {
                     let _ = fs::rename(bak, orig);
                 }
+                if let Some(ref jp) = journal_path {
+                    let _ = fs::remove_file(jp);
+                }
                 return Err(StorageError::Io(err));
             }
             finals.push(final_path);
         }
+
+        // All new parts are now promoted — remove the crash journal before Step D removes
+        // backups so a Step D backup-unlink error can never cause a rollback of committed parts.
+        if let Some(ref jp) = journal_path {
+            let _ = fs::remove_file(jp);
+        }
+        #[cfg(unix)]
+        crate::atomic::sync_parent_dir(parent_or_dot(&self.base_target));
 
         // Step D: Remove temporary backups of old/obsolete parts; propagate any removal failure
         // rather than silently swallowing it.
@@ -1273,6 +1315,90 @@ impl Drop for SplitVolumeWriter {
     fn drop(&mut self) {
         self.cleanup_staged();
     }
+}
+
+/// Build a sibling backup path that preserves the original part filename (so even without the
+/// journal, a user can tell which volume & part number a backup belongs to) while staying safely
+/// under the 255-byte filesystem component limit.
+fn split_backup_path(orig: &Path, run_hex: &str, idx_one_based: usize) -> PathBuf {
+    let bak_parent = parent_or_dot(orig);
+    let suffix = format!(".rpm_bak_{run_hex}.{idx_one_based:03}.part");
+    let orig_name = orig
+        .file_name()
+        .map(|s| s.to_string_lossy().into_owned())
+        .unwrap_or_else(|| "part".into());
+    // Reserve room for suffix so total filename <= 240 UTF-8 bytes.
+    let max_prefix = 240usize.saturating_sub(suffix.len());
+    let mut prefix = orig_name;
+    if prefix.len() > max_prefix {
+        let mut end = max_prefix;
+        while end > 0 && !prefix.is_char_boundary(end) {
+            end -= 1;
+        }
+        prefix.truncate(end);
+    }
+    bak_parent.join(format!("{prefix}{suffix}"))
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+struct SplitCommitJournal {
+    pairs: Vec<(PathBuf, PathBuf)>,
+    promoted_targets: Vec<PathBuf>,
+}
+
+/// Recover an interrupted split-volume commit using a `.rpm_split_journal_<hex>.json` file
+/// left behind by a power loss or crash during Step B–C of an atomic split replacement.
+///
+/// Restores every backed-up original part to its original path, removes partially promoted
+/// new parts, deletes the journal file, and returns the number of restored parts.
+pub fn recover_split_journal(journal_path: &Path) -> Result<usize, StorageError> {
+    let bytes = fs::read(journal_path)?;
+    let journal: SplitCommitJournal = serde_json::from_slice(&bytes)?;
+
+    let any_backup_exists = journal
+        .pairs
+        .iter()
+        .any(|(_, bak)| fs::symlink_metadata(bak).is_ok());
+
+    let mut restored = 0usize;
+    if any_backup_exists {
+        let orig_keys_with_backup: HashSet<PathDedupKey> = journal
+            .pairs
+            .iter()
+            .filter(|(_, bak)| fs::symlink_metadata(bak).is_ok())
+            .map(|(orig, _)| path_dedup_key(orig))
+            .collect();
+        let all_orig_keys: HashSet<PathDedupKey> = journal
+            .pairs
+            .iter()
+            .map(|(orig, _)| path_dedup_key(orig))
+            .collect();
+
+        // Remove only newly promoted targets: either brand-new trailing parts not in `pairs`,
+        // or paths whose original was already safely moved aside to its backup.
+        for target in &journal.promoted_targets {
+            let key = path_dedup_key(target);
+            if (!all_orig_keys.contains(&key) || orig_keys_with_backup.contains(&key))
+                && fs::symlink_metadata(target).is_ok()
+            {
+                fs::remove_file(target)?;
+            }
+        }
+
+        for (orig, bak) in journal.pairs.iter().rev() {
+            if fs::symlink_metadata(bak).is_ok() {
+                fs::rename(bak, orig)?;
+                restored += 1;
+            }
+        }
+    }
+
+    let _ = fs::remove_file(journal_path);
+    #[cfg(unix)]
+    if let Some(parent) = journal_path.parent().filter(|p| !p.as_os_str().is_empty()) {
+        crate::atomic::sync_parent_dir(parent);
+    }
+    Ok(restored)
 }
 
 impl Write for SplitVolumeWriter {
@@ -1514,6 +1640,8 @@ mod tests {
             let name = entry.unwrap().file_name().to_string_lossy().into_owned();
             name.starts_with(".rpm_tmp_")
                 || name.starts_with(".rpm_bak_")
+                || name.contains(".rpm_bak_")
+                || name.starts_with(".rpm_split_journal_")
                 || name.ends_with(".part")
         })
     }
@@ -1676,5 +1804,55 @@ mod tests {
             os_name_key(OsStr::new("\u{03C3}")),
             os_name_key(OsStr::new("\u{03A3}"))
         );
+    }
+
+    #[test]
+    fn split_backup_naming_preserves_original_stem_and_recover_split_journal_restores_interrupted_commit(
+    ) {
+        let dir = tempfile::tempdir().unwrap();
+
+        // 1. Backup naming keeps original filename and stays <= 240 bytes even for very long UTF-8 names.
+        let orig = dir.path().join("archive.vault.001");
+        let bak = split_backup_path(&orig, "a1b2c3d4e5f6", 1);
+        let bak_name = bak.file_name().unwrap().to_string_lossy();
+        assert!(
+            bak_name.starts_with("archive.vault.001.rpm_bak_a1b2c3d4e5f6.001.part"),
+            "unexpected backup name: {bak_name}"
+        );
+
+        let long_utf8 = format!("{}.vault.001", "ş".repeat(150));
+        let long_bak = split_backup_path(&dir.path().join(long_utf8), "a1b2c3d4e5f6", 2);
+        let long_name = long_bak.file_name().unwrap().to_string_lossy();
+        assert!(long_name.len() <= 240);
+        assert!(long_name.ends_with(".rpm_bak_a1b2c3d4e5f6.002.part"));
+
+        // 2. Simulated power-loss crash mid Step C:
+        //    - Original .001 and .002 were backed up;
+        //    - New .001 was already promoted over orig .001, and brand-new .003 was promoted;
+        //    - Process crashed before promoting .002 or removing journal.
+        let p1 = dir.path().join("vol.vault.001");
+        let p2 = dir.path().join("vol.vault.002");
+        let p3 = dir.path().join("vol.vault.003");
+        let b1 = split_backup_path(&p1, "deadbeef0001", 1);
+        let b2 = split_backup_path(&p2, "deadbeef0001", 2);
+        fs::write(&b1, b"ORIGINAL_PART_1").unwrap();
+        fs::write(&b2, b"ORIGINAL_PART_2").unwrap();
+        fs::write(&p1, b"PARTIAL_NEW_1").unwrap();
+        fs::write(&p3, b"PARTIAL_NEW_3").unwrap();
+
+        let journal_path = dir.path().join(".rpm_split_journal_deadbeef0001.json");
+        let journal = SplitCommitJournal {
+            pairs: vec![(p1.clone(), b1.clone()), (p2.clone(), b2.clone())],
+            promoted_targets: vec![p1.clone(), p2.clone(), p3.clone()],
+        };
+        fs::write(&journal_path, serde_json::to_vec(&journal).unwrap()).unwrap();
+
+        let restored = recover_split_journal(&journal_path).unwrap();
+        assert_eq!(restored, 2);
+        assert_eq!(fs::read(&p1).unwrap(), b"ORIGINAL_PART_1");
+        assert_eq!(fs::read(&p2).unwrap(), b"ORIGINAL_PART_2");
+        assert!(!p3.exists(), "stray newly promoted part 3 must be removed");
+        assert!(!b1.exists() && !b2.exists());
+        assert!(!journal_path.exists());
     }
 }

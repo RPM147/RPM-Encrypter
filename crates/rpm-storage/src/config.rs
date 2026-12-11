@@ -214,25 +214,78 @@ pub fn default_config_path() -> Option<PathBuf> {
         .map(|dirs| dirs.config_dir().join("config.json"))
 }
 
-pub fn load_config_from(path: &Path) -> AppConfig {
+fn backup_corrupt_config(path: &Path) -> Option<PathBuf> {
+    let ts = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0);
+    let fname = path
+        .file_name()
+        .map(|s| s.to_string_lossy().into_owned())
+        .unwrap_or_else(|| "config.json".into());
+    for attempt in 0usize..1000 {
+        let candidate_name = if attempt == 0 {
+            format!("{fname}.corrupt-{ts}")
+        } else {
+            format!("{fname}.corrupt-{ts}_{attempt}")
+        };
+        let backup = path.with_file_name(candidate_name);
+        if fs::symlink_metadata(&backup).is_ok() {
+            continue;
+        }
+        match crate::atomic::rename_noreplace(path, &backup) {
+            Ok(()) => return Some(backup),
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(_) => {
+                // Fallback to copy if rename fails (e.g. permissions / open handle).
+                if let Ok(bytes) = fs::read(path) {
+                    if crate::atomic::atomic_write_private_new(&backup, |w| {
+                        std::io::Write::write_all(w, &bytes)?;
+                        Ok(())
+                    })
+                    .is_ok()
+                    {
+                        return Some(backup);
+                    }
+                }
+                return None;
+            }
+        }
+    }
+    None
+}
+
+/// Load `AppConfig` from `path`, returning `(config, Some(backup_path))` when the file
+/// contained corrupt JSON and was preserved aside before falling back to defaults.
+pub fn load_config_with_status(path: &Path) -> (AppConfig, Option<PathBuf>) {
     match fs::read(path) {
         Ok(bytes) => {
-            let mut cfg: AppConfig = serde_json::from_slice(&bytes).unwrap_or_default();
+            let mut cfg: AppConfig = match serde_json::from_slice(&bytes) {
+                Ok(parsed) => parsed,
+                Err(_) => {
+                    let backup = backup_corrupt_config(path);
+                    return (AppConfig::default(), backup);
+                }
+            };
             cfg.ui_scale_percent = cfg.ui_scale_percent.clamp(80, 150);
             cfg.wipe_passes = cfg.wipe_passes.clamp(1, 5);
             cfg.pipeline_threads = cfg.pipeline_threads.min(MAX_PIPELINE_THREADS as u16);
             cfg.idle_clear_minutes = cfg.idle_clear_minutes.min(MAX_IDLE_CLEAR_MINUTES);
             sanitize_profiles(&mut cfg.encrypt_profiles);
-            if cfg.kdf_params().validate().is_err() {
+            if cfg.kdf_params().validate_for_encrypt().is_err() {
                 let defaults = KdfParams::owasp_default();
                 cfg.argon_memory_kib = defaults.memory_kib;
                 cfg.argon_iterations = defaults.iterations;
                 cfg.argon_parallelism = defaults.parallelism;
             }
-            cfg
+            (cfg, None)
         }
-        Err(_) => AppConfig::default(),
+        Err(_) => (AppConfig::default(), None),
     }
+}
+
+pub fn load_config_from(path: &Path) -> AppConfig {
+    load_config_with_status(path).0
 }
 
 fn ensure_parent_dir(path: &Path) -> std::io::Result<()> {
@@ -416,5 +469,38 @@ mod config_loading_tests {
         assert_eq!(loaded.encrypt_profiles.len(), 2);
         assert_eq!(loaded.encrypt_profiles[0].name, "İş Yedek");
         assert_eq!(loaded.encrypt_profiles[1].name, "Iğdır");
+    }
+
+    #[test]
+    fn corrupt_config_json_is_backed_up_and_below_owasp_kdf_resets_to_default() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("config.json");
+
+        // 1. Corrupt JSON is preserved aside as `config.json.corrupt-*` rather than silently lost.
+        fs::write(&path, b"{corrupt json!!!").unwrap();
+        let (cfg, backup) = load_config_with_status(&path);
+        assert_eq!(cfg, AppConfig::default());
+        let backup_path = backup.expect("corrupt config must produce a backup path");
+        assert!(
+            backup_path
+                .file_name()
+                .unwrap()
+                .to_string_lossy()
+                .starts_with("config.json.corrupt-"),
+            "unexpected backup filename: {}",
+            backup_path.display()
+        );
+        assert_eq!(fs::read(&backup_path).unwrap(), b"{corrupt json!!!");
+
+        // 2. Valid JSON with sub-OWASP KDF (< 19 MiB or < 2 iter) resets KDF to OWASP default.
+        fs::write(
+            &path,
+            r#"{"theme":"Light","argon_memory_kib":16384,"argon_iterations":1,"argon_parallelism":4}"#,
+        )
+        .unwrap();
+        let (loaded, backup2) = load_config_with_status(&path);
+        assert!(backup2.is_none());
+        assert_eq!(loaded.theme, ThemeMode::Light);
+        assert_eq!(loaded.kdf_params(), KdfParams::owasp_default());
     }
 }

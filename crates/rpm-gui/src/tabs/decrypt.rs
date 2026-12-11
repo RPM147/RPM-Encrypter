@@ -147,12 +147,13 @@ pub fn ui(
 
         if state.decrypt.use_recovery {
             ui.label(s.lbl_rec_phrase);
-            ui.add(
+            let rec_resp = ui.add(
                 egui::TextEdit::multiline(&mut state.decrypt.recovery_phrase)
                     .desired_width(f32::INFINITY)
                     .desired_rows(3)
                     .font(egui::TextStyle::Monospace),
             );
+            theme::clear_text_edit_undoer(ui.ctx(), rec_resp.id);
             ui.weak(s.dec_recovery_hidden_note);
             ui.add_space(6.0);
         }
@@ -167,7 +168,7 @@ pub fn ui(
 
         if !state.decrypt.use_recovery {
             form.row(ui, s.lbl_password, |ui| {
-                theme::form_text_edit(
+                theme::form_secret_edit(
                     ui,
                     "decrypt_creds",
                     &mut state.decrypt.password,

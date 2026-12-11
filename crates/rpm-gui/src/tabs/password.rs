@@ -5,7 +5,7 @@ use std::time::Instant;
 use eframe::egui;
 use rpm_storage::config::AppLanguage;
 
-use crate::state::{strength_label_and_color_for, AppState, Tab};
+use crate::state::{strength_label_and_color_from_score, AppState, Tab};
 use crate::theme;
 
 pub fn ui(ui: &mut egui::Ui, ctx: &egui::Context, state: &mut AppState) {
@@ -14,16 +14,18 @@ pub fn ui(ui: &mut egui::Ui, ctx: &egui::Context, state: &mut AppState) {
 
     theme::section_card(ui, |ui| {
         let row_h = theme::form_control_height(ui).max(32.0);
-        ui.add(
+        let gen_resp = ui.add(
             egui::TextEdit::singleline(&mut state.pwgen.generated)
                 .desired_width(f32::INFINITY)
                 .min_size(egui::vec2(0.0, row_h))
                 .align(egui::Align2::LEFT_CENTER)
                 .font(egui::FontId::monospace(15.0)),
         );
+        theme::clear_text_edit_undoer(ui.ctx(), gen_resp.id);
         ui.add_space(6.0);
+        let gen_score = state.pwgen.pw_strength_cache.score(&state.pwgen.generated);
         let (label, frac, color) =
-            strength_label_and_color_for(&state.pwgen.generated, state.config.language);
+            strength_label_and_color_from_score(gen_score, state.config.language);
         ui.horizontal(|ui| {
             ui.label(s.lbl_strength);
             theme::strength_meter(ui, frac, color, label);
@@ -64,6 +66,7 @@ pub fn ui(ui: &mut egui::Ui, ctx: &egui::Context, state: &mut AppState) {
             {
                 state.encrypt.password = state.pwgen.generated.clone();
                 state.encrypt.confirm_password = state.pwgen.generated.clone();
+                state.encrypt.allow_weak_password = false;
                 state.select_tab(Tab::Encrypt);
                 state.set_status(s.status_pw_transferred, false);
             }

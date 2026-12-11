@@ -634,6 +634,15 @@ pub fn styled_singleline_edit<'a>(
         .align(egui::Align2::LEFT_CENTER)
 }
 
+/// Clear `egui::TextEdit`'s internal undo/redo history for a secret input widget so
+/// plaintext password/recovery snapshots do not linger in egui's per-widget state (#20.13).
+pub fn clear_text_edit_undoer(ctx: &egui::Context, id: egui::Id) {
+    if let Some(mut state) = egui::TextEdit::load_state(ctx, id) {
+        state.clear_undoer();
+        state.store(ctx, id);
+    }
+}
+
 /// Single-line form text input sized to exact `(field_w, row_h)` and vertically centered.
 pub fn form_text_edit(
     ui: &mut egui::Ui,
@@ -644,8 +653,26 @@ pub fn form_text_edit(
     password: bool,
 ) -> egui::Response {
     let resp = ui.add(styled_singleline_edit(text, field_w, row_h).password(password));
+    if password {
+        clear_text_edit_undoer(ui.ctx(), resp.id);
+    }
     #[cfg(test)]
     record_form_metric(_group, false, resp.rect);
+    resp
+}
+
+/// Single-line secret input (password/passphrase) that ALWAYS clears egui's internal undoer
+/// even when the user temporarily toggles "Show" visibility (#20.13).
+pub fn form_secret_edit(
+    ui: &mut egui::Ui,
+    group: &'static str,
+    text: &mut String,
+    field_w: f32,
+    row_h: f32,
+    mask: bool,
+) -> egui::Response {
+    let resp = form_text_edit(ui, group, text, field_w, row_h, mask);
+    clear_text_edit_undoer(ui.ctx(), resp.id);
     resp
 }
 

@@ -211,7 +211,7 @@ pub struct Strings {
     pub lbl_argon_mem: &'static str,
     pub lbl_argon_iterations: &'static str,
     pub lbl_argon_parallelism: &'static str,
-    pub argon_16: &'static str,
+    pub argon_19: &'static str,
     pub argon_64: &'static str,
     pub argon_128: &'static str,
     pub argon_256: &'static str,
@@ -374,6 +374,12 @@ pub struct Strings {
     pub status_expensive_kdf_prompt: &'static str,
     pub err_queue_wipe_conflict: &'static str,
     pub err_queue_keyfile_hash: &'static str,
+
+    // Weak password confirmation & corrupt config backup
+    pub warn_weak_pw: &'static str,
+    pub chk_allow_weak_pw: &'static str,
+    pub err_weak_pw_confirm: &'static str,
+    pub warn_corrupt_config_backed_up: &'static str,
 }
 
 pub const TR: Strings = Strings {
@@ -508,12 +514,12 @@ pub const TR: Strings = Strings {
     ins_heading: "İncele ve Bütünlük Denetimi",
     lbl_vault: "Kasa:",
     chk_unlock_rec: "24 kelimelik kurtarma cümlesiyle aç",
-    btn_integrity_check: "Bütünlük Kontrolü (Parolasız)",
+    btn_integrity_check: "Yapısal Kontrol (Parolasız)",
     btn_inspect_meta: "Meta Veriyi İncele",
     err_select_vault: "Mevcut bir kasa dosyası seçin",
     status_checking_integrity: "SHA-256 ve başlık/parça yapısı doğrulanıyor...",
     status_inspecting: "Şifreli kasa başlığı inceleniyor...",
-    ins_actions_note: "Not: 'Onar' yalnızca Reed-Solomon kasalarda çalışır ve dosyayı yerinde günceller. Parolasız bütünlük kontrolü Stealth kasalarda yalnızca SHA-256 hesaplar.",
+    ins_actions_note: "Not: Parolasız yapısal kontrol yalnızca başlık/çerçeve, RS paritesi ve SHA-256'yı denetler — AEAD şifre bütünlüğünü doğrulamaz (Stealth kasalarda yalnızca SHA-256 hesaplar). 'Onar' yalnızca Reed-Solomon kasalarda çalışır.",
     ins_default_results: "Bir dosya seçip Bütünlük Kontrolü veya Meta Veriyi İncele düğmesine tıklayın.",
     ins_selective_heading: "Seçici Dosya Çıkarma",
     ins_preview_limits_note: "Önizleme (yalnızca RAM): En fazla 16 MiB UTF-8 metin (arama + satır no), PNG/JPEG/WebP/GIF/BMP görsel (yakınlaştırma/döndürme) ve ikili dosyalar için salt-okunur Hex görünümü desteklenir.",
@@ -537,7 +543,7 @@ pub const TR: Strings = Strings {
 
     rek_heading: "Anahtar Değiştir (O(1) Başlık Döndürme)",
     rek_subtitle: "Veri parçalarını yeniden şifrelemeden kasa parolasını ve keyfile bağını anında günceller.",
-    rek_limits_note: "Kısıtlar: Yalnızca standart (dolgusuz, Stealth dışı, Reed-Solomon dışı) kasalarda çalışır. Dolgulu, gizli bölmeli, Stealth veya RS kasalar için kasayı çözüp yeniden şifreleyin. Kurtarma cümlesiyle çalıştırılamaz ve mevcut 24 kelimelik kurtarma cümlesini değiştirmez.",
+    rek_limits_note: "Kısıtlar ve Güvenlik: Yalnızca standart (dolgusuz, Stealth dışı, Reed-Solomon dışı) kasalarda çalışır; kurtarma cümlesiyle çalışmaz. Re-Key mevcut DEK'i ve 24 kelimelik kurtarma slotunu DEĞİŞTİRMEZ — eski parola + eski bir kasa kopyasına veya sızmış kurtarma cümlesine sahip biri yenilenen kasayı hâlâ çözebilir. Sızıntı durumunda kasayı çözüp yeni bir kasa olarak yeniden şifreleyin.",
     lbl_current_pw: "Mevcut Parola:",
     lbl_current_kf: "Mevcut Keyfile:",
     lbl_new_pw: "Yeni Parola:",
@@ -575,7 +581,7 @@ pub const TR: Strings = Strings {
     lbl_argon_mem: "Argon2id Belleği:",
     lbl_argon_iterations: "Argon2id Tekrar (İterasyon):",
     lbl_argon_parallelism: "Argon2id Paralellik:",
-    argon_16: "16 MiB (Hızlı)",
+    argon_19: "19 MiB (OWASP Asgari)",
     argon_64: "64 MiB (OWASP Varsayılanı)",
     argon_128: "128 MiB",
     argon_256: "256 MiB (Yüksek)",
@@ -645,7 +651,7 @@ pub const TR: Strings = Strings {
     preflight_fit_exceeds: "SEÇİLİ KONTEYNERE SIĞMAZ",
 
     btn_reveal_folder: "Klasörde Göster",
-    btn_verify_now: "Şimdi Doğrula",
+    btn_verify_now: "Yapıyı Doğrula (Parolasız)",
     queue_heading: "Toplu İş Kuyruğu",
     btn_add_to_queue: "Kuyruğa Ekle",
     btn_queue_short: "+ Kuyruk",
@@ -727,6 +733,11 @@ pub const TR: Strings = Strings {
     status_expensive_kdf_prompt: "Yüksek KDF maliyeti için kullanıcı onayı bekleniyor",
     err_queue_wipe_conflict: "Kuyruk güvenli silme çakışması: Bir işin güvenli silme hedefi başka bir işin kaynak, anahtar dosyası veya çıktı yoluyla çakışıyor",
     err_queue_keyfile_hash: "Kuyruğa eklerken anahtar dosyası okunamadı",
+
+    warn_weak_pw: "Uyarı: Parola çok zayıf (zxcvbn < 2). Daha güçlü bir parola seçmeniz önerilir.",
+    chk_allow_weak_pw: "Zayıf parolayla devam et (riski anlıyorum)",
+    err_weak_pw_confirm: "Zayıf parola tespit edildi (zxcvbn < 2); devam etmek için daha güçlü bir parola girin veya 'Zayıf parolayla devam et' kutusunu işaretleyin",
+    warn_corrupt_config_backed_up: "Uyarı: Bozuk config.json dosyası yedeklendi ve varsayılan ayarlar yüklendi",
 };
 
 pub const EN: Strings = Strings {
@@ -861,12 +872,12 @@ pub const EN: Strings = Strings {
     ins_heading: "Inspect & Integrity Check",
     lbl_vault: "Vault:",
     chk_unlock_rec: "Unlock with 24-word recovery phrase",
-    btn_integrity_check: "Integrity Check (No Password)",
+    btn_integrity_check: "Structural Check (No Password)",
     btn_inspect_meta: "Inspect Metadata",
     err_select_vault: "Select an existing file",
     status_checking_integrity: "Computing SHA-256 & header check...",
     status_inspecting: "Inspecting encrypted header...",
-    ins_actions_note: "Note: 'Repair' works only on Reed-Solomon vaults and updates the file in place. Passwordless integrity check computes SHA-256 only for Stealth files.",
+    ins_actions_note: "Note: Passwordless structural check verifies header/chunk framing, RS parity, and SHA-256 only — it does NOT authenticate AEAD ciphertext (and computes SHA-256 only for Stealth files). 'Repair' works only on Reed-Solomon vaults.",
     ins_default_results: "Select a file and click Integrity Check or Inspect Metadata.",
     ins_selective_heading: "Selective File Extraction",
     ins_preview_limits_note: "Preview (RAM-only): Supports UTF-8 text (search + line numbers), PNG/JPEG/WebP/GIF/BMP images (zoom/rotate), and read-only Hex view for binary files up to 16 MiB.",
@@ -890,7 +901,7 @@ pub const EN: Strings = Strings {
 
     rek_heading: "Re-Key (O(1) Key Envelope Rotation)",
     rek_subtitle: "Re-wraps the DEK under a new password/keyfile without decrypting payload chunks.",
-    rek_limits_note: "Limits: Supported only for standard vaults (unpadded, non-Stealth, non-Reed-Solomon). For padded, hidden, Stealth, or RS vaults, decrypt and re-encrypt instead. Cannot run with a recovery phrase and keeps the existing 24-word recovery phrase unchanged.",
+    rek_limits_note: "Limits & Security: Supported only for standard vaults (unpadded, non-Stealth, non-Reed-Solomon); cannot run with a recovery phrase. Re-Key does NOT rotate the DEK or 24-word recovery slot — anyone with an older vault copy + old password, or a leaked recovery phrase, can still decrypt the rekeyed vault. After a credential leak, decrypt and re-encrypt into a fresh vault instead.",
     lbl_current_pw: "Current Password:",
     lbl_current_kf: "Current Keyfile:",
     lbl_new_pw: "New Password:",
@@ -928,7 +939,7 @@ pub const EN: Strings = Strings {
     lbl_argon_mem: "Argon2id Memory:",
     lbl_argon_iterations: "Argon2id Iterations:",
     lbl_argon_parallelism: "Argon2id Parallelism:",
-    argon_16: "16 MiB (Fast)",
+    argon_19: "19 MiB (OWASP Min)",
     argon_64: "64 MiB (OWASP Default)",
     argon_128: "128 MiB",
     argon_256: "256 MiB (High)",
@@ -998,7 +1009,7 @@ pub const EN: Strings = Strings {
     preflight_fit_exceeds: "EXCEEDS SELECTED CONTAINER",
 
     btn_reveal_folder: "Show in Folder",
-    btn_verify_now: "Verify Now",
+    btn_verify_now: "Verify Structure (No Password)",
     queue_heading: "Batch Job Queue",
     btn_add_to_queue: "Add to Queue",
     btn_queue_short: "+ Queue",
@@ -1080,6 +1091,11 @@ pub const EN: Strings = Strings {
     status_expensive_kdf_prompt: "Confirmation required for expensive KDF parameters",
     err_queue_wipe_conflict: "Queue secure-wipe conflict: a job's wipe target overlaps another queued or active job's sources, keyfile, or output path",
     err_queue_keyfile_hash: "Failed to hash keyfile while enqueueing job",
+
+    warn_weak_pw: "Warning: Password is weak (zxcvbn < 2). A stronger passphrase is recommended.",
+    chk_allow_weak_pw: "Proceed with weak password (I understand the risk)",
+    err_weak_pw_confirm: "Weak password detected (zxcvbn < 2); enter a stronger password or check 'Proceed with weak password' to continue",
+    warn_corrupt_config_backed_up: "Warning: Corrupt config.json was backed up and defaults were loaded",
 };
 
 pub fn strings(lang: AppLanguage) -> &'static Strings {

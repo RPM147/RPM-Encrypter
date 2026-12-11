@@ -124,9 +124,9 @@ fn gui_settings_theme_lang_scale_and_all_tabs_headless_render_matrix() {
                 let scale_step = usize::from(scale / 10);
                 let compress = scale_step.is_multiple_of(2);
                 let passes = (scale_step % 5 + 1) as u8;
-                let mem = [16_384, 65_536, 131_072, 262_144][scale_step % 4];
+                let mem = [19_456, 65_536, 131_072, 262_144][scale_step % 4];
                 seen_mem.insert(mem);
-                let iters = [1, 3, 10][usize::from(passes) % 3];
+                let iters = [2, 3, 10][usize::from(passes) % 3];
                 let par = [1, 4, 16][scale_step % 3];
 
                 st.config.theme = theme;

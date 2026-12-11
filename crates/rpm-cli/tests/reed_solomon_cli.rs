@@ -36,7 +36,13 @@ fn passwordless_repair_and_transparent_vault_commands() {
         2
     );
     success(
-        &["encrypt", &src, "--reed-solomon", "--password-stdin"],
+        &[
+            "encrypt",
+            &src,
+            "--reed-solomon",
+            "--allow-weak-password",
+            "--password-stdin",
+        ],
         "pw\n",
     );
     let vault = path("note.vault");

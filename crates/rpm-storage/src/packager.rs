@@ -413,9 +413,13 @@ impl<'a> PackFileReader<'a> {
         }
     }
 
-    fn finish(mut self) -> (u64, Option<[u8; 32]>) {
+    fn finish(mut self) -> (u64, Option<[u8; 32]>, File) {
         self.flush_progress();
-        (self.bytes_read, self.hasher.map(|h| h.finalize().into()))
+        (
+            self.bytes_read,
+            self.hasher.map(|h| h.finalize().into()),
+            self.inner.into_inner(),
+        )
     }
 }
 
@@ -446,6 +450,7 @@ struct PackState<'a> {
     total_bytes: u64,
     cancel: Option<&'a AtomicBool>,
     excluded: Option<&'a OutputExclusion>,
+    expected_files: Option<&'a mut HashMap<String, u64>>,
     wipe_plan: Option<&'a mut PackedWipePlan>,
     on_skip: &'a mut dyn FnMut(&str),
     on_source_bytes: &'a mut dyn FnMut(u64),
@@ -503,6 +508,27 @@ fn append_recursive<W: Write>(
             )));
         }
         let file_len = fmeta.len();
+        if let Some(expected) = state.expected_files.as_deref_mut() {
+            match expected.remove(arc_path) {
+                Some(manifest_len) if manifest_len == file_len => {}
+                Some(manifest_len) => {
+                    return Err(io::Error::new(
+                        io::ErrorKind::InvalidData,
+                        format!(
+                            "source file size changed between manifest scan and packing {arc_path}: manifest={manifest_len}, current={file_len}"
+                        ),
+                    )
+                    .into());
+                }
+                None => {
+                    return Err(io::Error::new(
+                        io::ErrorKind::InvalidData,
+                        format!("source file appeared after manifest scan: {arc_path}"),
+                    )
+                    .into());
+                }
+            }
+        }
         state.total_bytes = state
             .total_bytes
             .checked_add(file_len)
@@ -538,11 +564,29 @@ fn append_recursive<W: Write>(
             check_cancelled(state.cancel)?;
             return Err(StorageError::Io(err));
         }
-        let (bytes_read, sha256) = pack_reader.finish();
+        let (bytes_read, sha256, mut finished_file) = pack_reader.finish();
         if bytes_read != file_len {
             return Err(io::Error::new(
                 io::ErrorKind::UnexpectedEof,
                 format!("source file shortened while packing {arc_path}: expected {file_len} bytes, read {bytes_read}"),
+            )
+            .into());
+        }
+        // Detect concurrent file growth (#13): `file.take(file_len)` stops at `file_len`,
+        // so check both final file metadata length and an explicit 1-byte EOF probe.
+        let final_len = finished_file.metadata()?.len();
+        if final_len != file_len {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                format!("source file grew/changed while packing {arc_path}: expected {file_len} bytes, now {final_len}"),
+            )
+            .into());
+        }
+        let mut eof_probe = [0u8; 1];
+        if finished_file.read(&mut eof_probe)? != 0 {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                format!("source file grew while packing {arc_path}: extra bytes observed past {file_len}"),
             )
             .into());
         }
@@ -627,6 +671,7 @@ pub(crate) fn pack_sources_excluding<W: Write>(
         UnpackLimits::default(),
         cancel,
         excluded,
+        None,
         false,
         on_skip,
         |_| {},
@@ -642,18 +687,26 @@ pub(crate) fn pack_sources_with_options<W: Write>(
     limits: UnpackLimits,
     cancel: Option<&AtomicBool>,
     excluded: Option<&OutputExclusion>,
+    expected_manifest: Option<&[FileManifestEntry]>,
     capture_wipe_plan: bool,
     mut on_skip: impl FnMut(&str),
     mut on_source_bytes: impl FnMut(u64),
 ) -> Result<PackedWipePlan, StorageError> {
     let roots = assign_unique_roots(sources);
     let mut plan = PackedWipePlan::default();
+    let mut expected_map: Option<HashMap<String, u64>> = expected_manifest.map(|entries| {
+        entries
+            .iter()
+            .map(|e| (e.path.clone(), e.size))
+            .collect::<HashMap<_, _>>()
+    });
     let mut state = PackState {
         limits,
         entries_seen: 0,
         total_bytes: 0,
         cancel,
         excluded,
+        expected_files: expected_map.as_mut(),
         wipe_plan: capture_wipe_plan.then_some(&mut plan),
         on_skip: &mut on_skip,
         on_source_bytes: &mut on_source_bytes,
@@ -675,6 +728,17 @@ pub(crate) fn pack_sources_with_options<W: Write>(
         }
         let inner = builder.into_inner()?;
         drop(inner);
+    }
+    if let Some(remaining) = expected_map {
+        if let Some((missing_path, _)) = remaining.into_iter().next() {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                format!(
+                    "source file disappeared between manifest scan and packing: {missing_path}"
+                ),
+            )
+            .into());
+        }
     }
     Ok(plan)
 }
@@ -733,6 +797,7 @@ pub(crate) fn sanitize_archive_path(
 /// reserved DOS device names (`CON`, `PRN`, `AUX`, `NUL`, `COM1..9`, `LPT1..9`, `CONIN$`,
 /// `CONOUT$`, with or without extensions/trailing spaces), forbidden characters (`:`, `<`, `>`,
 /// `"`, `|`, `?`, `*`, ASCII control characters), or trailing `.` / space (silently stripped by Win32).
+#[cfg_attr(not(windows), allow(dead_code))]
 pub(crate) fn is_windows_unsafe_component(part: &str) -> bool {
     if part.is_empty() || part.ends_with('.') || part.ends_with(' ') {
         return true;
@@ -779,6 +844,7 @@ pub(crate) fn is_windows_unsafe_component(part: &str) -> bool {
 }
 
 /// Validate that every component of `rel` is safe to materialize on Windows filesystems.
+#[cfg_attr(not(windows), allow(dead_code))]
 pub(crate) fn validate_windows_extract_path(rel: &Path) -> Result<(), StorageError> {
     for comp in rel.components() {
         if let Component::Normal(part) = comp {
@@ -908,6 +974,13 @@ fn unpack_tar_stream<R: Read>(
                 }
             }
             out_file.flush()?;
+            // Best-effort restore of original file modification timestamp (#20.9).
+            if let Ok(mtime) = entry.header().mtime() {
+                if mtime > 0 {
+                    let ts = std::time::UNIX_EPOCH + std::time::Duration::from_secs(mtime);
+                    let _ = out_file.set_modified(ts);
+                }
+            }
             file_count += 1;
         }
         Ok(())
@@ -1239,8 +1312,129 @@ mod tests {
         std::fs::write(&p1, b"one").unwrap();
         std::fs::write(&p2, b"two").unwrap();
 
-        let err = super::collect_manifest(std::slice::from_ref(&folder), false, None, None, None)
-            .unwrap_err();
+        let err = super::collect_manifest(std::slice::from_ref(&folder), false, None).unwrap_err();
         assert!(matches!(err, crate::StorageError::InvalidPath(_)));
+    }
+
+    #[test]
+    fn pack_sources_detects_pass1_to_pass2_size_and_file_drift() {
+        let dir = tempfile::tempdir().unwrap();
+        let folder = dir.path().join("src");
+        std::fs::create_dir_all(&folder).unwrap();
+        let file = folder.join("growing.bin");
+        std::fs::write(&file, b"initial").unwrap();
+
+        let meta = super::collect_manifest(std::slice::from_ref(&folder), false, None).unwrap();
+
+        // 1. File grows between Pass 1 (manifest) and Pass 2 (pack) -> rejected.
+        std::fs::write(&file, b"initial_plus_appended_bytes").unwrap();
+        let mut sink = Vec::new();
+        let err = super::pack_sources_with_options(
+            std::slice::from_ref(&folder),
+            &mut sink,
+            false,
+            super::UnpackLimits::default(),
+            None,
+            None,
+            Some(&meta.files),
+            false,
+            |_| {},
+            |_| {},
+        )
+        .unwrap_err();
+        assert!(
+            err.to_string().contains("size changed"),
+            "expected size-drift error, got: {err}"
+        );
+
+        // 2. Restore original size, but add an extra file between Pass 1 and Pass 2 -> rejected.
+        std::fs::write(&file, b"initial").unwrap();
+        let extra = folder.join("late_file.txt");
+        std::fs::write(&extra, b"surprise").unwrap();
+        let mut sink2 = Vec::new();
+        let err2 = super::pack_sources_with_options(
+            std::slice::from_ref(&folder),
+            &mut sink2,
+            false,
+            super::UnpackLimits::default(),
+            None,
+            None,
+            Some(&meta.files),
+            false,
+            |_| {},
+            |_| {},
+        )
+        .unwrap_err();
+        assert!(
+            err2.to_string().contains("appeared after manifest scan"),
+            "expected appeared-file error, got: {err2}"
+        );
+
+        // 3. Remove both files so Pass 1 file disappears before Pass 2 -> rejected.
+        std::fs::remove_file(&extra).unwrap();
+        std::fs::remove_file(&file).unwrap();
+        let mut sink3 = Vec::new();
+        let err3 = super::pack_sources_with_options(
+            std::slice::from_ref(&folder),
+            &mut sink3,
+            false,
+            super::UnpackLimits::default(),
+            None,
+            None,
+            Some(&meta.files),
+            false,
+            |_| {},
+            |_| {},
+        )
+        .unwrap_err();
+        assert!(
+            err3.to_string().contains("disappeared"),
+            "expected disappeared-file error, got: {err3}"
+        );
+    }
+
+    #[test]
+    fn pack_sources_deterministically_aborts_when_source_file_grows_mid_read() {
+        use std::io::Write;
+
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("growing_mid_read.bin");
+        // > 64 KiB so `on_source_bytes` triggers mid-read.
+        std::fs::write(&file, vec![0x22u8; 160 * 1024]).unwrap();
+
+        let grow_target = file.clone();
+        let grew = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let grew_cb = std::sync::Arc::clone(&grew);
+        let mut sink = Vec::new();
+        let err = super::pack_sources_with_options(
+            std::slice::from_ref(&file),
+            &mut sink,
+            false,
+            super::UnpackLimits::default(),
+            None,
+            None,
+            None,
+            false,
+            |_| {},
+            move |_| {
+                if !grew_cb.swap(true, std::sync::atomic::Ordering::Relaxed) {
+                    let mut f = std::fs::OpenOptions::new()
+                        .append(true)
+                        .open(&grow_target)
+                        .unwrap();
+                    f.write_all(b"APPENDED_MID_STREAM_DATA").unwrap();
+                    f.flush().unwrap();
+                }
+            },
+        )
+        .unwrap_err();
+        assert!(
+            grew.load(std::sync::atomic::Ordering::Relaxed),
+            "on_source_bytes callback must have fired mid-read"
+        );
+        assert!(
+            err.to_string().contains("grew"),
+            "expected growing-file abort error, got: {err}"
+        );
     }
 }

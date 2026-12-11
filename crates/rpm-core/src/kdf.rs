@@ -20,6 +20,12 @@ pub const UNCONFIRMED_MAX_KDF_MEMORY_KIB: u32 = 1024 * 1024; // 1 GiB
 pub const UNCONFIRMED_MAX_KDF_ITERATIONS: u32 = 16;
 pub const UNCONFIRMED_MAX_KDF_PARALLELISM: u32 = 16;
 
+/// OWASP minimum recommended Argon2id baseline for creating new vaults / rekeying (`19 MiB / 2 / 1`).
+/// Decryption keeps `8 MiB / 1 / 1` acceptance for legacy vaults and fast integration tests.
+pub const MIN_ENCRYPT_KDF_MEMORY_KIB: u32 = 19 * 1024; // 19 MiB
+pub const MIN_ENCRYPT_KDF_ITERATIONS: u32 = 2;
+pub const MIN_ENCRYPT_KDF_PARALLELISM: u32 = 1;
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct KdfParams {
     pub memory_kib: u32,
@@ -79,6 +85,31 @@ impl KdfParams {
         Ok(())
     }
 
+    /// Enforce OWASP minimum Argon2id floor (`19 MiB` RAM, `2` iterations, `1` lane)
+    /// for creating or rekeying production vaults.
+    pub fn validate_for_encrypt(&self) -> Result<(), CryptoError> {
+        self.validate()?;
+        if self.memory_kib < MIN_ENCRYPT_KDF_MEMORY_KIB {
+            return Err(CryptoError::InvalidFormat(format!(
+                "Argon2 memory_kib ({}) is below OWASP encryption minimum ({MIN_ENCRYPT_KDF_MEMORY_KIB} KiB)",
+                self.memory_kib
+            )));
+        }
+        if self.iterations < MIN_ENCRYPT_KDF_ITERATIONS {
+            return Err(CryptoError::InvalidFormat(format!(
+                "Argon2 iterations ({}) is below OWASP encryption minimum ({MIN_ENCRYPT_KDF_ITERATIONS})",
+                self.iterations
+            )));
+        }
+        if self.parallelism < MIN_ENCRYPT_KDF_PARALLELISM {
+            return Err(CryptoError::InvalidFormat(format!(
+                "Argon2 parallelism ({}) is below minimum ({MIN_ENCRYPT_KDF_PARALLELISM})",
+                self.parallelism
+            )));
+        }
+        Ok(())
+    }
+
     /// Returns `true` when this KDF profile exceeds the default unconfirmed unlock ceiling
     /// (`1 GiB` RAM, `16` iterations, `16` lanes).
     pub const fn exceeds_unconfirmed_limits(&self) -> bool {
@@ -110,17 +141,16 @@ impl KdfParams {
 /// Stream any keyfile of arbitrary size through SHA-256 without buffering the file.
 pub fn hash_keyfile_reader(reader: &mut impl Read) -> Result<SecretKey, CryptoError> {
     let mut hasher = Sha256::new();
-    let mut buf = [0u8; 64 * 1024];
+    let mut buf = Zeroizing::new([0u8; 64 * 1024]);
     let mut total = 0usize;
     loop {
-        let n = reader.read(&mut buf)?;
+        let n = reader.read(&mut buf[..])?;
         if n == 0 {
             break;
         }
         hasher.update(&buf[..n]);
         total += n;
     }
-    buf.zeroize();
     if total == 0 {
         return Err(CryptoError::InvalidFormat("keyfile cannot be empty".into()));
     }

@@ -63,12 +63,13 @@ pub(crate) fn long_fs_path(path: &Path) -> Cow<'_, Path> {
     Cow::Borrowed(path)
 }
 
-/// Platform-native stable file identity (volume serial + NTFS file index on Windows;
+/// Platform-native stable file identity (volume serial + 128-bit NTFS/ReFS file ID on Windows;
 /// device + inode on Unix).
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub struct FileIdentity {
     pub volume_id: u64,
     pub file_id: u64,
+    pub file_id_high: u64,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -83,19 +84,50 @@ pub(crate) fn file_handle_info(file: &File) -> io::Result<FileHandleInfo> {
     use std::os::windows::io::AsRawHandle;
     use windows_sys::Win32::Foundation::HANDLE;
     use windows_sys::Win32::Storage::FileSystem::{
-        GetFileInformationByHandle, BY_HANDLE_FILE_INFORMATION,
+        FileIdInfo, GetFileInformationByHandle, GetFileInformationByHandleEx,
+        BY_HANDLE_FILE_INFORMATION, FILE_ID_INFO,
     };
 
+    let handle = file.as_raw_handle() as HANDLE;
     let mut info: BY_HANDLE_FILE_INFORMATION = unsafe { std::mem::zeroed() };
-    let ok = unsafe { GetFileInformationByHandle(file.as_raw_handle() as HANDLE, &mut info) };
+    let ok = unsafe { GetFileInformationByHandle(handle, &mut info) };
     if ok == 0 {
         return Err(io::Error::last_os_error());
     }
-    Ok(FileHandleInfo {
-        identity: FileIdentity {
+
+    // Prefer 128-bit FileIdInfo (required for ReFS; supported on NTFS/Win8+) and fall back to
+    // 64-bit BY_HANDLE_FILE_INFORMATION on filesystems that do not support FileIdInfo.
+    let mut id_info: FILE_ID_INFO = unsafe { std::mem::zeroed() };
+    let ok_id = unsafe {
+        GetFileInformationByHandleEx(
+            handle,
+            FileIdInfo,
+            (&mut id_info as *mut FILE_ID_INFO).cast(),
+            std::mem::size_of::<FILE_ID_INFO>() as u32,
+        )
+    };
+    let identity = if ok_id != 0 {
+        let lo = u64::from_le_bytes(id_info.FileId.Identifier[..8].try_into().unwrap_or([0; 8]));
+        let hi = u64::from_le_bytes(
+            id_info.FileId.Identifier[8..16]
+                .try_into()
+                .unwrap_or([0; 8]),
+        );
+        FileIdentity {
+            volume_id: id_info.VolumeSerialNumber,
+            file_id: lo,
+            file_id_high: hi,
+        }
+    } else {
+        FileIdentity {
             volume_id: u64::from(info.dwVolumeSerialNumber),
             file_id: (u64::from(info.nFileIndexHigh) << 32) | u64::from(info.nFileIndexLow),
-        },
+            file_id_high: 0,
+        }
+    };
+
+    Ok(FileHandleInfo {
+        identity,
         nlink: u64::from(info.nNumberOfLinks),
         len: (u64::from(info.nFileSizeHigh) << 32) | u64::from(info.nFileSizeLow),
     })
@@ -110,6 +142,7 @@ pub(crate) fn file_handle_info(file: &File) -> io::Result<FileHandleInfo> {
         identity: FileIdentity {
             volume_id: meta.dev(),
             file_id: meta.ino(),
+            file_id_high: 0,
         },
         nlink: meta.nlink(),
         len: meta.len(),
@@ -166,33 +199,49 @@ fn windows_is_symlink_reparse(file: &File, fs_path: &Path) -> bool {
     }
 }
 
-fn open_regular_file(
+fn open_regular_file_opts(
     path: &Path,
     writable: bool,
     share_write: bool,
+    request_delete: bool,
+    allow_share_delete: bool,
 ) -> Result<File, OpenRegularError> {
     #[cfg(windows)]
     {
         use std::os::windows::fs::{MetadataExt, OpenOptionsExt};
         use windows_sys::Win32::Storage::FileSystem::{
-            FILE_ATTRIBUTE_REPARSE_POINT, FILE_FLAG_OPEN_REPARSE_POINT, FILE_SHARE_DELETE,
-            FILE_SHARE_READ, FILE_SHARE_WRITE,
+            DELETE, FILE_ATTRIBUTE_REPARSE_POINT, FILE_FLAG_OPEN_REPARSE_POINT, FILE_GENERIC_READ,
+            FILE_GENERIC_WRITE, FILE_SHARE_DELETE, FILE_SHARE_READ, FILE_SHARE_WRITE,
         };
 
         let fs_path = long_fs_path(path);
-        let share = if share_write {
-            FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE
-        } else {
-            FILE_SHARE_READ | FILE_SHARE_DELETE
+        let mut share = FILE_SHARE_READ;
+        if share_write {
+            share |= FILE_SHARE_WRITE;
+        }
+        if allow_share_delete {
+            share |= FILE_SHARE_DELETE;
+        }
+
+        let open_once = |reparse_flag: bool| -> io::Result<File> {
+            let mut opts = OpenOptions::new();
+            if request_delete {
+                let mut access = FILE_GENERIC_READ | DELETE;
+                if writable {
+                    access |= FILE_GENERIC_WRITE;
+                }
+                opts.access_mode(access);
+            } else {
+                opts.read(true).write(writable);
+            }
+            opts.share_mode(share);
+            if reparse_flag {
+                opts.custom_flags(FILE_FLAG_OPEN_REPARSE_POINT);
+            }
+            opts.open(&fs_path)
         };
 
-        let file = OpenOptions::new()
-            .read(true)
-            .write(writable)
-            .share_mode(share)
-            .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT)
-            .open(&fs_path)
-            .map_err(OpenRegularError::Io)?;
+        let file = open_once(true).map_err(OpenRegularError::Io)?;
 
         let is_reparse = file
             .metadata()
@@ -206,12 +255,7 @@ fn open_regular_file(
         }
         // Benign non-symlink reparse point (e.g. cloud placeholder): reopen normally so reads hydrate.
         drop(file);
-        let reopened = OpenOptions::new()
-            .read(true)
-            .write(writable)
-            .share_mode(share)
-            .open(&fs_path)
-            .map_err(OpenRegularError::Io)?;
+        let reopened = open_once(false).map_err(OpenRegularError::Io)?;
         if windows_is_symlink_reparse(&reopened, &fs_path) {
             return Err(OpenRegularError::Symlink);
         }
@@ -221,7 +265,7 @@ fn open_regular_file(
     {
         use std::os::unix::fs::OpenOptionsExt;
 
-        let _ = share_write;
+        let _ = (share_write, request_delete, allow_share_delete);
         match OpenOptions::new()
             .read(true)
             .write(writable)
@@ -235,13 +279,76 @@ fn open_regular_file(
     }
     #[cfg(not(any(windows, unix)))]
     {
-        let _ = share_write;
+        let _ = (share_write, request_delete, allow_share_delete);
         OpenOptions::new()
             .read(true)
             .write(writable)
             .open(path)
             .map_err(OpenRegularError::Io)
     }
+}
+
+fn open_regular_file(
+    path: &Path,
+    writable: bool,
+    share_write: bool,
+) -> Result<File, OpenRegularError> {
+    open_regular_file_opts(path, writable, share_write, false, true)
+}
+
+/// Delete an already-verified open file handle atomically on Windows via
+/// `SetFileInformationByHandle` (`FileDispositionInfoEx` with POSIX unlink semantics,
+/// falling back to `FileDispositionInfo`), eliminating path-based TOCTOU after overwrite.
+/// On Unix, drops the handle and unlinks `fs_path` (paired with `unix_path_identity_changed`).
+#[cfg(windows)]
+fn delete_open_file(file: File, _fs_path: &Path) -> io::Result<()> {
+    use std::os::windows::io::AsRawHandle;
+    use windows_sys::Win32::Foundation::HANDLE;
+    use windows_sys::Win32::Storage::FileSystem::{
+        FileDispositionInfo, FileDispositionInfoEx, SetFileInformationByHandle,
+        FILE_DISPOSITION_FLAG_DELETE, FILE_DISPOSITION_FLAG_POSIX_SEMANTICS, FILE_DISPOSITION_INFO,
+        FILE_DISPOSITION_INFO_EX,
+    };
+
+    let handle = file.as_raw_handle() as HANDLE;
+    let ex = FILE_DISPOSITION_INFO_EX {
+        Flags: FILE_DISPOSITION_FLAG_DELETE | FILE_DISPOSITION_FLAG_POSIX_SEMANTICS,
+    };
+    let ok_ex = unsafe {
+        SetFileInformationByHandle(
+            handle,
+            FileDispositionInfoEx,
+            (&ex as *const FILE_DISPOSITION_INFO_EX).cast(),
+            std::mem::size_of::<FILE_DISPOSITION_INFO_EX>() as u32,
+        )
+    };
+    if ok_ex != 0 {
+        drop(file);
+        return Ok(());
+    }
+
+    let info = FILE_DISPOSITION_INFO { DeleteFile: 1 };
+    let ok = unsafe {
+        SetFileInformationByHandle(
+            handle,
+            FileDispositionInfo,
+            (&info as *const FILE_DISPOSITION_INFO).cast(),
+            std::mem::size_of::<FILE_DISPOSITION_INFO>() as u32,
+        )
+    };
+    let res = if ok != 0 {
+        Ok(())
+    } else {
+        Err(io::Error::last_os_error())
+    };
+    drop(file);
+    res
+}
+
+#[cfg(not(windows))]
+fn delete_open_file(file: File, fs_path: &Path) -> io::Result<()> {
+    drop(file);
+    fs::remove_file(fs_path)
 }
 
 /// Open a regular file read-only without following symlinks (used by packager to close
@@ -496,9 +603,9 @@ impl SecureWiper {
             return Ok(FileWipeOutcome::SkippedNonFile);
         }
 
-        // Inspect read-only FIRST (allowing concurrent readers/writers) so multi-link or
-        // zero-byte files never fail on read-only permissions or sibling read locks.
-        let ro = match open_regular_file(path, false, true) {
+        // Inspect read-only FIRST (allowing concurrent readers/writers, requesting DELETE so
+        // multi-link or zero-byte files can be unlinked directly via this handle on Windows).
+        let ro = match open_regular_file_opts(path, false, true, true, true) {
             Ok(f) => f,
             Err(OpenRegularError::Symlink) => {
                 fs::remove_file(&fs_path)?;
@@ -510,13 +617,12 @@ impl SecureWiper {
             return Ok(FileWipeOutcome::SkippedNonFile);
         }
         let info = file_handle_info(&ro)?;
-        drop(ro);
 
         if info.nlink > 1 {
             if is_cancelled(cancel) {
                 return Err(StorageError::Cancelled);
             }
-            fs::remove_file(&fs_path)?;
+            delete_open_file(ro, &fs_path)?;
             return Ok(FileWipeOutcome::UnlinkedWithoutOverwrite {
                 hard_links: info.nlink,
             });
@@ -528,11 +634,15 @@ impl SecureWiper {
             if is_cancelled(cancel) {
                 return Err(StorageError::Cancelled);
             }
-            fs::remove_file(&fs_path)?;
+            delete_open_file(ro, &fs_path)?;
             return Ok(FileWipeOutcome::Wiped);
         }
+        drop(ro);
 
-        let mut wf = match open_regular_file(path, true, false) {
+        // Phase 2: open writable with DELETE access and WITHOUT FILE_SHARE_DELETE or
+        // FILE_SHARE_WRITE on Windows so no other process can rename/unlink/modify the file
+        // while we overwrite and dispose of this exact handle.
+        let mut wf = match open_regular_file_opts(path, true, false, true, false) {
             Ok(f) => f,
             Err(OpenRegularError::Symlink) => {
                 fs::remove_file(&fs_path)?;
@@ -545,11 +655,10 @@ impl SecureWiper {
         }
         let winfo = file_handle_info(&wf)?;
         if winfo.nlink > 1 {
-            drop(wf);
             if is_cancelled(cancel) {
                 return Err(StorageError::Cancelled);
             }
-            fs::remove_file(&fs_path)?;
+            delete_open_file(wf, &fs_path)?;
             return Ok(FileWipeOutcome::UnlinkedWithoutOverwrite {
                 hard_links: winfo.nlink,
             });
@@ -562,12 +671,11 @@ impl SecureWiper {
         if winfo.len > 0 {
             overwrite_open_file(&mut wf, winfo.len, self.passes, cancel)?;
         }
-        drop(wf);
 
         if is_cancelled(cancel) {
             return Err(StorageError::Cancelled);
         }
-        fs::remove_file(&fs_path)?;
+        delete_open_file(wf, &fs_path)?;
         Ok(FileWipeOutcome::Wiped)
     }
 
@@ -621,10 +729,9 @@ impl SecureWiper {
                 continue;
             }
 
-            // Phase 1: Inspect read-only (sharing reads & writes) before requesting write access.
-            // This avoids spurious permission/sharing errors on read-only or peer-locked hard
-            // links and accurately detects files modified by a live concurrent writer.
-            let mut ro = match open_regular_file(&rec.path, false, true) {
+            // Phase 1: Inspect read-only (sharing reads & writes, requesting DELETE on Windows so
+            // verified hard-linked / zero-byte files can be unlinked via this exact handle).
+            let mut ro = match open_regular_file_opts(&rec.path, false, true, true, true) {
                 Ok(f) => f,
                 Err(OpenRegularError::Symlink) => {
                     report.preserved.push(WipePreservedEntry {
@@ -636,7 +743,14 @@ impl SecureWiper {
                 }
                 Err(OpenRegularError::Io(err)) if err.kind() == io::ErrorKind::NotFound => continue,
                 Err(OpenRegularError::Io(err)) => {
-                    report.errors.push((rec.path.clone(), err.to_string()));
+                    if let Some(reason) = inspect_unwritable_change(&rec.path, rec, cancel)? {
+                        report.preserved.push(WipePreservedEntry {
+                            path: rec.path.clone(),
+                            reason,
+                        });
+                    } else {
+                        report.errors.push((rec.path.clone(), err.to_string()));
+                    }
                     reported_preserved_keys.insert(key);
                     continue;
                 }
@@ -715,11 +829,10 @@ impl SecureWiper {
                     continue;
                 }
 
-                drop(ro);
                 if is_cancelled(cancel) {
                     return Err(StorageError::Cancelled);
                 }
-                match fs::remove_file(&fs_path) {
+                match delete_open_file(ro, &fs_path) {
                     Ok(()) => {
                         if info.nlink > 1 {
                             report.hard_link_notices.push(WipeHardLinkNotice {
@@ -739,10 +852,11 @@ impl SecureWiper {
                 continue;
             }
 
-            // Phase 2: Single-link non-empty file — open writable (blocking concurrent writers on
-            // Windows), re-verify identity/size/digest/nlink on the writable handle, then overwrite.
+            // Phase 2: Single-link non-empty file — open writable with DELETE access and WITHOUT
+            // FILE_SHARE_DELETE or FILE_SHARE_WRITE on Windows so no other process can swap or
+            // modify the file while we re-verify, overwrite, and dispose of this exact handle.
             drop(ro);
-            let mut wf = match open_regular_file(&rec.path, true, false) {
+            let mut wf = match open_regular_file_opts(&rec.path, true, false, true, false) {
                 Ok(f) => f,
                 Err(OpenRegularError::Symlink) => {
                     report.preserved.push(WipePreservedEntry {
@@ -846,11 +960,10 @@ impl SecureWiper {
                     reported_preserved_keys.insert(key);
                     continue;
                 }
-                drop(wf);
                 if is_cancelled(cancel) {
                     return Err(StorageError::Cancelled);
                 }
-                match fs::remove_file(&fs_path) {
+                match delete_open_file(wf, &fs_path) {
                     Ok(()) => {
                         report.hard_link_notices.push(WipeHardLinkNotice {
                             path: rec.path.clone(),
@@ -893,11 +1006,10 @@ impl SecureWiper {
                 continue;
             }
 
-            drop(wf);
             if is_cancelled(cancel) {
                 return Err(StorageError::Cancelled);
             }
-            match fs::remove_file(&fs_path) {
+            match delete_open_file(wf, &fs_path) {
                 Ok(()) => report.wiped_files += 1,
                 Err(err) if err.kind() == io::ErrorKind::NotFound => {}
                 Err(err) => {

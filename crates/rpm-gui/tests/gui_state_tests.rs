@@ -567,10 +567,10 @@ fn argon2id_settings_validation_and_persistence() {
     let mut st = AppState::from_config(AppConfig::default(), Some(cfg_path.clone()));
     st.config.language = AppLanguage::En;
 
-    // Every UI slider endpoint for iterations (1..=10) & parallelism (1..=16) is valid
-    assert_eq!(ARGON_ITERATIONS_RANGE, 1..=10);
+    // Every UI slider endpoint for iterations (2..=10) & parallelism (1..=16) satisfies OWASP encrypt floor
+    assert_eq!(ARGON_ITERATIONS_RANGE, 2..=10);
     assert_eq!(ARGON_PARALLELISM_RANGE, 1..=16);
-    for mem in [16_384, 65_536, 131_072, 262_144] {
+    for mem in [19_456, 65_536, 131_072, 262_144] {
         for iters in [
             *ARGON_ITERATIONS_RANGE.start(),
             *ARGON_ITERATIONS_RANGE.end(),
@@ -581,7 +581,7 @@ fn argon2id_settings_validation_and_persistence() {
             ] {
                 let kdf = st
                     .set_argon_params(mem, iters, par)
-                    .expect("UI Argon2id range must satisfy KdfParams::validate");
+                    .expect("UI Argon2id range must satisfy KdfParams::validate_for_encrypt");
                 assert_eq!(kdf.memory_kib, mem);
                 assert_eq!(kdf.iterations, iters);
                 assert_eq!(kdf.parallelism, par);
@@ -589,6 +589,10 @@ fn argon2id_settings_validation_and_persistence() {
             }
         }
     }
+
+    // Sub-OWASP floor params (< 19 MiB or < 2 iterations) are rejected by set_argon_params.
+    assert!(st.set_argon_params(16_384, 3, 4).is_err());
+    assert!(st.set_argon_params(65_536, 1, 4).is_err());
 
     // Valid params save and reload cleanly
     st.set_argon_params(131_072, 5, 8).unwrap();
@@ -3311,4 +3315,106 @@ fn recovery_ignores_missing_keyfile_turkish_profiles_preview_and_preflight_clear
         .map(|&i| manifest[i].path.as_str())
         .collect();
     assert_eq!(ordered, vec!["alpha.txt", "İstatistik.txt", "şubat.txt"]);
+}
+
+#[test]
+fn faz3_weak_password_guard_strength_cache_corrupt_config_warning_and_secret_capacity() {
+    use rpm_gui::state::{PasswordStrengthCache, SECRET_STRING_CAPACITY};
+    use rpm_gui::tabs::encrypt::validate_encrypt_inputs;
+
+    let dir = tempfile::tempdir().unwrap();
+    let src = dir.path().join("secret.txt");
+    let hid = dir.path().join("hidden.txt");
+    fs::write(&src, b"data").unwrap();
+    fs::write(&hid, b"hidden-data").unwrap();
+
+    // 1. Corrupt config.json triggers backup + visible error status + log entry (#18).
+    let corrupt_cfg = dir.path().join("config.json");
+    fs::write(&corrupt_cfg, b"{broken json").unwrap();
+    let mut st = AppState::from_config_path(corrupt_cfg.clone());
+    assert!(
+        st.is_error,
+        "corrupt config startup must flag warning status"
+    );
+    assert!(
+        st.status.contains(".corrupt-"),
+        "status should display backup path: {}",
+        st.status
+    );
+    assert!(st.logs.iter().any(|l| l.contains(".corrupt-")));
+
+    // 2. All secret String buffers are pre-allocated >= 256 bytes initially and after scrub (#20.13).
+    assert!(st.encrypt.password.capacity() >= SECRET_STRING_CAPACITY);
+    assert!(st.encrypt.confirm_password.capacity() >= SECRET_STRING_CAPACITY);
+    assert!(st.encrypt.hidden_password.capacity() >= SECRET_STRING_CAPACITY);
+    assert!(st.encrypt.hidden_confirm_password.capacity() >= SECRET_STRING_CAPACITY);
+    assert!(st.decrypt.password.capacity() >= SECRET_STRING_CAPACITY);
+    assert!(st.decrypt.recovery_phrase.capacity() >= SECRET_STRING_CAPACITY);
+    assert!(st.inspect.password.capacity() >= SECRET_STRING_CAPACITY);
+    assert!(st.inspect.recovery_phrase.capacity() >= SECRET_STRING_CAPACITY);
+    assert!(st.diff.password_a.capacity() >= SECRET_STRING_CAPACITY);
+    assert!(st.diff.password_b.capacity() >= SECRET_STRING_CAPACITY);
+    assert!(st.rekey.current_password.capacity() >= SECRET_STRING_CAPACITY);
+    assert!(st.rekey.new_password.capacity() >= SECRET_STRING_CAPACITY);
+    assert!(st.rekey.confirm_password.capacity() >= SECRET_STRING_CAPACITY);
+    assert!(st.pwgen.generated.capacity() >= SECRET_STRING_CAPACITY);
+
+    st.encrypt.password = "temp".into();
+    st.clear_encrypt_secrets();
+    assert!(st.encrypt.password.is_empty());
+    assert!(st.encrypt.password.capacity() >= SECRET_STRING_CAPACITY);
+
+    // 3. PasswordStrengthCache caches scores accurately without keeping plaintext (#20.1).
+    let mut cache = PasswordStrengthCache::default();
+    assert_eq!(cache.score(""), None);
+    assert!(cache.is_weak("123456"));
+    assert!(cache.is_weak("123456")); // cached hit
+    assert!(!cache.is_weak("C0rrect-H0rse-B@ttery-St@ple!99"));
+    cache.clear();
+    assert!(cache.is_weak("password"));
+
+    // 4. Weak password guard in Encrypt requires explicit opt-in checkbox (#15).
+    st.config.language = AppLanguage::En;
+    let s = st.strings();
+    st.encrypt.sources = vec![src.clone()];
+    st.encrypt.password = "1234".into();
+    st.encrypt.confirm_password = "1234".into();
+    st.encrypt.allow_weak_password = false;
+    assert_eq!(validate_encrypt_inputs(&st, s), Err(s.err_weak_pw_confirm));
+
+    st.encrypt.allow_weak_password = true;
+    assert!(validate_encrypt_inputs(&st, s).is_ok());
+
+    // Strong outer + weak hidden password also requires opt-in.
+    st.encrypt.password = "C0rrect-H0rse-B@ttery!99".into();
+    st.encrypt.confirm_password = "C0rrect-H0rse-B@ttery!99".into();
+    st.encrypt.set_hidden_enabled(true);
+    st.encrypt.hidden_sources = vec![hid];
+    st.encrypt.hidden_password = "abcd".into();
+    st.encrypt.hidden_confirm_password = "abcd".into();
+    st.encrypt.allow_weak_password = false;
+    assert_eq!(validate_encrypt_inputs(&st, s), Err(s.err_weak_pw_confirm));
+    st.encrypt.allow_weak_password = true;
+    assert!(validate_encrypt_inputs(&st, s).is_ok());
+
+    // 5. Re-Key security warning (#8) and passwordless non-AEAD report wording (#20.10) in TR & EN.
+    assert!(i18n::TR.rek_limits_note.contains("DEK"));
+    assert!(i18n::EN.rek_limits_note.contains("DEK"));
+    let fake_rep = rpm_core::IntegrityReport {
+        has_reed_solomon: false,
+        rs_repaired_bytes: 0,
+        sha256_only: false,
+        ok: true,
+        version: 5,
+        file_size: 1024,
+        sha256_hex: "00".repeat(32),
+        message: "Structure valid (passwordless — AEAD ciphertext NOT authenticated)".into(),
+        has_keyfile: false,
+        has_recovery: true,
+        chunk_count: 1,
+    };
+    let tr_rep = worker::format_integrity_report(&fake_rep, AppLanguage::Tr);
+    let en_rep = worker::format_integrity_report(&fake_rep, AppLanguage::En);
+    assert!(tr_rep.contains("AEAD") && tr_rep.contains("BÜTÜNLÜK KONTROLÜ"));
+    assert!(en_rep.contains("AEAD") && en_rep.contains("INTEGRITY CHECK"));
 }

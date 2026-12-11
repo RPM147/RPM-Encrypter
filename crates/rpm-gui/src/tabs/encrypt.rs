@@ -19,7 +19,7 @@ use crate::i18n::Strings;
 use crate::progress::format_bytes;
 use crate::queue::QueuedJobKind;
 use crate::state::{
-    strength_label_and_color_for, AppState, BuiltinEncryptPreset, ContainerSizeError,
+    strength_label_and_color_from_score, AppState, BuiltinEncryptPreset, ContainerSizeError,
     ContainerSizePreset, RecoveryPrompt, SplitSizeError, SplitSizePreset, Tab, WorkerUpdate,
 };
 use crate::{theme, worker};
@@ -169,6 +169,12 @@ pub fn validate_encrypt_inputs(
         ) {
             return Err(s.err_compartment_overlap);
         }
+    }
+    let outer_weak = zxcvbn::zxcvbn(&state.encrypt.password, &[]).score() < zxcvbn::Score::Two;
+    let hidden_weak = state.encrypt.enable_hidden
+        && zxcvbn::zxcvbn(&state.encrypt.hidden_password, &[]).score() < zxcvbn::Score::Two;
+    if (outer_weak || hidden_weak) && !state.encrypt.allow_weak_password {
+        return Err(s.err_weak_pw_confirm);
     }
     if state.encrypt.secure_wipe {
         let hidden_slice: &[PathBuf] = if state.encrypt.enable_hidden {
@@ -606,10 +612,14 @@ fn render_sources_and_credentials(ui: &mut egui::Ui, state: &mut AppState, s: &'
             theme::FORM_MAX_FIELD_WIDTH,
         );
 
+        let pw_score = state
+            .encrypt
+            .pw_strength_cache
+            .score(&state.encrypt.password);
         let (label, frac, color) =
-            strength_label_and_color_for(&state.encrypt.password, state.config.language);
+            strength_label_and_color_from_score(pw_score, state.config.language);
         form.row(ui, s.lbl_password, |ui| {
-            theme::form_text_edit(
+            let pw_resp = theme::form_secret_edit(
                 ui,
                 "encrypt_creds",
                 &mut state.encrypt.password,
@@ -617,6 +627,9 @@ fn render_sources_and_credentials(ui: &mut egui::Ui, state: &mut AppState, s: &'
                 form.row_h,
                 !state.encrypt.show_password,
             );
+            if pw_resp.changed() {
+                state.encrypt.allow_weak_password = false;
+            }
             let toggle_lbl = if state.encrypt.show_password {
                 s.btn_hide
             } else {
@@ -632,7 +645,7 @@ fn render_sources_and_credentials(ui: &mut egui::Ui, state: &mut AppState, s: &'
         });
 
         form.row(ui, s.lbl_confirm, |ui| {
-            theme::form_text_edit(
+            theme::form_secret_edit(
                 ui,
                 "encrypt_creds",
                 &mut state.encrypt.confirm_password,
@@ -861,12 +874,14 @@ fn render_protection_and_actions(ui: &mut egui::Ui, state: &mut AppState, s: &'s
                         105.0,
                         theme::FORM_MAX_FIELD_WIDTH,
                     );
-                    let (h_label, h_frac, h_color) = strength_label_and_color_for(
-                        &state.encrypt.hidden_password,
-                        state.config.language,
-                    );
+                    let h_score = state
+                        .encrypt
+                        .hidden_pw_strength_cache
+                        .score(&state.encrypt.hidden_password);
+                    let (h_label, h_frac, h_color) =
+                        strength_label_and_color_from_score(h_score, state.config.language);
                     h_form.row(ui, s.lbl_hidden_password, |ui| {
-                        theme::form_text_edit(
+                        let hpw_resp = theme::form_secret_edit(
                             ui,
                             "encrypt_hidden_creds",
                             &mut state.encrypt.hidden_password,
@@ -874,6 +889,9 @@ fn render_protection_and_actions(ui: &mut egui::Ui, state: &mut AppState, s: &'s
                             h_form.row_h,
                             !state.encrypt.show_hidden_password,
                         );
+                        if hpw_resp.changed() {
+                            state.encrypt.allow_weak_password = false;
+                        }
                         let toggle_lbl = if state.encrypt.show_hidden_password {
                             s.btn_hide
                         } else {
@@ -897,7 +915,7 @@ fn render_protection_and_actions(ui: &mut egui::Ui, state: &mut AppState, s: &'s
                     });
 
                     h_form.row(ui, s.lbl_hidden_confirm, |ui| {
-                        theme::form_text_edit(
+                        theme::form_secret_edit(
                             ui,
                             "encrypt_hidden_creds",
                             &mut state.encrypt.hidden_confirm_password,
@@ -928,6 +946,20 @@ fn render_protection_and_actions(ui: &mut egui::Ui, state: &mut AppState, s: &'s
     ui.add_space(12.0);
     theme::section_card(ui, |ui| {
         render_preflight_summary(ui, state, s);
+        let any_weak_pw = state
+            .encrypt
+            .pw_strength_cache
+            .is_weak(&state.encrypt.password)
+            || (state.encrypt.enable_hidden
+                && state
+                    .encrypt
+                    .hidden_pw_strength_cache
+                    .is_weak(&state.encrypt.hidden_password));
+        if any_weak_pw {
+            ui.colored_label(theme::semantic_warn(ui.visuals()), s.warn_weak_pw);
+            ui.checkbox(&mut state.encrypt.allow_weak_password, s.chk_allow_weak_pw);
+            ui.add_space(6.0);
+        }
         ui.horizontal_wrapped(|ui| {
             if ui
                 .add_enabled(
@@ -1018,12 +1050,13 @@ pub fn ui(
                 ui.add_space(6.0);
                 let mut view = prompt.phrase.as_str();
                 let modal_w = (ctx.content_rect().width() - 64.0).clamp(260.0, 500.0);
-                ui.add(
+                let rec_resp = ui.add(
                     egui::TextEdit::multiline(&mut view)
                         .desired_width(modal_w)
                         .desired_rows(3)
                         .font(egui::TextStyle::Monospace),
                 );
+                theme::clear_text_edit_undoer(ui.ctx(), rec_resp.id);
                 ui.add_space(4.0);
                 ui.weak(s.modal_rec_sheet_note);
                 ui.add_space(6.0);

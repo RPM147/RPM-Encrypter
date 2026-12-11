@@ -8,8 +8,9 @@ use rpm_core::rs::{RS_BLOCK_DATA_CAP, RS_BLOCK_WIRE_SIZE};
 use rpm_core::{
     check_integrity_reader_with_threads, check_integrity_reader_with_threads_and_cancel,
     decrypt_stream_seekable_with_kdf_and_threads, decrypt_stream_seekable_with_threads,
-    decrypt_stream_with_threads, default_pipeline_threads, encrypt_hidden_stream_with_threads,
-    encrypt_stream_with_threads, inspect_header_seekable_with_kdf_and_threads,
+    decrypt_stream_with_threads, default_pipeline_threads,
+    encrypt_hidden_stream_with_threads_custom_stealth_kdf, encrypt_stream_with_threads,
+    encrypt_stream_with_threads_custom_stealth_kdf, inspect_header_seekable_with_kdf_and_threads,
     inspect_header_seekable_with_kdf_threads_and_cancel, repair_vault_stream_with_threads,
     resolve_pipeline_threads, Auth, CryptoError, EncryptOptions, FileManifestEntry,
     HiddenEncryptOptions, KdfParams, RsEncoderWriter, RsSeekableReader, VaultMetadata,
@@ -141,7 +142,7 @@ fn cross_thread_interoperability_across_all_vault_modes() {
                 ..Default::default()
             };
             let mut vault = Vec::new();
-            let summary = encrypt_stream_with_threads(
+            let summary = encrypt_stream_with_threads_custom_stealth_kdf(
                 &mut Cursor::new(&outer_data),
                 &mut vault,
                 &meta(label, outer_data.len()),
@@ -189,7 +190,7 @@ fn cross_thread_interoperability_across_all_vault_modes() {
             ..Default::default()
         };
         let mut container = Vec::new();
-        let summary = encrypt_hidden_stream_with_threads(
+        let summary = encrypt_hidden_stream_with_threads_custom_stealth_kdf(
             &mut Cursor::new(&outer_data),
             &mut Cursor::new(&hidden_data),
             &mut container,
@@ -874,7 +875,7 @@ fn check_integrity_preserves_os_eio_after_transient_partial_read_and_honors_canc
     .unwrap();
 
     let mut stealth_vault = Vec::new();
-    encrypt_stream_with_threads(
+    encrypt_stream_with_threads_custom_stealth_kdf(
         &mut Cursor::new(&plain),
         &mut stealth_vault,
         &meta("stealth.bin", plain.len()),

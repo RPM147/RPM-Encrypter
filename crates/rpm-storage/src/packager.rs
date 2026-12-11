@@ -119,6 +119,23 @@ pub(crate) fn create_dir_all_tracked(
     fs::create_dir_all(parent)
 }
 
+/// Create `dir` and any missing parent directories, returning the newly created directories
+/// in deepest-first order so error/cancel rollback removes every intermediate directory we created
+/// without ever removing pre-existing directories.
+pub(crate) fn create_dir_all_collecting(dir: &Path) -> io::Result<Vec<PathBuf>> {
+    let mut created = Vec::new();
+    let mut cur = dir;
+    while !cur.as_os_str().is_empty() && fs::symlink_metadata(cur).is_err() {
+        created.push(cur.to_path_buf());
+        match cur.parent() {
+            Some(up) if !up.as_os_str().is_empty() => cur = up,
+            _ => break,
+        }
+    }
+    fs::create_dir_all(dir)?;
+    Ok(created)
+}
+
 fn check_cancelled(cancel: Option<&AtomicBool>) -> Result<(), StorageError> {
     if cancel.is_some_and(|c| c.load(Ordering::Relaxed)) {
         return Err(StorageError::Cancelled);
@@ -266,8 +283,16 @@ fn collect_recursive(
             )));
         }
         let children = sorted_children(fs_path, fs::read_dir(&fs_access)?)?;
+        let mut seen_names: HashSet<String> = HashSet::with_capacity(children.len());
         for child in children {
             let name = child.file_name().unwrap_or_default().to_string_lossy();
+            if !seen_names.insert(name.as_ref().to_owned()) {
+                return Err(StorageError::InvalidPath(format!(
+                    "ambiguous non-UTF-8 filename collision in {}: '{}' maps to the same archive path as another entry",
+                    fs_path.display(),
+                    name
+                )));
+            }
             let next_arc = if arc_path.is_empty() {
                 name.into_owned()
             } else {
@@ -555,12 +580,23 @@ fn append_recursive<W: Write>(
         }
         let dir_key = state.excluded.map(|_| path_dedup_key(fs_path));
         let children = sorted_children(fs_path, fs::read_dir(&fs_access)?)?;
+        let mut seen_names: HashSet<String> = HashSet::with_capacity(children.len());
         for child in children {
             let name = child.file_name().unwrap_or_default().to_string_lossy();
+            if !seen_names.insert(name.as_ref().to_owned()) {
+                return Err(StorageError::InvalidPath(format!(
+                    "ambiguous non-UTF-8 filename collision in {}: '{}' maps to the same archive path as another entry",
+                    fs_path.display(),
+                    name
+                )));
+            }
             let next_arc = format!("{arc_path}/{name}");
             append_recursive(builder, &child, &next_arc, dir_key.as_ref(), state)?;
         }
+        return Ok(());
     }
+
+    (state.on_skip)(&format!("special non-regular entry skipped: {arc_path}"));
     Ok(())
 }
 
@@ -693,6 +729,72 @@ pub(crate) fn sanitize_archive_path(
     Ok(clean)
 }
 
+/// Returns `true` if a single path component is unsafe on Windows filesystems:
+/// reserved DOS device names (`CON`, `PRN`, `AUX`, `NUL`, `COM1..9`, `LPT1..9`, `CONIN$`,
+/// `CONOUT$`, with or without extensions/trailing spaces), forbidden characters (`:`, `<`, `>`,
+/// `"`, `|`, `?`, `*`, ASCII control characters), or trailing `.` / space (silently stripped by Win32).
+pub(crate) fn is_windows_unsafe_component(part: &str) -> bool {
+    if part.is_empty() || part.ends_with('.') || part.ends_with(' ') {
+        return true;
+    }
+    if part
+        .chars()
+        .any(|c| matches!(c, ':' | '<' | '>' | '"' | '|' | '?' | '*') || (c as u32) < 0x20)
+    {
+        return true;
+    }
+    let stem = part
+        .split('.')
+        .next()
+        .unwrap_or("")
+        .trim_end()
+        .to_ascii_uppercase();
+    matches!(
+        stem.as_str(),
+        "CON"
+            | "PRN"
+            | "AUX"
+            | "NUL"
+            | "CONIN$"
+            | "CONOUT$"
+            | "COM1"
+            | "COM2"
+            | "COM3"
+            | "COM4"
+            | "COM5"
+            | "COM6"
+            | "COM7"
+            | "COM8"
+            | "COM9"
+            | "LPT1"
+            | "LPT2"
+            | "LPT3"
+            | "LPT4"
+            | "LPT5"
+            | "LPT6"
+            | "LPT7"
+            | "LPT8"
+            | "LPT9"
+    )
+}
+
+/// Validate that every component of `rel` is safe to materialize on Windows filesystems.
+pub(crate) fn validate_windows_extract_path(rel: &Path) -> Result<(), StorageError> {
+    for comp in rel.components() {
+        if let Component::Normal(part) = comp {
+            let s = part.to_string_lossy();
+            if is_windows_unsafe_component(&s) {
+                return Err(StorageError::InvalidPath(format!(
+                    "unsafe Windows filename component '{}' in archive path: {}",
+                    s,
+                    rel.display()
+                )));
+            }
+        }
+    }
+    Ok(())
+}
+
 /// Hard upper bounds enforced while unpacking decrypted tar streams (tar-bomb defense).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct UnpackLimits {
@@ -771,6 +873,8 @@ fn unpack_tar_stream<R: Read>(
             }
         }
         let out_path = dest_dir.join(rel);
+        #[cfg(windows)]
+        validate_windows_extract_path(rel)?;
 
         if is_dir {
             fs::create_dir_all(long_fs_path(&out_path))?;
@@ -778,7 +882,20 @@ fn unpack_tar_stream<R: Read>(
             if let Some(parent) = out_path.parent() {
                 fs::create_dir_all(long_fs_path(parent))?;
             }
-            let mut out_file = File::create(long_fs_path(&out_path))?;
+            let mut out_file = fs::OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .open(long_fs_path(&out_path))
+                .map_err(|e| {
+                    if e.kind() == io::ErrorKind::AlreadyExists {
+                        StorageError::InvalidPath(format!(
+                            "archive entry collision (duplicate or case-conflicting path): {}",
+                            rel.display()
+                        ))
+                    } else {
+                        StorageError::Io(e)
+                    }
+                })?;
             loop {
                 check_cancelled(cancel)?;
                 let n = entry.read(&mut buf)?;
@@ -986,5 +1103,144 @@ mod tests {
         assert_eq!(format_unix_rfc3339(1_709_251_199), "2024-02-29T23:59:59Z");
         assert_eq!(format_unix_rfc3339(1_709_251_200), "2024-03-01T00:00:00Z");
         assert_eq!(format_unix_rfc3339(1_767_225_600), "2026-01-01T00:00:00Z");
+    }
+
+    #[test]
+    fn windows_unsafe_component_and_path_validation() {
+        use std::path::Path;
+        for bad in [
+            "CON",
+            "con",
+            "PRN",
+            "AUX",
+            "NUL",
+            "aux.c",
+            "Nul.txt",
+            "COM1",
+            "com9.log",
+            "COM1 .txt",
+            "LPT1",
+            "lpt9.dat",
+            "notes:ads.txt",
+            "bad<name.txt",
+            "bad>name.txt",
+            "bad\"name.txt",
+            "bad|name.txt",
+            "bad?name.txt",
+            "bad*name.txt",
+            "trailing.",
+            "trailing ",
+            "ctrl\x07char.txt",
+        ] {
+            assert!(
+                super::is_windows_unsafe_component(bad),
+                "expected {bad:?} to be rejected as Windows-unsafe"
+            );
+            assert!(
+                super::validate_windows_extract_path(Path::new(&format!("safe/{bad}"))).is_err(),
+                "expected safe/{bad} to be rejected"
+            );
+        }
+
+        for good in [
+            "console.txt",
+            "aux_file.c",
+            "COM0.txt",
+            "LPT0.txt",
+            "COM10.txt",
+            "normal.tar.gz",
+            "Iğdır-ölçü.txt",
+            ".hidden",
+        ] {
+            assert!(
+                !super::is_windows_unsafe_component(good),
+                "expected {good:?} to be accepted"
+            );
+            assert!(
+                super::validate_windows_extract_path(Path::new(&format!("sub/{good}"))).is_ok(),
+                "expected sub/{good} to be accepted"
+            );
+        }
+    }
+
+    #[test]
+    fn unpack_tar_stream_rejects_duplicate_entries_and_windows_unsafe_names() {
+        use std::io::Cursor;
+
+        fn build_raw_tar(entries: &[(&str, &[u8])]) -> Vec<u8> {
+            let mut out = Vec::new();
+            {
+                let mut builder = tar::Builder::new(&mut out);
+                for (name, data) in entries {
+                    let mut hdr = tar::Header::new_ustar();
+                    hdr.set_size(data.len() as u64);
+                    hdr.set_mode(0o644);
+                    hdr.set_entry_type(tar::EntryType::Regular);
+                    // Use raw name bytes in header so reserved/colon names aren't rejected by builder
+                    let mut raw_name = [0u8; 100];
+                    let bytes = name.as_bytes();
+                    raw_name[..bytes.len()].copy_from_slice(bytes);
+                    hdr.as_ustar_mut().unwrap().name = raw_name;
+                    hdr.set_cksum();
+                    builder.append(&hdr, &data[..]).unwrap();
+                }
+                builder.finish().unwrap();
+            }
+            out
+        }
+
+        // Duplicate exact filename must be rejected instead of silently overwritten.
+        let dup_tar = build_raw_tar(&[("dup.txt", b"first"), ("dup.txt", b"second")]);
+        let dst = tempfile::tempdir().unwrap();
+        let err =
+            super::unpack_vault_stream(Cursor::new(&dup_tar), dst.path(), false, None).unwrap_err();
+        assert!(
+            matches!(err, crate::StorageError::InvalidPath(_)),
+            "expected InvalidPath for duplicate tar entry, got {err:?}"
+        );
+
+        #[cfg(windows)]
+        {
+            // Case-insensitive collision on Windows must fail via create_new(true).
+            let case_tar = build_raw_tar(&[("Case.txt", b"upper"), ("case.txt", b"lower")]);
+            let dst_case = tempfile::tempdir().unwrap();
+            assert!(
+                super::unpack_vault_stream(Cursor::new(&case_tar), dst_case.path(), false, None)
+                    .is_err(),
+                "case-colliding entries on Windows must not silently overwrite each other"
+            );
+
+            // Windows reserved device name & ADS colon must be rejected.
+            for bad_name in ["aux.c", "dir/notes:stream.txt", "sub/trailing."] {
+                let bad_tar = build_raw_tar(&[(bad_name, b"payload")]);
+                let dst_bad = tempfile::tempdir().unwrap();
+                let err =
+                    super::unpack_vault_stream(Cursor::new(&bad_tar), dst_bad.path(), false, None)
+                        .unwrap_err();
+                assert!(
+                    matches!(err, crate::StorageError::InvalidPath(_)),
+                    "expected InvalidPath for {bad_name:?}, got {err:?}"
+                );
+            }
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn non_utf8_lossy_intra_directory_collision_is_rejected() {
+        use std::ffi::OsStr;
+        use std::os::unix::ffi::OsStrExt;
+
+        let dir = tempfile::tempdir().unwrap();
+        let folder = dir.path().join("nonutf8");
+        std::fs::create_dir_all(&folder).unwrap();
+        let p1 = folder.join(OsStr::from_bytes(b"file_\x80.txt"));
+        let p2 = folder.join(OsStr::from_bytes(b"file_\x81.txt"));
+        std::fs::write(&p1, b"one").unwrap();
+        std::fs::write(&p2, b"two").unwrap();
+
+        let err = super::collect_manifest(std::slice::from_ref(&folder), false, None, None, None)
+            .unwrap_err();
+        assert!(matches!(err, crate::StorageError::InvalidPath(_)));
     }
 }

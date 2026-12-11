@@ -19,6 +19,14 @@ pub enum CryptoError {
     #[error("keyfile is required to unlock this vault")]
     KeyfileRequired,
 
+    #[error("vault header requests expensive Argon2id KDF parameters ({memory_kib} KiB RAM, {iterations} iterations, {parallelism} lanes{}; use --allow-expensive-kdf or confirm to proceed)", if *.is_padded { "; padded container may derive twice on wrong password" } else { "" })]
+    ExpensiveKdf {
+        memory_kib: u32,
+        iterations: u32,
+        parallelism: u32,
+        is_padded: bool,
+    },
+
     #[error("operation cancelled by user")]
     Cancelled,
 

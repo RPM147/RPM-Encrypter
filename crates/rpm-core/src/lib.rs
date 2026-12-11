@@ -28,15 +28,20 @@ pub use hidden::{
     decrypt_stream_seekable, decrypt_stream_seekable_with_kdf,
     decrypt_stream_seekable_with_kdf_and_threads, decrypt_stream_seekable_with_threads,
     decrypt_unlocked_stream, decrypt_unlocked_stream_with_threads, encrypt_hidden_stream,
-    encrypt_hidden_stream_with_threads, encrypt_hidden_stream_with_threads_for_verify,
-    inspect_header_seekable, inspect_header_seekable_with_kdf,
-    inspect_header_seekable_with_kdf_and_threads,
-    inspect_header_seekable_with_kdf_threads_and_cancel, unlock_seekable, unlock_seekable_with_kdf,
-    unlock_seekable_with_kdf_and_threads, unlock_seekable_with_kdf_threads_and_cancel,
+    encrypt_hidden_stream_with_threads, encrypt_hidden_stream_with_threads_custom_stealth_kdf,
+    encrypt_hidden_stream_with_threads_for_verify,
+    encrypt_hidden_stream_with_threads_for_verify_custom_stealth_kdf, inspect_header_seekable,
+    inspect_header_seekable_with_kdf, inspect_header_seekable_with_kdf_and_threads,
+    inspect_header_seekable_with_kdf_threads_and_cancel, inspect_header_seekable_with_options,
+    unlock_seekable, unlock_seekable_with_kdf, unlock_seekable_with_kdf_and_threads,
+    unlock_seekable_with_kdf_threads_and_cancel, unlock_seekable_with_options,
     verify_encrypted_vault_reader, EncryptVerificationMaterial, HiddenEncryptOptions,
     HiddenEncryptSummary, UnlockedVault,
 };
-pub use kdf::{hash_keyfile_reader, KdfParams};
+pub use kdf::{
+    hash_keyfile_reader, KdfParams, UNCONFIRMED_MAX_KDF_ITERATIONS, UNCONFIRMED_MAX_KDF_MEMORY_KIB,
+    UNCONFIRMED_MAX_KDF_PARALLELISM,
+};
 pub use mem::{SecretBuf, SecretKey};
 pub use recovery::{entropy_to_mnemonic, generate_recovery_entropy, mnemonic_to_entropy};
 pub use vault::{
@@ -44,6 +49,8 @@ pub use vault::{
     check_integrity_reader_with_threads_and_cancel, check_integrity_with_threads,
     check_integrity_with_threads_and_cancel, decrypt_chunks_with_key, decrypt_chunks_with_key_at,
     decrypt_stream, decrypt_stream_with_threads, encrypt_stream, encrypt_stream_with_threads,
-    encrypt_stream_with_threads_for_verify, inspect_header, rekey_stream, EncryptOptions,
-    EncryptSummary, IntegrityReport, RekeyOptions, VaultInfo,
+    encrypt_stream_with_threads_custom_stealth_kdf, encrypt_stream_with_threads_for_verify,
+    encrypt_stream_with_threads_for_verify_custom_stealth_kdf, inspect_header, rekey_stream,
+    rekey_stream_with_policy, EncryptOptions, EncryptSummary, IntegrityReport, RekeyOptions,
+    VaultInfo,
 };

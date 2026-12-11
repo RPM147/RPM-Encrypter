@@ -3,7 +3,8 @@ use rpm_core::constants::{DEFAULT_CHUNK_SIZE, MIN_CHUNK_SIZE};
 use rpm_core::rs::{repair_vault_stream, RS_BLOCK_WIRE_SIZE};
 use rpm_core::{
     check_integrity, decrypt_stream_seekable_with_kdf, decrypt_unlocked_stream, diff_metadata,
-    encrypt_hidden_stream, encrypt_stream, entropy_to_mnemonic, generate_recovery_entropy,
+    encrypt_hidden_stream, encrypt_hidden_stream_with_threads_custom_stealth_kdf, encrypt_stream,
+    encrypt_stream_with_threads_custom_stealth_kdf, entropy_to_mnemonic, generate_recovery_entropy,
     hash_keyfile_reader, inspect_header_seekable_with_kdf, mnemonic_to_entropy, rekey_stream,
     unlock_seekable, Auth, EncryptOptions, FileManifestEntry, HiddenEncryptOptions, KdfParams,
     RekeyOptions, SecretKey, VaultInfo, VaultMetadata, STEALTH_KDF_PARAMS, VAULT_MAGIC,
@@ -183,7 +184,7 @@ fn run_24_configs(mode: EnvelopeMode) {
                             hidden_keyfile_hash: h_kf.clone(),
                             container_size_bytes: HIDDEN_BYTES,
                         };
-                        encrypt_hidden_stream(
+                        encrypt_hidden_stream_with_threads_custom_stealth_kdf(
                             &mut outer_payload.as_slice(),
                             &mut hidden_payload.as_slice(),
                             &mut wire,
@@ -192,6 +193,7 @@ fn run_24_configs(mode: EnvelopeMode) {
                             b"OuterPass!1",
                             b"HiddenPass!2",
                             &opts,
+                            1,
                             |_| {},
                             |_| {},
                             None,
@@ -209,12 +211,13 @@ fn run_24_configs(mode: EnvelopeMode) {
                             container_size_bytes: (layout == ContainerLayout::Padded)
                                 .then_some(PADDED_BYTES),
                         };
-                        encrypt_stream(
+                        encrypt_stream_with_threads_custom_stealth_kdf(
                             &mut outer_payload.as_slice(),
                             &mut wire,
                             &outer_meta,
                             b"OuterPass!1",
                             &opts,
+                            1,
                             |_| {},
                             None,
                         )
@@ -526,7 +529,7 @@ fn core_chunk_size_and_payload_boundary_matrix() {
                     rng.fill_bytes(&mut payload);
                     let meta = manifest_meta("chunk.bin", len as u64, compressed, false);
                     let mut wire = Vec::new();
-                    encrypt_stream(
+                    encrypt_stream_with_threads_custom_stealth_kdf(
                         &mut payload.as_slice(),
                         &mut wire,
                         &meta,
@@ -541,6 +544,7 @@ fn core_chunk_size_and_payload_boundary_matrix() {
                             keyfile_hash: None,
                             container_size_bytes: None,
                         },
+                        1,
                         |_| {},
                         None,
                     )
@@ -570,7 +574,7 @@ fn core_chunk_size_and_payload_boundary_matrix() {
         let big_payload = pattern_bytes(big_len, 0x33);
         let meta = manifest_meta("one_mib.bin", big_len as u64, false, false);
         let mut wire = Vec::new();
-        encrypt_stream(
+        encrypt_stream_with_threads_custom_stealth_kdf(
             &mut big_payload.as_slice(),
             &mut wire,
             &meta,
@@ -585,6 +589,7 @@ fn core_chunk_size_and_payload_boundary_matrix() {
                 keyfile_hash: None,
                 container_size_bytes: None,
             },
+            1,
             |_| {},
             None,
         )

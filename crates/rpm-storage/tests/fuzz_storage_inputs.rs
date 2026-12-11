@@ -1,8 +1,8 @@
 #[path = "../../rpm-core/tests/support/fuzz.rs"]
 mod fuzz;
 use rpm_core::{
-    constants::MIN_CHUNK_SIZE, encrypt_stream, inspect_header_seekable_with_kdf, Auth,
-    EncryptOptions, KdfParams, VaultMetadata,
+    constants::MIN_CHUNK_SIZE, encrypt_stream, encrypt_stream_with_threads_custom_stealth_kdf,
+    inspect_header_seekable_with_kdf, Auth, EncryptOptions, KdfParams, VaultMetadata,
 };
 use rpm_storage::{
     decrypt_vault_selected_v5, decrypt_vault_v5, decrypt_vault_v5_with_stealth_kdf,
@@ -130,7 +130,7 @@ fn rejected_storage_inputs_leave_no_artifacts() {
     assert!(multi_std.len() > multi_std_chunk1_off + 64);
 
     let mut multi_stealth = Vec::new();
-    encrypt_stream(
+    encrypt_stream_with_threads_custom_stealth_kdf(
         &mut multi_archive.as_slice(),
         &mut multi_stealth,
         &multi_meta,
@@ -142,6 +142,7 @@ fn rejected_storage_inputs_leave_no_artifacts() {
             compressed: false,
             ..Default::default()
         },
+        1,
         |_| {},
         None,
     )

@@ -365,6 +365,15 @@ pub struct Strings {
     pub err_rec_sheet_in_source_wipe: &'static str,
     pub err_rec_sheet_in_source: &'static str,
     pub err_rec_sheet_conflicts_keyfile: &'static str,
+
+    // Expensive KDF confirmation & queue safety
+    pub modal_expensive_kdf_title: &'static str,
+    pub modal_expensive_kdf_body: &'static str,
+    pub modal_expensive_kdf_padded_warn: &'static str,
+    pub btn_expensive_kdf_proceed: &'static str,
+    pub status_expensive_kdf_prompt: &'static str,
+    pub err_queue_wipe_conflict: &'static str,
+    pub err_queue_keyfile_hash: &'static str,
 }
 
 pub const TR: Strings = Strings {
@@ -710,6 +719,14 @@ pub const TR: Strings = Strings {
     err_rec_sheet_in_source_wipe: "Kurtarma kartı kaynak klasörün içine kaydedilemez (güvenli silme açıkken kasaya paketlenip diskten silinir). Farklı bir klasör seçin.",
     err_rec_sheet_in_source: "Kurtarma kartı şifrelenecek kaynak dosya/klasörün içine kaydedilemez. Farklı bir klasör seçin.",
     err_rec_sheet_conflicts_keyfile: "Kurtarma kartı anahtar dosyası (keyfile) ile aynı yola kaydedilemez.",
+
+    modal_expensive_kdf_title: "Yüksek Maliyetli KDF Uyarısı",
+    modal_expensive_kdf_body: "Bu kasa başlığı standart onaysız güvenlik tavanının (1 GiB RAM / 16 yineleme / 16 şerit) üzerinde Argon2id parametreleri istiyor. Güvenilmeyen bir dosya sistemi kilitleyebilir veya bellek taşmasına yol açabilir.",
+    modal_expensive_kdf_padded_warn: "Uyarı: Bu kasa dolgulu (padded) bir konteynerdir; yanlış parolada Argon2id aynı yüksek parametrelerle 2 kat (2×) çalıştırılır.",
+    btn_expensive_kdf_proceed: "Yine de Devam Et",
+    status_expensive_kdf_prompt: "Yüksek KDF maliyeti için kullanıcı onayı bekleniyor",
+    err_queue_wipe_conflict: "Kuyruk güvenli silme çakışması: Bir işin güvenli silme hedefi başka bir işin kaynak, anahtar dosyası veya çıktı yoluyla çakışıyor",
+    err_queue_keyfile_hash: "Kuyruğa eklerken anahtar dosyası okunamadı",
 };
 
 pub const EN: Strings = Strings {
@@ -1055,6 +1072,14 @@ pub const EN: Strings = Strings {
     err_rec_sheet_in_source_wipe: "Cannot save recovery sheet inside a source folder while secure wipe is enabled (it would be packed and wiped from disk). Choose a different folder.",
     err_rec_sheet_in_source: "Cannot save recovery sheet inside a source file/folder being encrypted. Choose a different folder.",
     err_rec_sheet_conflicts_keyfile: "Cannot save recovery sheet over a selected keyfile.",
+
+    modal_expensive_kdf_title: "High-Cost KDF Warning",
+    modal_expensive_kdf_body: "This vault header requests Argon2id parameters above the default unconfirmed ceiling (1 GiB RAM / 16 iterations / 16 lanes). An untrusted file could exhaust system memory or freeze the machine.",
+    modal_expensive_kdf_padded_warn: "Warning: This is a padded container; on a wrong password Argon2id runs twice (2×) with these same high parameters.",
+    btn_expensive_kdf_proceed: "Proceed Anyway",
+    status_expensive_kdf_prompt: "Confirmation required for expensive KDF parameters",
+    err_queue_wipe_conflict: "Queue secure-wipe conflict: a job's wipe target overlaps another queued or active job's sources, keyfile, or output path",
+    err_queue_keyfile_hash: "Failed to hash keyfile while enqueueing job",
 };
 
 pub fn strings(lang: AppLanguage) -> &'static Strings {

@@ -1801,6 +1801,7 @@ fn reveal_command_spec_and_queue_operations_work_safely() {
         use_recovery: false,
         secret: zeroize::Zeroizing::new("TopSecretQueuePw!9".into()),
         keyfile: None,
+        keyfile_hash: None,
         output_dir: None,
     });
     let id2 = st.enqueue_job(QueuedJobKind::IntegrityCheck { path: file.clone() });
@@ -2604,7 +2605,9 @@ fn gui_split_audit_regressions_drop_guards_wipe_overlap_reports_and_canonical_do
             hidden_password: Zeroizing::new("HiddenPw!2".into()),
             decoy_recovery_entropy: SecretKey::new([0x22; 32]),
             decoy_keyfile: None,
+            decoy_keyfile_hash: None,
             hidden_keyfile: None,
+            hidden_keyfile_hash: None,
             output_dir: Some(dir.path().to_path_buf()),
             decoy_compressed: false,
             hidden_compressed: false,
@@ -2639,6 +2642,7 @@ fn gui_split_audit_regressions_drop_guards_wipe_overlap_reports_and_canonical_do
             password: Zeroizing::new("WipePw!1".into()),
             recovery_entropy: SecretKey::new([0x33; 32]),
             keyfile: Some(keyfile_inside.clone()),
+            keyfile_hash: None,
             output_dir: Some(dir.path().to_path_buf()),
             compress: false,
             container_size_bytes: None,

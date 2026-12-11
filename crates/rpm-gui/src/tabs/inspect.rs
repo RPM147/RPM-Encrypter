@@ -458,7 +458,7 @@ pub fn ui(
             {
                 let path = PathBuf::from(state.inspect.vault_path.trim());
                 if path.is_file() {
-                    state.enqueue_job(QueuedJobKind::IntegrityCheck { path });
+                    let _ = state.try_enqueue_job(QueuedJobKind::IntegrityCheck { path });
                 } else {
                     state.set_status(s.err_select_vault, true);
                 }
@@ -492,7 +492,7 @@ pub fn ui(
             {
                 let path = PathBuf::from(state.inspect.vault_path.trim());
                 if path.is_file() {
-                    state.enqueue_job(QueuedJobKind::Repair { path });
+                    let _ = state.try_enqueue_job(QueuedJobKind::Repair { path });
                 } else {
                     state.set_status(s.err_select_vault, true);
                 }

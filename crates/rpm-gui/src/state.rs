@@ -21,8 +21,12 @@ use rpm_storage::{
     is_vault_or_split_filename, path_dedup_key, GuiLaunchIntent, LaunchTab, PathDedupKey,
     SplitDiscoveryCache, MAX_SPLIT_PARTS,
 };
-use zeroize::Zeroize;
+use zeroize::{Zeroize, Zeroizing};
 
+use crate::clipboard::{
+    clear_os_clipboard_if_matches, copy_secret_to_os_clipboard, secret_digest,
+    ClearClipboardOutcome,
+};
 use crate::estimator::{
     estimate_encrypt_preflight_with_split, rs_wire_size, EncryptPreflightEstimate,
     SourceSizeSummary,
@@ -32,7 +36,7 @@ use crate::explorer::{
 };
 use crate::i18n::{self, Strings};
 use crate::progress::TransferSnapshot;
-use crate::queue::{format_job_label, QueuedJob, QueuedJobKind};
+use crate::queue::{check_cross_job_wipe_conflicts, format_job_label, QueuedJob, QueuedJobKind};
 
 pub const CONTAINER_MIB: u64 = 1024 * 1024;
 pub const CONTAINER_MAX_MIB: u64 = MAX_CONTAINER_SIZE / CONTAINER_MIB;
@@ -395,6 +399,7 @@ pub enum WorkerUpdate {
         outer: SourceSizeSummary,
         hidden: SourceSizeSummary,
     },
+    ExpensiveKdfRequired(ExpensiveKdfPrompt),
     Error(String),
     /// Epoch- and job-fenced wrapper emitted by GUI-owned background workers so
     /// stale updates from cancelled/abandoned workers or cleared sessions are
@@ -404,6 +409,114 @@ pub enum WorkerUpdate {
         job_id: u64,
         update: Box<WorkerUpdate>,
     },
+}
+
+pub enum ExpensiveKdfRetry {
+    Decrypt {
+        vaults: Vec<PathBuf>,
+        use_recovery: bool,
+        secret: Zeroizing<String>,
+        keyfile: Option<PathBuf>,
+        keyfile_hash: Option<SecretKey>,
+        output_dir: Option<PathBuf>,
+    },
+    SelectiveExtract {
+        vault: PathBuf,
+        use_recovery: bool,
+        secret: Zeroizing<String>,
+        keyfile: Option<PathBuf>,
+        selected_paths: Vec<String>,
+        output_dir: Option<PathBuf>,
+    },
+    Inspect {
+        vault: PathBuf,
+        use_recovery: bool,
+        secret: Zeroizing<String>,
+        keyfile: Option<PathBuf>,
+    },
+    Preview {
+        vault: PathBuf,
+        use_recovery: bool,
+        secret: Zeroizing<String>,
+        keyfile: Option<PathBuf>,
+        entry_path: String,
+    },
+    Diff {
+        vault_a: PathBuf,
+        use_recovery_a: bool,
+        secret_a: Zeroizing<String>,
+        keyfile_a: Option<PathBuf>,
+        vault_b: PathBuf,
+        use_recovery_b: bool,
+        secret_b: Zeroizing<String>,
+        keyfile_b: Option<PathBuf>,
+    },
+    Rekey {
+        vault: PathBuf,
+        old_password: Zeroizing<String>,
+        new_password: Zeroizing<String>,
+        old_keyfile: Option<PathBuf>,
+        new_keyfile: Option<PathBuf>,
+        new_kdf: KdfParams,
+    },
+}
+
+impl std::fmt::Debug for ExpensiveKdfRetry {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Decrypt { vaults, .. } => f
+                .debug_struct("Decrypt")
+                .field("vaults", vaults)
+                .field("secret", &"[REDACTED]")
+                .finish(),
+            Self::SelectiveExtract {
+                vault,
+                selected_paths,
+                ..
+            } => f
+                .debug_struct("SelectiveExtract")
+                .field("vault", vault)
+                .field("selected_paths", selected_paths)
+                .field("secret", &"[REDACTED]")
+                .finish(),
+            Self::Inspect { vault, .. } => f
+                .debug_struct("Inspect")
+                .field("vault", vault)
+                .field("secret", &"[REDACTED]")
+                .finish(),
+            Self::Preview {
+                vault, entry_path, ..
+            } => f
+                .debug_struct("Preview")
+                .field("vault", vault)
+                .field("entry_path", entry_path)
+                .field("secret", &"[REDACTED]")
+                .finish(),
+            Self::Diff {
+                vault_a, vault_b, ..
+            } => f
+                .debug_struct("Diff")
+                .field("vault_a", vault_a)
+                .field("vault_b", vault_b)
+                .field("secrets", &"[REDACTED]")
+                .finish(),
+            Self::Rekey { vault, new_kdf, .. } => f
+                .debug_struct("Rekey")
+                .field("vault", vault)
+                .field("new_kdf", new_kdf)
+                .field("passwords", &"[REDACTED]")
+                .finish(),
+        }
+    }
+}
+
+#[derive(Debug)]
+pub struct ExpensiveKdfPrompt {
+    pub memory_kib: u32,
+    pub iterations: u32,
+    pub parallelism: u32,
+    pub is_padded: bool,
+    pub retry: ExpensiveKdfRetry,
 }
 
 pub struct RecoveryPrompt {
@@ -869,12 +982,15 @@ pub struct AppState {
     pub config_path: Option<PathBuf>,
     pub shell_status: ShellIntegrationStatus,
     pub show_shell_install_modal: bool,
+    pub expensive_kdf_prompt: Option<ExpensiveKdfPrompt>,
     pub clipboard_deadline: Option<Instant>,
+    pub clipboard_secret_hash: Option<Zeroizing<[u8; 32]>>,
     pub last_activity: Instant,
     pub last_action: Option<LastCompletedAction>,
     pub job_queue: VecDeque<QueuedJob>,
     pub queue_paused: bool,
     pub active_queue_job: Option<String>,
+    pub active_queue_job_kind: Option<QueuedJobKind>,
     pub queue_completed: usize,
     pub queue_failed: usize,
     next_queue_id: u64,
@@ -937,12 +1053,15 @@ impl AppState {
                 command_preview: String::new(),
             },
             show_shell_install_modal: false,
+            expensive_kdf_prompt: None,
             clipboard_deadline: None,
+            clipboard_secret_hash: None,
             last_activity: Instant::now(),
             last_action: None,
             job_queue: VecDeque::new(),
             queue_paused: false,
             active_queue_job: None,
+            active_queue_job_kind: None,
             queue_completed: 0,
             queue_failed: 0,
             next_queue_id: 1,
@@ -1175,9 +1294,24 @@ impl AppState {
         secret: String,
         status_msg: &str,
     ) {
-        ctx.copy_text(secret);
+        let secret = Zeroizing::new(secret);
+        let digest = secret_digest(&secret);
+        if copy_secret_to_os_clipboard(&secret).is_err() {
+            ctx.copy_text((*secret).clone());
+        }
+        self.clipboard_secret_hash = Some(digest);
         self.clipboard_deadline = Some(Instant::now() + Duration::from_secs(30));
         self.set_status(status_msg, false);
+    }
+
+    /// Clear the OS clipboard ONLY if its current contents still match the copied secret's
+    /// SHA-256 digest, then disarm the auto-clear timer.
+    pub fn clear_clipboard_if_matches(&mut self) -> ClearClipboardOutcome {
+        self.clipboard_deadline = None;
+        let Some(expected_hash) = self.clipboard_secret_hash.take() else {
+            return ClearClipboardOutcome::ChangedByUser;
+        };
+        clear_os_clipboard_if_matches(&expected_hash)
     }
 
     pub fn persist_config_best_effort(&self) {
@@ -1281,6 +1415,7 @@ impl AppState {
             || !self.encrypt.hidden_password.is_empty()
             || !self.encrypt.hidden_confirm_password.is_empty()
             || self.encrypt.recovery_prompt.is_some()
+            || self.expensive_kdf_prompt.is_some()
             || !self.decrypt.password.is_empty()
             || !self.decrypt.recovery_phrase.is_empty()
             || !self.inspect.password.is_empty()
@@ -1316,6 +1451,7 @@ impl AppState {
         self.session_epoch = self.session_epoch.wrapping_add(1);
         self.active_job_id = 0;
         self.active_queue_job = None;
+        self.active_queue_job_kind = None;
         self.busy = false;
         self.progress = 0.0;
         self.transfer = None;
@@ -1331,6 +1467,7 @@ impl AppState {
         self.pwgen.generated.zeroize();
         self.clear_preview_and_busy();
         self.show_shell_install_modal = false;
+        self.expensive_kdf_prompt = None;
         let s = self.strings();
         self.inspect.reset_manifest();
         self.inspect.results = s.ins_default_results.into();
@@ -1497,7 +1634,41 @@ impl AppState {
         true
     }
 
-    pub fn enqueue_job(&mut self, kind: QueuedJobKind) -> u64 {
+    /// Validate keyfile pre-hashing and cross-job wipe safety before enqueuing a batch job.
+    pub fn try_enqueue_job(&mut self, mut kind: QueuedJobKind) -> Result<u64, String> {
+        let s = self.strings();
+        if let Err(err) = kind.resolve_keyfile_hashes() {
+            let msg = format!("{}: {err}", s.err_queue_keyfile_hash);
+            self.set_status(msg.clone(), true);
+            return Err(msg);
+        }
+        let mut all_jobs: Vec<&QueuedJobKind> = Vec::with_capacity(self.job_queue.len() + 2);
+        if let Some(ref active) = self.active_queue_job_kind {
+            all_jobs.push(active);
+        }
+        for existing in &self.job_queue {
+            all_jobs.push(&existing.kind);
+        }
+        all_jobs.push(&kind);
+        if let Err((wipe_root, dep)) = check_cross_job_wipe_conflicts(&all_jobs) {
+            let msg = format!(
+                "{}: {} <-> {}",
+                s.err_queue_wipe_conflict,
+                wipe_root.display(),
+                dep.display()
+            );
+            self.set_status(msg.clone(), true);
+            return Err(msg);
+        }
+        Ok(self.push_validated_job(kind))
+    }
+
+    pub fn enqueue_job(&mut self, mut kind: QueuedJobKind) -> u64 {
+        let _ = kind.resolve_keyfile_hashes();
+        self.push_validated_job(kind)
+    }
+
+    fn push_validated_job(&mut self, kind: QueuedJobKind) -> u64 {
         if self.job_queue.is_empty() && self.active_queue_job.is_none() {
             self.queue_completed = 0;
             self.queue_failed = 0;
@@ -1533,6 +1704,10 @@ impl AppState {
             return false;
         }
         self.job_queue.swap(idx - 1, idx);
+        if !self.verify_queue_wipe_safety() {
+            self.job_queue.swap(idx - 1, idx);
+            return false;
+        }
         true
     }
 
@@ -1541,6 +1716,31 @@ impl AppState {
             return false;
         }
         self.job_queue.swap(idx, idx + 1);
+        if !self.verify_queue_wipe_safety() {
+            self.job_queue.swap(idx, idx + 1);
+            return false;
+        }
+        true
+    }
+
+    fn verify_queue_wipe_safety(&mut self) -> bool {
+        let mut all_jobs: Vec<&QueuedJobKind> = Vec::with_capacity(self.job_queue.len() + 1);
+        if let Some(ref active) = self.active_queue_job_kind {
+            all_jobs.push(active);
+        }
+        for job in &self.job_queue {
+            all_jobs.push(&job.kind);
+        }
+        if let Err((wipe_root, dep)) = check_cross_job_wipe_conflicts(&all_jobs) {
+            let msg = format!(
+                "{}: {} <-> {}",
+                self.strings().err_queue_wipe_conflict,
+                wipe_root.display(),
+                dep.display()
+            );
+            self.set_status(msg, true);
+            return false;
+        }
         true
     }
 
@@ -1636,6 +1836,11 @@ impl AppState {
         }
         if self.show_shell_install_modal {
             self.show_shell_install_modal = false;
+            closed = true;
+        }
+        if self.expensive_kdf_prompt.take().is_some() {
+            let msg = self.strings().status_cancelled;
+            self.set_status(msg, false);
             closed = true;
         }
         if self.encrypt.recovery_prompt.take().is_some() {

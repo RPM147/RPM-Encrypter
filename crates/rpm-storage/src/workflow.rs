@@ -11,19 +11,21 @@ use rand::rngs::OsRng;
 use rand::RngCore;
 use rpm_core::{
     decrypt_unlocked_stream_with_threads, encrypt_hidden_stream_with_threads_for_verify,
-    encrypt_stream_with_threads_for_verify, rekey_stream,
-    unlock_seekable_with_kdf_threads_and_cancel, verify_encrypted_vault_reader, Auth, CryptoError,
-    EncryptOptions, EncryptSummary, EncryptVerificationMaterial, HiddenEncryptOptions,
-    HiddenEncryptSummary, KdfParams, RekeyOptions, SecretKey, VaultMetadata,
+    encrypt_hidden_stream_with_threads_for_verify_custom_stealth_kdf,
+    encrypt_stream_with_threads_for_verify,
+    encrypt_stream_with_threads_for_verify_custom_stealth_kdf, rekey_stream_with_policy,
+    unlock_seekable_with_options, verify_encrypted_vault_reader, Auth, CryptoError, EncryptOptions,
+    EncryptSummary, EncryptVerificationMaterial, HiddenEncryptOptions, HiddenEncryptSummary,
+    KdfParams, RekeyOptions, SecretKey, VaultMetadata,
 };
 use zeroize::Zeroizing;
 
 use crate::atomic::{atomic_write, write_vault};
 use crate::error::StorageError;
 use crate::packager::{
-    collect_manifest, normalize_archive_selector, pack_sources_with_options,
-    unpack_vault_stream_selected_with_progress, unpack_vault_stream_with_limits_and_progress,
-    OutputExclusion, UnpackLimits,
+    collect_manifest, create_dir_all_collecting, normalize_archive_selector,
+    pack_sources_with_options, unpack_vault_stream_selected_with_progress,
+    unpack_vault_stream_with_limits_and_progress, OutputExclusion, UnpackLimits,
 };
 use crate::pipe::bounded_pipe;
 use crate::split::{
@@ -31,7 +33,7 @@ use crate::split::{
     validate_split_bounds, vault_display_stem, write_split_vault, write_split_vault_replacing,
     SplitVolumeReader,
 };
-use crate::wiper::{long_fs_path, PackedWipePlan};
+use crate::wiper::{long_fs_path, PackedWipePlan, SecureWiper};
 
 #[derive(Clone, Debug)]
 pub struct DecryptSummary {
@@ -156,6 +158,7 @@ fn encrypt_sources_v5_with_sink<F>(
     split_part_bytes: Option<u64>,
     password: &[u8],
     opts: &EncryptOptions,
+    allow_custom_stealth_kdf: bool,
     threads: usize,
     capture_wipe_plan: bool,
     progress: Arc<dyn Fn(u64, u64) + Send + Sync>,
@@ -179,6 +182,11 @@ where
 {
     if cancel.load(Ordering::Relaxed) {
         return Err(StorageError::Cancelled);
+    }
+    if opts.stealth && !allow_custom_stealth_kdf && opts.kdf != rpm_core::STEALTH_KDF_PARAMS {
+        return Err(StorageError::Crypto(CryptoError::InvalidFormat(
+            "Stealth vaults require the fixed STEALTH_KDF_PARAMS profile (64 MiB / 3 iterations / 4 lanes)".into(),
+        )));
     }
     if let Some(part_size) = split_part_bytes {
         validate_split_bounds(part_size, opts.container_size_bytes, opts.reed_solomon)?;
@@ -238,16 +246,29 @@ where
             )
         });
 
-        let enc_attempt = encrypt_stream_with_threads_for_verify(
-            &mut reader,
-            &mut vault_writer,
-            &metadata,
-            password,
-            opts,
-            threads,
-            |_| {},
-            Some(&cancel),
-        );
+        let enc_attempt = if allow_custom_stealth_kdf {
+            encrypt_stream_with_threads_for_verify_custom_stealth_kdf(
+                &mut reader,
+                &mut vault_writer,
+                &metadata,
+                password,
+                opts,
+                threads,
+                |_| {},
+                Some(&cancel),
+            )
+        } else {
+            encrypt_stream_with_threads_for_verify(
+                &mut reader,
+                &mut vault_writer,
+                &metadata,
+                password,
+                opts,
+                threads,
+                |_| {},
+                Some(&cancel),
+            )
+        };
         // Drop reader BEFORE joining so early encryption/cancel errors unblock packer cleanly.
         drop(reader);
         let pack_attempt = packer_handle
@@ -319,6 +340,7 @@ pub fn encrypt_sources_v5_with_threads(
         None,
         password,
         opts,
+        false,
         threads,
         false,
         progress,
@@ -374,8 +396,45 @@ pub fn encrypt_sources_v5_with_threads_for_wipe(
         None,
         password,
         opts,
+        false,
         threads,
         true,
+        progress,
+        cancel,
+        on_skip,
+        |exclusion, run| write_vault(out_vault, opts.stealth, Some(&exclusion), |w| run(w)),
+    )
+}
+
+#[doc(hidden)]
+#[allow(clippy::too_many_arguments)]
+pub fn encrypt_sources_v5_with_threads_custom_stealth_kdf(
+    sources: &[PathBuf],
+    out_vault: &Path,
+    password: &[u8],
+    opts: &EncryptOptions,
+    threads: usize,
+    capture_wipe_plan: bool,
+    progress: Arc<dyn Fn(u64, u64) + Send + Sync>,
+    cancel: Arc<AtomicBool>,
+    on_skip: impl FnMut(&str) + Send + 'static,
+) -> Result<
+    (
+        EncryptSummary,
+        VaultMetadata,
+        PackedWipePlan,
+        EncryptVerificationMaterial,
+    ),
+    StorageError,
+> {
+    encrypt_sources_v5_with_sink(
+        sources,
+        None,
+        password,
+        opts,
+        true,
+        threads,
+        capture_wipe_plan,
         progress,
         cancel,
         on_skip,
@@ -428,6 +487,7 @@ pub fn encrypt_sources_v5_split_with_threads(
         Some(part_size_bytes),
         password,
         opts,
+        false,
         threads,
         false,
         progress,
@@ -503,8 +563,58 @@ pub fn encrypt_sources_v5_split_with_threads_for_wipe(
         Some(part_size_bytes),
         password,
         opts,
+        false,
         threads,
         true,
+        progress,
+        cancel,
+        on_skip,
+        |exclusion, run| {
+            created_parts = write_split_vault(
+                out_vault_base,
+                part_size_bytes,
+                opts.stealth,
+                Some(exclusion),
+                |w| run(w),
+            )?;
+            Ok(())
+        },
+    )?;
+    Ok((summary, meta, created_parts, wipe_plan, verify))
+}
+
+#[doc(hidden)]
+#[allow(clippy::too_many_arguments)]
+pub fn encrypt_sources_v5_split_with_threads_custom_stealth_kdf(
+    sources: &[PathBuf],
+    out_vault_base: &Path,
+    part_size_bytes: u64,
+    password: &[u8],
+    opts: &EncryptOptions,
+    threads: usize,
+    capture_wipe_plan: bool,
+    progress: Arc<dyn Fn(u64, u64) + Send + Sync>,
+    cancel: Arc<AtomicBool>,
+    on_skip: impl FnMut(&str) + Send + 'static,
+) -> Result<
+    (
+        EncryptSummary,
+        VaultMetadata,
+        Vec<PathBuf>,
+        PackedWipePlan,
+        EncryptVerificationMaterial,
+    ),
+    StorageError,
+> {
+    let mut created_parts = Vec::new();
+    let (summary, meta, wipe_plan, verify) = encrypt_sources_v5_with_sink(
+        sources,
+        Some(part_size_bytes),
+        password,
+        opts,
+        true,
+        threads,
+        capture_wipe_plan,
         progress,
         cancel,
         on_skip,
@@ -530,6 +640,7 @@ fn encrypt_hidden_sources_v5_with_sink<F>(
     decoy_password: &[u8],
     hidden_password: &[u8],
     opts: &HiddenEncryptOptions,
+    allow_custom_stealth_kdf: bool,
     threads: usize,
     capture_wipe_plan: bool,
     progress: Arc<dyn Fn(u64, u64) + Send + Sync>,
@@ -554,6 +665,11 @@ where
 {
     if cancel.load(Ordering::Relaxed) {
         return Err(StorageError::Cancelled);
+    }
+    if opts.stealth && !allow_custom_stealth_kdf && opts.kdf != rpm_core::STEALTH_KDF_PARAMS {
+        return Err(StorageError::Crypto(CryptoError::InvalidFormat(
+            "Stealth vaults require the fixed STEALTH_KDF_PARAMS profile (64 MiB / 3 iterations / 4 lanes)".into(),
+        )));
     }
     if let Some(part_size) = split_part_bytes {
         validate_split_bounds(
@@ -647,20 +763,37 @@ where
             )
         });
 
-        let enc_attempt = encrypt_hidden_stream_with_threads_for_verify(
-            &mut d_reader,
-            &mut h_reader,
-            &mut vault_writer,
-            &decoy_meta,
-            &hidden_meta,
-            decoy_password,
-            hidden_password,
-            opts,
-            threads,
-            |_| {},
-            |_| {},
-            Some(&cancel),
-        );
+        let enc_attempt = if allow_custom_stealth_kdf {
+            encrypt_hidden_stream_with_threads_for_verify_custom_stealth_kdf(
+                &mut d_reader,
+                &mut h_reader,
+                &mut vault_writer,
+                &decoy_meta,
+                &hidden_meta,
+                decoy_password,
+                hidden_password,
+                opts,
+                threads,
+                |_| {},
+                |_| {},
+                Some(&cancel),
+            )
+        } else {
+            encrypt_hidden_stream_with_threads_for_verify(
+                &mut d_reader,
+                &mut h_reader,
+                &mut vault_writer,
+                &decoy_meta,
+                &hidden_meta,
+                decoy_password,
+                hidden_password,
+                opts,
+                threads,
+                |_| {},
+                |_| {},
+                Some(&cancel),
+            )
+        };
         // Drop both readers BEFORE joining so early errors unblock either packer cleanly.
         drop(d_reader);
         drop(h_reader);
@@ -757,6 +890,7 @@ pub fn encrypt_hidden_sources_v5_with_threads(
         decoy_password,
         hidden_password,
         opts,
+        false,
         threads,
         false,
         progress,
@@ -837,8 +971,50 @@ pub fn encrypt_hidden_sources_v5_with_threads_for_wipe(
         decoy_password,
         hidden_password,
         opts,
+        false,
         threads,
         true,
+        progress,
+        cancel,
+        on_skip,
+        |exclusion, run| write_vault(out_vault, opts.stealth, Some(&exclusion), |w| run(w)),
+    )
+}
+
+#[doc(hidden)]
+#[allow(clippy::too_many_arguments)]
+pub fn encrypt_hidden_sources_v5_with_threads_custom_stealth_kdf(
+    decoy_sources: &[PathBuf],
+    hidden_sources: &[PathBuf],
+    out_vault: &Path,
+    decoy_password: &[u8],
+    hidden_password: &[u8],
+    opts: &HiddenEncryptOptions,
+    threads: usize,
+    capture_wipe_plan: bool,
+    progress: Arc<dyn Fn(u64, u64) + Send + Sync>,
+    cancel: Arc<AtomicBool>,
+    on_skip: impl FnMut(&str) + Send + 'static,
+) -> Result<
+    (
+        HiddenEncryptSummary,
+        VaultMetadata,
+        VaultMetadata,
+        PackedWipePlan,
+        EncryptVerificationMaterial,
+    ),
+    StorageError,
+> {
+    encrypt_hidden_sources_v5_with_sink(
+        decoy_sources,
+        hidden_sources,
+        None,
+        decoy_password,
+        hidden_password,
+        opts,
+        true,
+        threads,
+        capture_wipe_plan,
         progress,
         cancel,
         on_skip,
@@ -914,6 +1090,7 @@ pub fn encrypt_hidden_sources_v5_split_with_threads(
         decoy_password,
         hidden_password,
         opts,
+        false,
         threads,
         false,
         progress,
@@ -1010,8 +1187,61 @@ pub fn encrypt_hidden_sources_v5_split_with_threads_for_wipe(
             decoy_password,
             hidden_password,
             opts,
+            false,
             threads,
             true,
+            progress,
+            cancel,
+            on_skip,
+            |exclusion, run| {
+                created_parts = write_split_vault(
+                    out_vault_base,
+                    part_size_bytes,
+                    opts.stealth,
+                    Some(exclusion),
+                    |w| run(w),
+                )?;
+                Ok(())
+            },
+        )?;
+    Ok((
+        summary,
+        decoy_meta,
+        hidden_meta,
+        created_parts,
+        wipe_plan,
+        verify,
+    ))
+}
+
+#[doc(hidden)]
+#[allow(clippy::too_many_arguments)]
+pub fn encrypt_hidden_sources_v5_split_with_threads_custom_stealth_kdf(
+    decoy_sources: &[PathBuf],
+    hidden_sources: &[PathBuf],
+    out_vault_base: &Path,
+    part_size_bytes: u64,
+    decoy_password: &[u8],
+    hidden_password: &[u8],
+    opts: &HiddenEncryptOptions,
+    threads: usize,
+    capture_wipe_plan: bool,
+    progress: Arc<dyn Fn(u64, u64) + Send + Sync>,
+    cancel: Arc<AtomicBool>,
+    on_skip: impl FnMut(&str) + Send + 'static,
+) -> Result<HiddenSplitWipeEncryptOutput, StorageError> {
+    let mut created_parts = Vec::new();
+    let (summary, decoy_meta, hidden_meta, wipe_plan, verify) =
+        encrypt_hidden_sources_v5_with_sink(
+            decoy_sources,
+            hidden_sources,
+            Some(part_size_bytes),
+            decoy_password,
+            hidden_password,
+            opts,
+            true,
+            threads,
+            capture_wipe_plan,
             progress,
             cancel,
             on_skip,
@@ -1127,6 +1357,31 @@ pub fn decrypt_vault_v5_with_stealth_kdf_and_threads(
     progress: Arc<dyn Fn(u64, u64) + Send + Sync>,
     cancel: Arc<AtomicBool>,
 ) -> Result<DecryptSummary, StorageError> {
+    decrypt_vault_v5_with_options(
+        vault_path,
+        output_root,
+        auth,
+        selected_paths,
+        stealth_kdf,
+        threads,
+        false,
+        progress,
+        cancel,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn decrypt_vault_v5_with_options(
+    vault_path: &Path,
+    output_root: &Path,
+    auth: Auth<'_>,
+    selected_paths: Option<&[String]>,
+    stealth_kdf: &KdfParams,
+    threads: usize,
+    allow_expensive_kdf: bool,
+    progress: Arc<dyn Fn(u64, u64) + Send + Sync>,
+    cancel: Arc<AtomicBool>,
+) -> Result<DecryptSummary, StorageError> {
     let selected_owned = match selected_paths {
         Some(paths) => {
             let cleaned: Vec<String> = paths
@@ -1148,11 +1403,12 @@ pub fn decrypt_vault_v5_with_stealth_kdf_and_threads(
         return Err(StorageError::Cancelled);
     }
     let mut reader = open_vault_reader(vault_path)?;
-    let unlocked = unlock_seekable_with_kdf_threads_and_cancel(
+    let unlocked = unlock_seekable_with_options(
         &mut reader,
         auth,
         stealth_kdf,
         threads,
+        allow_expensive_kdf,
         Some(&cancel),
     )?;
     if cancel.load(Ordering::Relaxed) {
@@ -1165,37 +1421,37 @@ pub fn decrypt_vault_v5_with_stealth_kdf_and_threads(
 
     struct DecryptStagingGuard {
         staging_dir: Option<PathBuf>,
-        output_root: PathBuf,
-        created_root: bool,
+        created_dirs: Vec<PathBuf>,
     }
 
     impl DecryptStagingGuard {
         fn disarm(&mut self) {
             self.staging_dir = None;
-            self.created_root = false;
+            self.created_dirs.clear();
         }
     }
 
     impl Drop for DecryptStagingGuard {
         fn drop(&mut self) {
             if let Some(dir) = self.staging_dir.take() {
+                // Best-effort overwrite of decrypted staging files before unlinking (passes `None`
+                // for cancel so user-cancelled decryptions still scrub staging files).
+                let _ = SecureWiper::new(1).wipe_folder_cancellable(&dir, None);
                 let _ = fs::remove_dir_all(long_fs_path(&dir));
             }
-            if self.created_root {
-                let _ = fs::remove_dir(&self.output_root);
+            for dir in &self.created_dirs {
+                let _ = fs::remove_dir(dir);
             }
         }
     }
 
-    let created_root = !output_root.exists();
-    fs::create_dir_all(output_root)?;
+    let created_dirs = create_dir_all_collecting(output_root)?;
 
     let staging_dir = output_root.join(format!(".rpm_unpack_{}.part", random_hex_6()));
     fs::create_dir(&staging_dir)?;
     let mut staging_guard = DecryptStagingGuard {
         staging_dir: Some(staging_dir.clone()),
-        output_root: output_root.to_path_buf(),
-        created_root,
+        created_dirs,
     };
 
     let (mut pipe_tx, mut pipe_rx) = bounded_pipe(8);
@@ -1330,6 +1586,30 @@ pub fn rekey_vault_v5(
     new_kdf: Option<KdfParams>,
     cancel: Option<&AtomicBool>,
 ) -> Result<(), StorageError> {
+    rekey_vault_v5_with_policy(
+        vault_path,
+        old_password,
+        new_password,
+        old_keyfile,
+        new_keyfile,
+        new_kdf,
+        false,
+        cancel,
+    )
+}
+
+/// Atomically re-key `vault_path` in place with explicit policy control over expensive header KDFs.
+#[allow(clippy::too_many_arguments)]
+pub fn rekey_vault_v5_with_policy(
+    vault_path: &Path,
+    old_password: &[u8],
+    new_password: &[u8],
+    old_keyfile: Option<&SecretKey>,
+    new_keyfile: Option<&SecretKey>,
+    new_kdf: Option<KdfParams>,
+    allow_expensive_kdf: bool,
+    cancel: Option<&AtomicBool>,
+) -> Result<(), StorageError> {
     if cancel.is_some_and(|c| c.load(Ordering::Relaxed)) {
         return Err(StorageError::Cancelled);
     }
@@ -1353,7 +1633,13 @@ pub fn rekey_vault_v5(
             let base = set.base.clone();
             write_split_vault_replacing(&base, &old_parts, part_size, false, None, |out_writer| {
                 let mut src_reader = SplitVolumeReader::new(set.clone());
-                rekey_stream(&mut src_reader, out_writer, &rekey_opts, cancel)?;
+                rekey_stream_with_policy(
+                    &mut src_reader,
+                    out_writer,
+                    &rekey_opts,
+                    allow_expensive_kdf,
+                    cancel,
+                )?;
                 drop(src_reader); // Crucial on Windows before promoting over existing part files.
                 Ok(())
             })?;
@@ -1364,14 +1650,26 @@ pub fn rekey_vault_v5(
         let single_part = set.first_part().to_path_buf();
         return atomic_write(&single_part, |out_writer| {
             let mut src_reader = BufReader::with_capacity(256 * 1024, File::open(&single_part)?);
-            rekey_stream(&mut src_reader, out_writer, &rekey_opts, cancel)?;
+            rekey_stream_with_policy(
+                &mut src_reader,
+                out_writer,
+                &rekey_opts,
+                allow_expensive_kdf,
+                cancel,
+            )?;
             drop(src_reader);
             Ok(())
         });
     }
     atomic_write(vault_path, |out_writer| {
         let mut src_reader = BufReader::with_capacity(256 * 1024, File::open(vault_path)?);
-        rekey_stream(&mut src_reader, out_writer, &rekey_opts, cancel)?;
+        rekey_stream_with_policy(
+            &mut src_reader,
+            out_writer,
+            &rekey_opts,
+            allow_expensive_kdf,
+            cancel,
+        )?;
         drop(src_reader); // Crucial on Windows before `atomic_write` renames over `vault_path`.
         Ok(())
     })

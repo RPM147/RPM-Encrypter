@@ -289,6 +289,7 @@ pub(crate) fn encrypt_outer_stream_raw(
     metadata: &VaultMetadata,
     password: &[u8],
     opts: &EncryptOptions,
+    allow_custom_stealth_kdf: bool,
     threads: usize,
     progress_cb: impl FnMut(u64),
     cancel: Option<&AtomicBool>,
@@ -305,6 +306,11 @@ pub(crate) fn encrypt_outer_stream_raw(
                 "container_size {sz} outside [{MIN_CONTAINER_SIZE}, {MAX_CONTAINER_SIZE}]"
             )));
         }
+    }
+    if opts.stealth && !allow_custom_stealth_kdf && opts.kdf != crate::STEALTH_KDF_PARAMS {
+        return Err(CryptoError::InvalidFormat(
+            "Stealth vaults require the fixed STEALTH_KDF_PARAMS profile (64 MiB / 3 iterations / 4 lanes)".into(),
+        ));
     }
     opts.kdf.validate()?;
 
@@ -410,6 +416,85 @@ pub fn encrypt_stream_with_threads_for_verify(
     progress_cb: impl FnMut(u64),
     cancel: Option<&AtomicBool>,
 ) -> Result<(EncryptSummary, crate::hidden::EncryptVerificationMaterial), CryptoError> {
+    encrypt_stream_with_threads_for_verify_impl(
+        reader,
+        writer,
+        metadata,
+        password,
+        opts,
+        false,
+        threads,
+        progress_cb,
+        cancel,
+    )
+}
+
+/// Test/integration-only Stealth KDF override entrypoint; production callers must use
+/// [`encrypt_stream_with_threads`] / [`encrypt_stream_with_threads_for_verify`] which enforce
+/// `STEALTH_KDF_PARAMS` (`INV-05`).
+#[doc(hidden)]
+#[allow(clippy::too_many_arguments)]
+pub fn encrypt_stream_with_threads_for_verify_custom_stealth_kdf(
+    reader: &mut impl Read,
+    writer: &mut impl Write,
+    metadata: &VaultMetadata,
+    password: &[u8],
+    opts: &EncryptOptions,
+    threads: usize,
+    progress_cb: impl FnMut(u64),
+    cancel: Option<&AtomicBool>,
+) -> Result<(EncryptSummary, crate::hidden::EncryptVerificationMaterial), CryptoError> {
+    encrypt_stream_with_threads_for_verify_impl(
+        reader,
+        writer,
+        metadata,
+        password,
+        opts,
+        true,
+        threads,
+        progress_cb,
+        cancel,
+    )
+}
+
+#[doc(hidden)]
+#[allow(clippy::too_many_arguments)]
+pub fn encrypt_stream_with_threads_custom_stealth_kdf(
+    reader: &mut impl Read,
+    writer: &mut impl Write,
+    metadata: &VaultMetadata,
+    password: &[u8],
+    opts: &EncryptOptions,
+    threads: usize,
+    progress_cb: impl FnMut(u64),
+    cancel: Option<&AtomicBool>,
+) -> Result<EncryptSummary, CryptoError> {
+    let (summary, _) = encrypt_stream_with_threads_for_verify_impl(
+        reader,
+        writer,
+        metadata,
+        password,
+        opts,
+        true,
+        threads,
+        progress_cb,
+        cancel,
+    )?;
+    Ok(summary)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn encrypt_stream_with_threads_for_verify_impl(
+    reader: &mut impl Read,
+    writer: &mut impl Write,
+    metadata: &VaultMetadata,
+    password: &[u8],
+    opts: &EncryptOptions,
+    allow_custom_stealth_kdf: bool,
+    threads: usize,
+    progress_cb: impl FnMut(u64),
+    cancel: Option<&AtomicBool>,
+) -> Result<(EncryptSummary, crate::hidden::EncryptVerificationMaterial), CryptoError> {
     if is_cancelled(cancel) {
         return Err(CryptoError::Cancelled);
     }
@@ -424,6 +509,7 @@ pub fn encrypt_stream_with_threads_for_verify(
             metadata,
             password,
             opts,
+            allow_custom_stealth_kdf,
             aead_threads,
             progress_cb,
             cancel,
@@ -446,6 +532,7 @@ pub fn encrypt_stream_with_threads_for_verify(
             metadata,
             password,
             opts,
+            allow_custom_stealth_kdf,
             threads,
             progress_cb,
             cancel,
@@ -460,6 +547,7 @@ fn encrypt_inner(
     metadata: &VaultMetadata,
     password: &[u8],
     opts: &EncryptOptions,
+    allow_custom_stealth_kdf: bool,
     threads: usize,
     progress_cb: impl FnMut(u64),
     cancel: Option<&AtomicBool>,
@@ -471,6 +559,7 @@ fn encrypt_inner(
         metadata,
         password,
         opts,
+        allow_custom_stealth_kdf,
         threads,
         progress_cb,
         cancel,
@@ -1094,6 +1183,17 @@ pub fn rekey_stream(
     opts: &RekeyOptions<'_>,
     cancel: Option<&AtomicBool>,
 ) -> Result<(), CryptoError> {
+    rekey_stream_with_policy(reader, writer, opts, false, cancel)
+}
+
+/// O(1) key rotation with explicit policy control for headers requesting expensive KDF parameters.
+pub fn rekey_stream_with_policy(
+    reader: &mut impl Read,
+    writer: &mut impl Write,
+    opts: &RekeyOptions<'_>,
+    allow_expensive_kdf: bool,
+    cancel: Option<&AtomicBool>,
+) -> Result<(), CryptoError> {
     if is_cancelled(cancel) {
         return Err(CryptoError::Cancelled);
     }
@@ -1119,12 +1219,13 @@ pub fn rekey_stream(
     if header.container_size.is_some() {
         return Err(unsupported());
     }
-    let dek = crate::header::unlock_dek(
+    let dek = crate::header::unlock_dek_with_policy(
         &header,
         Auth::Password {
             password: opts.old_password,
             keyfile_hash: opts.old_keyfile_hash,
         },
+        allow_expensive_kdf,
     )?;
 
     if is_cancelled(cancel) {

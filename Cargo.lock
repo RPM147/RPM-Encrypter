@@ -3549,12 +3549,14 @@ dependencies = [
 name = "rpm-gui"
 version = "4.7.9"
 dependencies = [
+ "arboard",
  "eframe",
  "image",
  "rand 0.8.8",
  "rfd",
  "rpm-core",
  "rpm-storage",
+ "sha2",
  "tempfile",
  "zeroize",
  "zxcvbn",

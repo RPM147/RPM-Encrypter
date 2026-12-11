@@ -9,8 +9,11 @@ use eframe::egui;
 use rpm_storage::config::{AppLanguage, ThemeMode};
 use rpm_storage::GuiLaunchIntent;
 
+use crate::clipboard::ClearClipboardOutcome;
 use crate::progress::{format_transfer_summary, format_transfer_tooltip};
-use crate::state::{AppState, LastCompletedAction, SessionClearReason, Tab, WorkerUpdate};
+use crate::state::{
+    AppState, ExpensiveKdfRetry, LastCompletedAction, SessionClearReason, Tab, WorkerUpdate,
+};
 use crate::{reveal, tabs, theme, worker};
 
 pub struct RpmApp {
@@ -19,6 +22,7 @@ pub struct RpmApp {
     rx: mpsc::Receiver<WorkerUpdate>,
     cancel: Arc<AtomicBool>,
     theme_initialized: bool,
+    logic_ran_this_frame: bool,
     #[cfg(test)]
     last_sidebar_width: f32,
     #[cfg(test)]
@@ -40,6 +44,7 @@ impl RpmApp {
             rx,
             cancel: Arc::new(AtomicBool::new(false)),
             theme_initialized: false,
+            logic_ran_this_frame: false,
             #[cfg(test)]
             last_sidebar_width: 0.0,
             #[cfg(test)]
@@ -181,6 +186,7 @@ impl RpmApp {
                     output_path,
                 } => {
                     let was_queued = self.state.active_queue_job.take().is_some();
+                    self.state.active_queue_job_kind = None;
                     if self.is_active_job_cancelled() {
                         self.finish_cancelled_done(was_queued);
                         continue;
@@ -208,6 +214,7 @@ impl RpmApp {
                     output_path,
                 } => {
                     let was_queued = self.state.active_queue_job.take().is_some();
+                    self.state.active_queue_job_kind = None;
                     if self.is_active_job_cancelled() {
                         self.finish_cancelled_done(was_queued);
                         continue;
@@ -235,6 +242,7 @@ impl RpmApp {
                     vault_path,
                 } => {
                     let was_queued = self.state.active_queue_job.take().is_some();
+                    self.state.active_queue_job_kind = None;
                     if self.is_active_job_cancelled() {
                         self.finish_cancelled_done(was_queued);
                         continue;
@@ -256,6 +264,7 @@ impl RpmApp {
                 }
                 WorkerUpdate::RepairDone { text, vault_path } => {
                     let was_queued = self.state.active_queue_job.take().is_some();
+                    self.state.active_queue_job_kind = None;
                     if self.is_active_job_cancelled() {
                         self.finish_cancelled_done(was_queued);
                         continue;
@@ -281,6 +290,7 @@ impl RpmApp {
                     sha256_only,
                 } => {
                     let was_queued = self.state.active_queue_job.take().is_some();
+                    self.state.active_queue_job_kind = None;
                     if self.is_active_job_cancelled() {
                         self.finish_cancelled_done(was_queued);
                         continue;
@@ -308,6 +318,7 @@ impl RpmApp {
                 }
                 WorkerUpdate::DiffDone { text, status } => {
                     let was_queued = self.state.active_queue_job.take().is_some();
+                    self.state.active_queue_job_kind = None;
                     if self.is_active_job_cancelled() {
                         self.finish_cancelled_done(was_queued);
                         continue;
@@ -323,6 +334,7 @@ impl RpmApp {
                 }
                 WorkerUpdate::RekeyDone { status, vault_path } => {
                     let was_queued = self.state.active_queue_job.take().is_some();
+                    self.state.active_queue_job_kind = None;
                     if self.is_active_job_cancelled() {
                         self.finish_cancelled_done(was_queued);
                         continue;
@@ -342,6 +354,7 @@ impl RpmApp {
                 }
                 WorkerUpdate::SplitDone { status, first_part } => {
                     let was_queued = self.state.active_queue_job.take().is_some();
+                    self.state.active_queue_job_kind = None;
                     if self.is_active_job_cancelled() {
                         self.finish_cancelled_done(was_queued);
                         continue;
@@ -365,6 +378,7 @@ impl RpmApp {
                     output_path,
                 } => {
                     let was_queued = self.state.active_queue_job.take().is_some();
+                    self.state.active_queue_job_kind = None;
                     if self.is_active_job_cancelled() {
                         self.finish_cancelled_done(was_queued);
                         continue;
@@ -383,8 +397,23 @@ impl RpmApp {
                     self.state.set_status(status, false);
                     completed_transfer = true;
                 }
+                WorkerUpdate::ExpensiveKdfRequired(prompt) => {
+                    let was_queued = self.state.active_queue_job.take().is_some();
+                    self.state.active_queue_job_kind = None;
+                    self.state.inspect.preview_pending = None;
+                    self.state.finish_active_job();
+                    self.state.progress = 0.0;
+                    self.cancel.store(false, Ordering::Relaxed);
+                    if was_queued {
+                        self.state.queue_paused = true;
+                    }
+                    self.state.expensive_kdf_prompt = Some(prompt);
+                    let msg = self.state.strings().status_expensive_kdf_prompt;
+                    self.state.set_status(msg, true);
+                }
                 WorkerUpdate::Error(err) => {
                     let was_queued = self.state.active_queue_job.take().is_some();
+                    self.state.active_queue_job_kind = None;
                     let was_cancelled = self.is_active_job_cancelled();
                     self.state.finish_active_job();
                     self.state.progress = 0.0;
@@ -424,13 +453,14 @@ impl RpmApp {
     }
 
     pub fn maybe_start_next_queued_job(&mut self, ctx: &egui::Context) -> bool {
-        if self.state.busy || self.state.queue_paused {
+        if self.state.busy || self.state.queue_paused || self.state.expensive_kdf_prompt.is_some() {
             return false;
         }
         let Some(job) = self.state.pop_next_queued_job() else {
             return false;
         };
         let label = job.label.clone();
+        let active_kind = job.kind.clone();
         let (scope, job_cancel) = self.state.begin_job(&self.cancel);
         let status = worker::spawn_queued_job_scoped(
             ctx.clone(),
@@ -442,8 +472,215 @@ impl RpmApp {
             self.state.config.language,
         );
         self.state.active_queue_job = Some(label);
+        self.state.active_queue_job_kind = Some(active_kind);
         self.state.begin_transfer(status);
         true
+    }
+
+    /// Background non-UI tick invoked from `eframe::App::logic` so worker updates,
+    /// clipboard auto-clear, idle auto-lock, and batch queue progression keep running
+    /// even when the native window is minimized (`!is_visible`).
+    pub fn run_logic(&mut self, ctx: &egui::Context) {
+        let now = Instant::now();
+        self.drain_updates(ctx);
+
+        // Unified clipboard auto-clear timer check (Password Gen + Recovery Modal).
+        // Verifies SHA-256 digest before clearing so anything the user copied since is preserved.
+        if let Some(deadline) = self.state.clipboard_deadline {
+            if now >= deadline {
+                let outcome = self.state.clear_clipboard_if_matches();
+                if outcome == ClearClipboardOutcome::Cleared {
+                    let msg = self.state.strings().status_clipboard_cleared;
+                    self.state.set_status(msg, false);
+                }
+            } else {
+                ctx.request_repaint_after(Duration::from_millis(500));
+            }
+        }
+
+        if self.state.check_idle_timeout(now) {
+            self.cancel.store(true, Ordering::Relaxed);
+        }
+        if self.state.config.idle_clear_minutes > 0
+            && self.state.has_sensitive_session_data()
+            && !(self.state.busy && self.state.inspect.preview_pending.is_none())
+        {
+            ctx.request_repaint_after(Duration::from_secs(1));
+        }
+
+        self.maybe_start_next_queued_job(ctx);
+    }
+
+    fn launch_expensive_kdf_retry(&mut self, ctx: &egui::Context, retry: ExpensiveKdfRetry) {
+        let s = self.state.strings();
+        let threads = usize::from(self.state.config.pipeline_threads);
+        let lang = self.state.config.language;
+        match retry {
+            ExpensiveKdfRetry::Decrypt {
+                vaults,
+                use_recovery,
+                secret,
+                keyfile,
+                keyfile_hash,
+                output_dir,
+            } => {
+                let (scope, job_cancel) = self
+                    .state
+                    .begin_transfer_job(s.status_dec_running, &self.cancel);
+                worker::spawn_decrypt_scoped_with_options(
+                    ctx.clone(),
+                    self.tx.clone(),
+                    job_cancel,
+                    Some(scope),
+                    vaults,
+                    use_recovery,
+                    secret,
+                    keyfile,
+                    keyfile_hash,
+                    output_dir,
+                    threads,
+                    true,
+                    lang,
+                );
+            }
+            ExpensiveKdfRetry::SelectiveExtract {
+                vault,
+                use_recovery,
+                secret,
+                keyfile,
+                selected_paths,
+                output_dir,
+            } => {
+                let (scope, job_cancel) = self
+                    .state
+                    .begin_transfer_job(s.status_extracting_selected, &self.cancel);
+                worker::spawn_selective_extract_scoped_with_options(
+                    ctx.clone(),
+                    self.tx.clone(),
+                    job_cancel,
+                    Some(scope),
+                    vault,
+                    use_recovery,
+                    secret,
+                    keyfile,
+                    selected_paths,
+                    output_dir,
+                    threads,
+                    true,
+                    lang,
+                );
+            }
+            ExpensiveKdfRetry::Inspect {
+                vault,
+                use_recovery,
+                secret,
+                keyfile,
+            } => {
+                let (scope, job_cancel) =
+                    self.state.begin_busy_job(s.status_inspecting, &self.cancel);
+                worker::spawn_inspect_scoped_with_options(
+                    ctx.clone(),
+                    self.tx.clone(),
+                    job_cancel,
+                    Some(scope),
+                    vault,
+                    use_recovery,
+                    secret,
+                    keyfile,
+                    threads,
+                    true,
+                    lang,
+                );
+            }
+            ExpensiveKdfRetry::Preview {
+                vault,
+                use_recovery,
+                secret,
+                keyfile,
+                entry_path,
+            } => {
+                let (gen, scope, job_cancel) = self
+                    .state
+                    .begin_preview_job(s.preview_loading, &self.cancel);
+                worker::spawn_preview_scoped_with_options(
+                    ctx.clone(),
+                    self.tx.clone(),
+                    job_cancel,
+                    Some(scope),
+                    gen,
+                    worker::VaultDiffTarget {
+                        path: vault,
+                        use_recovery,
+                        secret,
+                        keyfile,
+                    },
+                    entry_path,
+                    threads,
+                    true,
+                    lang,
+                );
+            }
+            ExpensiveKdfRetry::Diff {
+                vault_a,
+                use_recovery_a,
+                secret_a,
+                keyfile_a,
+                vault_b,
+                use_recovery_b,
+                secret_b,
+                keyfile_b,
+            } => {
+                let (scope, job_cancel) = self
+                    .state
+                    .begin_busy_job(s.status_comparing_vaults, &self.cancel);
+                worker::spawn_vault_diff_scoped_with_options(
+                    ctx.clone(),
+                    self.tx.clone(),
+                    job_cancel,
+                    Some(scope),
+                    worker::VaultDiffTarget {
+                        path: vault_a,
+                        use_recovery: use_recovery_a,
+                        secret: secret_a,
+                        keyfile: keyfile_a,
+                    },
+                    worker::VaultDiffTarget {
+                        path: vault_b,
+                        use_recovery: use_recovery_b,
+                        secret: secret_b,
+                        keyfile: keyfile_b,
+                    },
+                    threads,
+                    true,
+                    lang,
+                );
+            }
+            ExpensiveKdfRetry::Rekey {
+                vault,
+                old_password,
+                new_password,
+                old_keyfile,
+                new_keyfile,
+                new_kdf,
+            } => {
+                let (scope, job_cancel) =
+                    self.state.begin_busy_job(s.status_rekeying, &self.cancel);
+                worker::spawn_rekey_scoped_with_options(
+                    ctx.clone(),
+                    self.tx.clone(),
+                    job_cancel,
+                    Some(scope),
+                    vault,
+                    old_password,
+                    new_password,
+                    old_keyfile,
+                    new_keyfile,
+                    new_kdf,
+                    true,
+                    lang,
+                );
+            }
+        }
     }
 
     fn handle_keyboard_shortcuts(&mut self, ctx: &egui::Context) {
@@ -536,20 +773,11 @@ impl RpmApp {
             self.state.note_activity(now);
         }
 
-        self.drain_updates(ctx);
-        self.handle_keyboard_shortcuts(ctx);
-
-        // Unified clipboard auto-clear timer check (Password Gen + Recovery Modal)
-        if let Some(deadline) = self.state.clipboard_deadline {
-            if now >= deadline {
-                ctx.copy_text(String::new());
-                self.state.clipboard_deadline = None;
-                let msg = self.state.strings().status_clipboard_cleared;
-                self.state.set_status(msg, false);
-            } else {
-                ctx.request_repaint_after(Duration::from_millis(500));
-            }
+        if !self.logic_ran_this_frame {
+            self.run_logic(ctx);
         }
+        self.logic_ran_this_frame = false;
+        self.handle_keyboard_shortcuts(ctx);
 
         // Native OS file drag-and-drop
         let dropped: Vec<PathBuf> = ctx.input(|i| {
@@ -568,16 +796,6 @@ impl RpmApp {
                 _ => None,
             };
             self.state.add_dropped_paths(dropped, forced);
-        }
-
-        if self.state.check_idle_timeout(now) {
-            self.cancel.store(true, Ordering::Relaxed);
-        }
-        if self.state.config.idle_clear_minutes > 0
-            && self.state.has_sensitive_session_data()
-            && !(self.state.busy && self.state.inspect.preview_pending.is_none())
-        {
-            ctx.request_repaint_after(Duration::from_secs(1));
         }
 
         let is_hovering_files = ctx.input(|i| !i.raw.hovered_files.is_empty());
@@ -944,13 +1162,88 @@ impl RpmApp {
         }
         let _ = central_resp;
 
+        // Confirmation dialog when an untrusted vault header requests > 1 GiB / > 16 iter / > 16 lanes.
+        let mut proceed_expensive_kdf = false;
+        let mut cancel_expensive_kdf = false;
+        if let Some(prompt) = self.state.expensive_kdf_prompt.as_ref() {
+            let s = self.state.strings();
+            let ram_mib = (prompt.memory_kib as f64) / 1024.0;
+            let params_line = match self.state.config.language {
+                AppLanguage::Tr => format!(
+                    "İstenen Argon2id: {ram_mib:.0} MiB RAM ({} KiB), {} yineleme, {} şerit",
+                    prompt.memory_kib, prompt.iterations, prompt.parallelism
+                ),
+                AppLanguage::En => format!(
+                    "Requested Argon2id: {ram_mib:.0} MiB RAM ({} KiB), {} iterations, {} lanes",
+                    prompt.memory_kib, prompt.iterations, prompt.parallelism
+                ),
+            };
+            let is_padded = prompt.is_padded;
+            egui::Window::new(s.modal_expensive_kdf_title)
+                .collapsible(false)
+                .resizable(false)
+                .anchor(egui::Align2::CENTER_CENTER, [0.0, 0.0])
+                .show(ctx, |ui| {
+                    ui.set_max_width(460.0);
+                    ui.label(s.modal_expensive_kdf_body);
+                    ui.add_space(6.0);
+                    ui.strong(params_line);
+                    if is_padded {
+                        ui.add_space(6.0);
+                        ui.colored_label(
+                            theme::semantic_warn(ui.visuals()),
+                            s.modal_expensive_kdf_padded_warn,
+                        );
+                    }
+                    ui.add_space(10.0);
+                    ui.horizontal(|ui| {
+                        if ui.button(s.btn_cancel).clicked() {
+                            cancel_expensive_kdf = true;
+                        }
+                        if ui
+                            .add(theme::primary_button(
+                                s.btn_expensive_kdf_proceed,
+                                ui.visuals(),
+                            ))
+                            .clicked()
+                        {
+                            proceed_expensive_kdf = true;
+                        }
+                    });
+                });
+        }
+        if cancel_expensive_kdf {
+            self.state.expensive_kdf_prompt = None;
+            let msg = self.state.strings().status_cancelled;
+            self.state.set_status(msg, false);
+        } else if proceed_expensive_kdf {
+            if let Some(prompt) = self.state.expensive_kdf_prompt.take() {
+                self.launch_expensive_kdf_retry(ctx, prompt.retry);
+            }
+        }
+
         self.maybe_start_next_queued_job(ctx);
     }
 }
 
+impl Drop for RpmApp {
+    fn drop(&mut self) {
+        self.state.clear_clipboard_if_matches();
+    }
+}
+
 impl eframe::App for RpmApp {
+    fn logic(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
+        self.run_logic(ctx);
+        self.logic_ran_this_frame = true;
+    }
+
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
         self.render_ui(ui);
+    }
+
+    fn on_exit(&mut self) {
+        self.state.clear_clipboard_if_matches();
     }
 }
 
@@ -968,6 +1261,7 @@ mod preview_tests {
             rx,
             cancel: Arc::new(AtomicBool::new(false)),
             theme_initialized: false,
+            logic_ran_this_frame: false,
             last_sidebar_width: 0.0,
             last_central_width: 0.0,
             last_content_width: 0.0,
@@ -1254,6 +1548,7 @@ mod preview_tests {
                     password: Zeroizing::new("QueuePass!1".into()),
                     recovery_entropy: rpm_core::generate_recovery_entropy(),
                     keyfile: None,
+                    keyfile_hash: None,
                     output_dir: Some(out_dir),
                     compress: true,
                     container_size_bytes: None,
@@ -1365,6 +1660,7 @@ mod preview_tests {
             password: Zeroizing::new("WipePass!1".into()),
             recovery_entropy: rpm_core::generate_recovery_entropy(),
             keyfile: None,
+            keyfile_hash: None,
             output_dir: Some(dir.path().to_path_buf()),
             compress: false,
             container_size_bytes: None,
@@ -1885,6 +2181,7 @@ mod preview_tests {
                 password: Zeroizing::new("WipePass!1".into()),
                 recovery_entropy: rpm_core::generate_recovery_entropy(),
                 keyfile: None,
+                keyfile_hash: None,
                 output_dir: Some(dir.path().to_path_buf()),
                 compress: false,
                 container_size_bytes: None,
@@ -1985,6 +2282,7 @@ mod preview_tests {
             password: Zeroizing::new("WaitWipe!1".into()),
             recovery_entropy: rpm_core::generate_recovery_entropy(),
             keyfile: None,
+            keyfile_hash: None,
             output_dir: Some(dir.path().to_path_buf()),
             compress: false,
             container_size_bytes: None,
@@ -2918,6 +3216,258 @@ mod preview_tests {
             "narrow/scaled/long-input layout failures ({}):\n{}",
             failures.len(),
             failures.into_iter().take(40).collect::<Vec<_>>().join("\n")
+        );
+    }
+
+    #[test]
+    fn faz2_run_logic_handles_minimized_timers_worker_prompts_and_queue_without_render_ui() {
+        let ctx = egui::Context::default();
+        let mut app = isolated_app();
+
+        // 1. Expired clipboard deadline is disarmed inside `run_logic` alone (simulating minimized window).
+        app.state.clipboard_deadline = Some(Instant::now() - Duration::from_secs(1));
+        app.state.clipboard_secret_hash = Some(Zeroizing::new([0xAA; 32]));
+        app.run_logic(&ctx);
+        assert!(app.state.clipboard_deadline.is_none());
+        assert!(app.state.clipboard_secret_hash.is_none());
+
+        // 2. Idle-clear triggers inside `run_logic` even without `render_ui`.
+        app.state.config.idle_clear_minutes = 1;
+        app.state.encrypt.password = "SecretMinimized!1".into();
+        app.state.last_activity = Instant::now() - Duration::from_secs(120);
+        app.run_logic(&ctx);
+        assert!(app.state.encrypt.password.is_empty());
+
+        // 3. WorkerUpdate::ExpensiveKdfRequired delivered during `run_logic` opens confirmation
+        //    modal and pauses the batch queue if a queued job hit it.
+        let mut app2 = isolated_app();
+        let (scope, _) = app2.state.begin_transfer_job("decrypting", &app2.cancel);
+        app2.state.active_queue_job = Some("Decrypt big.vault".into());
+        app2.tx
+            .send(WorkerUpdate::Scoped {
+                epoch: scope.epoch,
+                job_id: scope.job_id,
+                update: Box::new(WorkerUpdate::ExpensiveKdfRequired(
+                    crate::state::ExpensiveKdfPrompt {
+                        memory_kib: 2 * 1024 * 1024,
+                        iterations: 32,
+                        parallelism: 4,
+                        is_padded: true,
+                        retry: crate::state::ExpensiveKdfRetry::Inspect {
+                            vault: PathBuf::from("big.vault"),
+                            secret: Zeroizing::new("pw".into()),
+                            keyfile: None,
+                            use_recovery: false,
+                        },
+                    },
+                )),
+            })
+            .unwrap();
+        app2.run_logic(&ctx);
+        assert!(!app2.state.busy);
+        assert!(app2.state.queue_paused);
+        let prompt = app2
+            .state
+            .expensive_kdf_prompt
+            .as_ref()
+            .expect("expensive KDF confirmation modal must be populated");
+        assert_eq!(prompt.memory_kib, 2 * 1024 * 1024);
+        assert!(prompt.is_padded);
+        app2.state.dismiss_modals();
+        assert!(app2.state.expensive_kdf_prompt.is_none());
+    }
+
+    #[test]
+    fn faz2_queue_prehashes_keyfiles_and_rejects_cross_job_wipe_conflicts() {
+        let dir = tempfile::tempdir().unwrap();
+        let wipe_dir = dir.path().join("to_wipe");
+        let other_dir = dir.path().join("other");
+        std::fs::create_dir_all(&wipe_dir).unwrap();
+        std::fs::create_dir_all(&other_dir).unwrap();
+
+        let src_in_wipe = wipe_dir.join("doc.txt");
+        let kf_in_wipe = wipe_dir.join("key.bin");
+        let safe_src = other_dir.join("safe.txt");
+        let safe_kf = other_dir.join("safe.key");
+        std::fs::write(&src_in_wipe, b"wipe-me").unwrap();
+        std::fs::write(&kf_in_wipe, b"key-inside-wipe").unwrap();
+        std::fs::write(&safe_src, b"safe-payload").unwrap();
+        std::fs::write(&safe_kf, b"original-keyfile-secret").unwrap();
+
+        let mut app = isolated_app();
+
+        // 1. Keyfile is pre-hashed at enqueue time; deleting it afterwards leaves the hash intact.
+        let expected_hash =
+            rpm_core::hash_keyfile_reader(&mut std::io::Cursor::new(b"original-keyfile-secret"))
+                .unwrap();
+        let job_id = app
+            .state
+            .try_enqueue_job(crate::queue::QueuedJobKind::Encrypt {
+                sources: vec![safe_src.clone()],
+                password: Zeroizing::new("PreHash!1".into()),
+                recovery_entropy: rpm_core::generate_recovery_entropy(),
+                keyfile: Some(safe_kf.clone()),
+                keyfile_hash: None,
+                output_dir: Some(other_dir.clone()),
+                compress: false,
+                container_size_bytes: None,
+                split_part_bytes: None,
+                stealth: false,
+                reed_solomon: false,
+                secure_wipe: false,
+                wipe_passes: 1,
+                kdf: rpm_core::KdfParams::fast_test(),
+            })
+            .expect("valid job must enqueue");
+        assert_eq!(app.state.job_queue.len(), 1);
+        match &app.state.job_queue[0].kind {
+            crate::queue::QueuedJobKind::Encrypt { keyfile_hash, .. } => {
+                assert_eq!(
+                    keyfile_hash.as_ref().map(|k| k.as_bytes()),
+                    Some(expected_hash.as_bytes()),
+                    "enqueue must pre-hash keyfile immediately"
+                );
+            }
+            _ => panic!("expected Encrypt job"),
+        }
+
+        // Remove keyfile from disk and execute the queued job via `run_logic` -> must succeed
+        // using the pre-hashed keyfile and decrypt ONLY with the original keyfile hash!
+        std::fs::remove_file(&safe_kf).unwrap();
+        let ctx = egui::Context::default();
+        app.run_logic(&ctx);
+        assert!(app.state.busy, "queued job should start via run_logic");
+        let vault_path = loop {
+            match app.rx.recv_timeout(Duration::from_secs(30)).unwrap() {
+                WorkerUpdate::Scoped { update, .. } => match *update {
+                    WorkerUpdate::EncryptDone { output_path, .. } => break output_path,
+                    WorkerUpdate::Error(e) => panic!("queued pre-hashed encrypt failed: {e}"),
+                    _ => {}
+                },
+                WorkerUpdate::Error(e) => panic!("queued pre-hashed encrypt failed: {e}"),
+                _ => {}
+            }
+        };
+        let dec_dir = dir.path().join("dec_prehash");
+        rpm_storage::decrypt_vault_v5(
+            &vault_path,
+            &dec_dir,
+            rpm_core::Auth::Password {
+                password: b"PreHash!1",
+                keyfile_hash: Some(&expected_hash),
+            },
+            Arc::new(|_, _| {}),
+            Arc::new(AtomicBool::new(false)),
+        )
+        .expect("vault must decrypt with the keyfile hash captured at enqueue time");
+        assert_eq!(
+            std::fs::read(dec_dir.join("safe.txt")).unwrap(),
+            b"safe-payload"
+        );
+        let _ = job_id;
+
+        // 2. Cross-job wipe conflicts: Job 1 wipes `wipe_dir`, Job 2 references keyfile/source/output inside `wipe_dir`.
+        let mut app2 = isolated_app();
+        app2.state
+            .try_enqueue_job(crate::queue::QueuedJobKind::Encrypt {
+                sources: vec![wipe_dir.clone()],
+                password: Zeroizing::new("WipeJob!1".into()),
+                recovery_entropy: rpm_core::generate_recovery_entropy(),
+                keyfile: None,
+                keyfile_hash: None,
+                output_dir: Some(other_dir.clone()),
+                compress: false,
+                container_size_bytes: None,
+                split_part_bytes: None,
+                stealth: false,
+                reed_solomon: false,
+                secure_wipe: true,
+                wipe_passes: 1,
+                kdf: rpm_core::KdfParams::fast_test(),
+            })
+            .expect("first wipe job enqueues cleanly");
+
+        // Job 2 uses a keyfile inside `wipe_dir` -> rejected.
+        let conflict_kf = app2
+            .state
+            .try_enqueue_job(crate::queue::QueuedJobKind::Encrypt {
+                sources: vec![safe_src.clone()],
+                password: Zeroizing::new("Job2!1".into()),
+                recovery_entropy: rpm_core::generate_recovery_entropy(),
+                keyfile: Some(kf_in_wipe.clone()),
+                keyfile_hash: None,
+                output_dir: Some(other_dir.clone()),
+                compress: false,
+                container_size_bytes: None,
+                split_part_bytes: None,
+                stealth: false,
+                reed_solomon: false,
+                secure_wipe: false,
+                wipe_passes: 1,
+                kdf: rpm_core::KdfParams::fast_test(),
+            });
+        assert!(
+            conflict_kf.is_err(),
+            "job referencing a keyfile inside another queued job's wipe target must be rejected"
+        );
+
+        // Job 2 outputs into `wipe_dir` -> rejected.
+        let conflict_out = app2
+            .state
+            .try_enqueue_job(crate::queue::QueuedJobKind::Decrypt {
+                vaults: vec![vault_path.clone()],
+                output_dir: Some(wipe_dir.clone()),
+                secret: Zeroizing::new("PreHash!1".into()),
+                keyfile: None,
+                keyfile_hash: Some(expected_hash.clone()),
+                use_recovery: false,
+            });
+        assert!(
+            conflict_out.is_err(),
+            "job writing output into another queued job's wipe target must be rejected"
+        );
+
+        // Reverse order: Job 1 (non-wipe) reads from `wipe_dir`, Job 2 tries to wipe `wipe_dir` -> rejected.
+        let mut app3 = isolated_app();
+        app3.state
+            .try_enqueue_job(crate::queue::QueuedJobKind::Encrypt {
+                sources: vec![src_in_wipe.clone()],
+                password: Zeroizing::new("NoWipe!1".into()),
+                recovery_entropy: rpm_core::generate_recovery_entropy(),
+                keyfile: None,
+                keyfile_hash: None,
+                output_dir: Some(other_dir.clone()),
+                compress: false,
+                container_size_bytes: None,
+                split_part_bytes: None,
+                stealth: false,
+                reed_solomon: false,
+                secure_wipe: false,
+                wipe_passes: 1,
+                kdf: rpm_core::KdfParams::fast_test(),
+            })
+            .expect("non-wipe job enqueues");
+        let reverse_conflict = app3
+            .state
+            .try_enqueue_job(crate::queue::QueuedJobKind::Encrypt {
+                sources: vec![wipe_dir.clone()],
+                password: Zeroizing::new("WipeLater!1".into()),
+                recovery_entropy: rpm_core::generate_recovery_entropy(),
+                keyfile: None,
+                keyfile_hash: None,
+                output_dir: Some(other_dir.clone()),
+                compress: false,
+                container_size_bytes: None,
+                split_part_bytes: None,
+                stealth: false,
+                reed_solomon: false,
+                secure_wipe: true,
+                wipe_passes: 1,
+                kdf: rpm_core::KdfParams::fast_test(),
+            });
+        assert!(
+            reverse_conflict.is_err(),
+            "enqueuing a wipe job that overlaps an already-queued job's source must be rejected"
         );
     }
 }

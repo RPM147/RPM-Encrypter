@@ -1,6 +1,7 @@
 use rpm_core::{
     check_integrity, constants::MIN_CHUNK_SIZE, decrypt_stream_seekable_with_kdf,
-    encrypt_hidden_stream, encrypt_stream, entropy_to_mnemonic, generate_recovery_entropy,
+    encrypt_hidden_stream_with_threads_custom_stealth_kdf,
+    encrypt_stream_with_threads_custom_stealth_kdf, entropy_to_mnemonic, generate_recovery_entropy,
     inspect_header_seekable_with_kdf, mnemonic_to_entropy, rekey_stream, Auth, CryptoError,
     EncryptOptions, HiddenEncryptOptions, KdfParams, RekeyOptions, SecretKey, VaultMetadata,
 };
@@ -39,12 +40,13 @@ fn decrypt(bytes: &[u8], auth: Auth<'_>) -> Result<Vec<u8>, CryptoError> {
 }
 fn encrypt(plain: &[u8], opts: &EncryptOptions) -> Vec<u8> {
     let mut out = vec![];
-    encrypt_stream(
+    encrypt_stream_with_threads_custom_stealth_kdf(
         &mut Cursor::new(plain),
         &mut out,
         &meta("private filename", plain.len()),
         b"outer",
         opts,
+        1,
         |_| {},
         None,
     )
@@ -191,7 +193,7 @@ fn hidden_uses_independent_credentials_and_recovery_unlocks_outer() {
         ..Default::default()
     };
     let mut out = vec![];
-    encrypt_hidden_stream(
+    encrypt_hidden_stream_with_threads_custom_stealth_kdf(
         &mut b"visible".as_slice(),
         &mut b"secret".as_slice(),
         &mut out,
@@ -200,6 +202,7 @@ fn hidden_uses_independent_credentials_and_recovery_unlocks_outer() {
         b"outer",
         b"hidden",
         &opts,
+        1,
         |_| {},
         |_| {},
         None,
@@ -252,4 +255,49 @@ fn opens_independently_encoded_stealth_v5() {
     for auth in [password(b"example", None), Auth::RecoveryKey(&entropy)] {
         assert_eq!(decrypt(&wire, auth).unwrap(), b"hello");
     }
+}
+
+#[test]
+fn public_stealth_encrypt_rejects_non_canonical_kdf() {
+    let mut out = Vec::new();
+    let opts = EncryptOptions {
+        stealth: true,
+        kdf: KdfParams::fast_test(),
+        ..Default::default()
+    };
+    let err = rpm_core::encrypt_stream(
+        &mut Cursor::new(b"secret"),
+        &mut out,
+        &meta("f.txt", 6),
+        b"Pass!1",
+        &opts,
+        |_| {},
+        None,
+    )
+    .unwrap_err();
+    assert!(matches!(err, CryptoError::InvalidFormat(_)));
+    assert!(out.is_empty());
+
+    let h_opts = HiddenEncryptOptions {
+        stealth: true,
+        kdf: KdfParams::fast_test(),
+        container_size_bytes: CONTAINER,
+        ..Default::default()
+    };
+    let h_err = rpm_core::encrypt_hidden_stream(
+        &mut Cursor::new(b"outer"),
+        &mut Cursor::new(b"inner"),
+        &mut out,
+        &meta("o.txt", 5),
+        &meta("i.txt", 5),
+        b"Outer!1",
+        b"Inner!2",
+        &h_opts,
+        |_| {},
+        |_| {},
+        None,
+    )
+    .unwrap_err();
+    assert!(matches!(h_err, CryptoError::InvalidFormat(_)));
+    assert!(out.is_empty());
 }

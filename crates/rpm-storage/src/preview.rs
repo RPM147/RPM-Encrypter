@@ -1,6 +1,5 @@
 use rpm_core::{
-    decrypt_unlocked_stream_with_threads, unlock_seekable_with_kdf_threads_and_cancel, Auth,
-    CryptoError,
+    decrypt_unlocked_stream_with_threads, unlock_seekable_with_options, Auth, CryptoError,
 };
 use std::io::{self, Read};
 use std::path::{Path, PathBuf};
@@ -137,16 +136,42 @@ pub fn extract_entry_to_memory_v5_with_stealth_kdf_and_threads(
     progress: Arc<dyn Fn(u64, u64) + Send + Sync>,
     cancel: Arc<AtomicBool>,
 ) -> Result<Zeroizing<Vec<u8>>, StorageError> {
+    extract_entry_to_memory_v5_with_options(
+        vault_path,
+        auth,
+        target_path,
+        max_bytes,
+        stealth_kdf,
+        threads,
+        false,
+        progress,
+        cancel,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn extract_entry_to_memory_v5_with_options(
+    vault_path: &Path,
+    auth: Auth<'_>,
+    target_path: &str,
+    max_bytes: usize,
+    stealth_kdf: &rpm_core::KdfParams,
+    threads: usize,
+    allow_expensive_kdf: bool,
+    progress: Arc<dyn Fn(u64, u64) + Send + Sync>,
+    cancel: Arc<AtomicBool>,
+) -> Result<Zeroizing<Vec<u8>>, StorageError> {
     let target = relative_path(target_path, UnpackLimits::default().max_path_depth)?;
     if cancel.load(Ordering::Relaxed) {
         return Err(StorageError::Cancelled);
     }
     let mut vault = open_vault_reader(vault_path)?;
-    let unlocked = unlock_seekable_with_kdf_threads_and_cancel(
+    let unlocked = unlock_seekable_with_options(
         &mut vault,
         auth,
         stealth_kdf,
         threads,
+        allow_expensive_kdf,
         Some(&cancel),
     )?;
     if cancel.load(Ordering::Relaxed) {

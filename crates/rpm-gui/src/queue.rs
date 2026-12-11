@@ -1,10 +1,12 @@
 //! Zeroizing sequential batch job queue for background vault operations.
 
 use std::fmt;
+use std::fs::File;
 use std::path::{Path, PathBuf};
 
-use rpm_core::{KdfParams, SecretKey};
+use rpm_core::{hash_keyfile_reader, KdfParams, SecretKey};
 use rpm_storage::config::AppLanguage;
+use rpm_storage::path_is_within_dir;
 use zeroize::Zeroizing;
 
 #[derive(Clone)]
@@ -14,6 +16,7 @@ pub enum QueuedJobKind {
         password: Zeroizing<String>,
         recovery_entropy: SecretKey,
         keyfile: Option<PathBuf>,
+        keyfile_hash: Option<SecretKey>,
         output_dir: Option<PathBuf>,
         compress: bool,
         container_size_bytes: Option<u64>,
@@ -31,7 +34,9 @@ pub enum QueuedJobKind {
         hidden_password: Zeroizing<String>,
         decoy_recovery_entropy: SecretKey,
         decoy_keyfile: Option<PathBuf>,
+        decoy_keyfile_hash: Option<SecretKey>,
         hidden_keyfile: Option<PathBuf>,
+        hidden_keyfile_hash: Option<SecretKey>,
         output_dir: Option<PathBuf>,
         decoy_compressed: bool,
         hidden_compressed: bool,
@@ -48,6 +53,7 @@ pub enum QueuedJobKind {
         use_recovery: bool,
         secret: Zeroizing<String>,
         keyfile: Option<PathBuf>,
+        keyfile_hash: Option<SecretKey>,
         output_dir: Option<PathBuf>,
     },
     Repair {
@@ -58,12 +64,189 @@ pub enum QueuedJobKind {
     },
 }
 
+/// Stream-hash an optional keyfile at enqueue time so later modifications or deletion
+/// on disk cannot silently alter or break a queued job's cryptographic key.
+pub fn hash_optional_keyfile(path: Option<&Path>) -> Result<Option<SecretKey>, String> {
+    match path {
+        None => Ok(None),
+        Some(p) => {
+            let mut file = File::open(p).map_err(|e| format!("{}: {e}", p.display()))?;
+            let hash =
+                hash_keyfile_reader(&mut file).map_err(|e| format!("{}: {e}", p.display()))?;
+            Ok(Some(hash))
+        }
+    }
+}
+
+impl QueuedJobKind {
+    /// Pre-hash any referenced keyfiles that have not been hashed yet.
+    pub fn resolve_keyfile_hashes(&mut self) -> Result<(), String> {
+        match self {
+            Self::Encrypt {
+                keyfile,
+                keyfile_hash,
+                ..
+            } => {
+                if keyfile.is_some() && keyfile_hash.is_none() {
+                    *keyfile_hash = hash_optional_keyfile(keyfile.as_deref())?;
+                }
+            }
+            Self::EncryptHidden {
+                decoy_keyfile,
+                decoy_keyfile_hash,
+                hidden_keyfile,
+                hidden_keyfile_hash,
+                ..
+            } => {
+                if decoy_keyfile.is_some() && decoy_keyfile_hash.is_none() {
+                    *decoy_keyfile_hash = hash_optional_keyfile(decoy_keyfile.as_deref())?;
+                }
+                if hidden_keyfile.is_some() && hidden_keyfile_hash.is_none() {
+                    *hidden_keyfile_hash = hash_optional_keyfile(hidden_keyfile.as_deref())?;
+                }
+            }
+            Self::Decrypt {
+                use_recovery,
+                keyfile,
+                keyfile_hash,
+                ..
+            } => {
+                if *use_recovery {
+                    *keyfile = None;
+                    *keyfile_hash = None;
+                } else if keyfile.is_some() && keyfile_hash.is_none() {
+                    *keyfile_hash = hash_optional_keyfile(keyfile.as_deref())?;
+                }
+            }
+            Self::Repair { .. } | Self::IntegrityCheck { .. } => {}
+        }
+        Ok(())
+    }
+
+    fn wipe_roots(&self) -> Vec<&Path> {
+        match self {
+            Self::Encrypt {
+                sources,
+                secure_wipe: true,
+                ..
+            } => sources.iter().map(PathBuf::as_path).collect(),
+            Self::EncryptHidden {
+                decoy_sources,
+                hidden_sources,
+                secure_wipe: true,
+                ..
+            } => decoy_sources
+                .iter()
+                .chain(hidden_sources.iter())
+                .map(PathBuf::as_path)
+                .collect(),
+            _ => Vec::new(),
+        }
+    }
+
+    fn dependent_paths(&self) -> Vec<PathBuf> {
+        let mut out = Vec::new();
+        match self {
+            Self::Encrypt {
+                sources,
+                keyfile,
+                output_dir,
+                ..
+            } => {
+                out.extend(sources.iter().cloned());
+                if let Some(kf) = keyfile {
+                    out.push(kf.clone());
+                }
+                if let Some(dir) = output_dir {
+                    out.push(dir.clone());
+                } else if let Some(parent) = sources
+                    .first()
+                    .and_then(|s| s.parent())
+                    .filter(|p| !p.as_os_str().is_empty())
+                {
+                    out.push(parent.to_path_buf());
+                }
+            }
+            Self::EncryptHidden {
+                decoy_sources,
+                hidden_sources,
+                decoy_keyfile,
+                hidden_keyfile,
+                output_dir,
+                ..
+            } => {
+                out.extend(decoy_sources.iter().cloned());
+                out.extend(hidden_sources.iter().cloned());
+                if let Some(kf) = decoy_keyfile {
+                    out.push(kf.clone());
+                }
+                if let Some(kf) = hidden_keyfile {
+                    out.push(kf.clone());
+                }
+                if let Some(dir) = output_dir {
+                    out.push(dir.clone());
+                } else if let Some(parent) = decoy_sources
+                    .first()
+                    .and_then(|s| s.parent())
+                    .filter(|p| !p.as_os_str().is_empty())
+                {
+                    out.push(parent.to_path_buf());
+                }
+            }
+            Self::Decrypt {
+                vaults,
+                keyfile,
+                output_dir,
+                ..
+            } => {
+                out.extend(vaults.iter().cloned());
+                if let Some(kf) = keyfile {
+                    out.push(kf.clone());
+                }
+                if let Some(dir) = output_dir {
+                    out.push(dir.clone());
+                }
+            }
+            Self::Repair { path } | Self::IntegrityCheck { path } => {
+                out.push(path.clone());
+            }
+        }
+        out
+    }
+}
+
+/// Reject batch queue configurations where any job's `secure_wipe` source tree overlaps
+/// or contains another queued/active job's sources, keyfiles, vault inputs, or output directory.
+pub fn check_cross_job_wipe_conflicts(jobs: &[&QueuedJobKind]) -> Result<(), (PathBuf, PathBuf)> {
+    for (i, job_a) in jobs.iter().enumerate() {
+        let wipe_roots = job_a.wipe_roots();
+        if wipe_roots.is_empty() {
+            continue;
+        }
+        for (j, job_b) in jobs.iter().enumerate() {
+            if i == j {
+                continue;
+            }
+            let dep_paths = job_b.dependent_paths();
+            for wipe_root in &wipe_roots {
+                for dep in &dep_paths {
+                    if path_is_within_dir(dep, wipe_root) {
+                        return Err((wipe_root.to_path_buf(), dep.clone()));
+                    }
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
 impl fmt::Debug for QueuedJobKind {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Self::Encrypt {
                 sources,
                 keyfile,
+                keyfile_hash,
                 output_dir,
                 compress,
                 container_size_bytes,
@@ -80,6 +263,7 @@ impl fmt::Debug for QueuedJobKind {
                 .field("password", &"[REDACTED]")
                 .field("recovery_entropy", &"[REDACTED]")
                 .field("keyfile", keyfile)
+                .field("keyfile_hash", &keyfile_hash.as_ref().map(|_| "[REDACTED]"))
                 .field("output_dir", output_dir)
                 .field("compress", compress)
                 .field("container_size_bytes", container_size_bytes)
@@ -94,7 +278,9 @@ impl fmt::Debug for QueuedJobKind {
                 decoy_sources,
                 hidden_sources,
                 decoy_keyfile,
+                decoy_keyfile_hash,
                 hidden_keyfile,
+                hidden_keyfile_hash,
                 output_dir,
                 decoy_compressed,
                 hidden_compressed,
@@ -114,7 +300,15 @@ impl fmt::Debug for QueuedJobKind {
                 .field("hidden_password", &"[REDACTED]")
                 .field("decoy_recovery_entropy", &"[REDACTED]")
                 .field("decoy_keyfile", decoy_keyfile)
+                .field(
+                    "decoy_keyfile_hash",
+                    &decoy_keyfile_hash.as_ref().map(|_| "[REDACTED]"),
+                )
                 .field("hidden_keyfile", hidden_keyfile)
+                .field(
+                    "hidden_keyfile_hash",
+                    &hidden_keyfile_hash.as_ref().map(|_| "[REDACTED]"),
+                )
                 .field("output_dir", output_dir)
                 .field("decoy_compressed", decoy_compressed)
                 .field("hidden_compressed", hidden_compressed)
@@ -130,6 +324,7 @@ impl fmt::Debug for QueuedJobKind {
                 vaults,
                 use_recovery,
                 keyfile,
+                keyfile_hash,
                 output_dir,
                 ..
             } => f
@@ -138,6 +333,7 @@ impl fmt::Debug for QueuedJobKind {
                 .field("use_recovery", use_recovery)
                 .field("secret", &"[REDACTED]")
                 .field("keyfile", keyfile)
+                .field("keyfile_hash", &keyfile_hash.as_ref().map(|_| "[REDACTED]"))
                 .field("output_dir", output_dir)
                 .finish(),
             Self::Repair { path } => f.debug_struct("Repair").field("path", path).finish(),

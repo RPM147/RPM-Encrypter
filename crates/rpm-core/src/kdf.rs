@@ -13,6 +13,13 @@ use crate::constants::{
 use crate::error::CryptoError;
 use crate::mem::SecretKey;
 
+/// Default unconfirmed Argon2id ceiling when unlocking untrusted vault headers (DoS protection).
+/// Parameters above these bounds (up to the format ceiling of 4 GiB / 64 / 64) require explicit
+/// caller opt-in (`--allow-expensive-kdf` in CLI or confirmation dialog in GUI).
+pub const UNCONFIRMED_MAX_KDF_MEMORY_KIB: u32 = 1024 * 1024; // 1 GiB
+pub const UNCONFIRMED_MAX_KDF_ITERATIONS: u32 = 16;
+pub const UNCONFIRMED_MAX_KDF_PARALLELISM: u32 = 16;
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct KdfParams {
     pub memory_kib: u32,
@@ -68,6 +75,33 @@ impl KdfParams {
                 self.memory_kib,
                 8 * self.parallelism
             )));
+        }
+        Ok(())
+    }
+
+    /// Returns `true` when this KDF profile exceeds the default unconfirmed unlock ceiling
+    /// (`1 GiB` RAM, `16` iterations, `16` lanes).
+    pub const fn exceeds_unconfirmed_limits(&self) -> bool {
+        self.memory_kib > UNCONFIRMED_MAX_KDF_MEMORY_KIB
+            || self.iterations > UNCONFIRMED_MAX_KDF_ITERATIONS
+            || self.parallelism > UNCONFIRMED_MAX_KDF_PARALLELISM
+    }
+
+    /// Validate format bounds and enforce the unconfirmed KDF DoS ceiling unless
+    /// `allow_expensive` is `true`.
+    pub fn check_unconfirmed_limits(
+        &self,
+        is_padded: bool,
+        allow_expensive: bool,
+    ) -> Result<(), CryptoError> {
+        self.validate()?;
+        if !allow_expensive && self.exceeds_unconfirmed_limits() {
+            return Err(CryptoError::ExpensiveKdf {
+                memory_kib: self.memory_kib,
+                iterations: self.iterations,
+                parallelism: self.parallelism,
+                is_padded,
+            });
         }
         Ok(())
     }

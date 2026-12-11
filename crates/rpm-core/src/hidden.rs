@@ -28,8 +28,8 @@ use crate::constants::{
 };
 use crate::error::CryptoError;
 use crate::header::{
-    decrypt_metadata, password_slot_aad, random_dek, read_header_and_meta, unlock_dek, unwrap_dek,
-    Auth, VaultHeader, VaultMetadata,
+    decrypt_metadata, password_slot_aad, random_dek, read_header_and_meta, unlock_dek,
+    unlock_dek_with_policy, unwrap_dek, Auth, VaultHeader, VaultMetadata,
 };
 use crate::kdf::{derive_hidden_kek, derive_stream_nonce_prefix, KdfParams};
 use crate::mem::SecretKey;
@@ -446,6 +446,113 @@ pub fn encrypt_hidden_stream_with_threads_for_verify<R1: Read, R2: Read, W: Writ
     hidden_progress: impl FnMut(u64),
     cancel: Option<&AtomicBool>,
 ) -> Result<(HiddenEncryptSummary, EncryptVerificationMaterial), CryptoError> {
+    encrypt_hidden_stream_with_threads_for_verify_impl(
+        decoy_reader,
+        hidden_reader,
+        writer,
+        decoy_metadata,
+        hidden_metadata,
+        decoy_password,
+        hidden_password,
+        opts,
+        false,
+        threads,
+        decoy_progress,
+        hidden_progress,
+        cancel,
+    )
+}
+
+/// Test/integration-only Stealth KDF override entrypoint; production callers must use
+/// [`encrypt_hidden_stream_with_threads`] / [`encrypt_hidden_stream_with_threads_for_verify`]
+/// which enforce `STEALTH_KDF_PARAMS` (`INV-05`).
+#[doc(hidden)]
+#[allow(clippy::too_many_arguments)]
+pub fn encrypt_hidden_stream_with_threads_for_verify_custom_stealth_kdf<
+    R1: Read,
+    R2: Read,
+    W: Write,
+>(
+    decoy_reader: &mut R1,
+    hidden_reader: &mut R2,
+    writer: &mut W,
+    decoy_metadata: &VaultMetadata,
+    hidden_metadata: &VaultMetadata,
+    decoy_password: &[u8],
+    hidden_password: &[u8],
+    opts: &HiddenEncryptOptions,
+    threads: usize,
+    decoy_progress: impl FnMut(u64),
+    hidden_progress: impl FnMut(u64),
+    cancel: Option<&AtomicBool>,
+) -> Result<(HiddenEncryptSummary, EncryptVerificationMaterial), CryptoError> {
+    encrypt_hidden_stream_with_threads_for_verify_impl(
+        decoy_reader,
+        hidden_reader,
+        writer,
+        decoy_metadata,
+        hidden_metadata,
+        decoy_password,
+        hidden_password,
+        opts,
+        true,
+        threads,
+        decoy_progress,
+        hidden_progress,
+        cancel,
+    )
+}
+
+#[doc(hidden)]
+#[allow(clippy::too_many_arguments)]
+pub fn encrypt_hidden_stream_with_threads_custom_stealth_kdf<R1: Read, R2: Read, W: Write>(
+    decoy_reader: &mut R1,
+    hidden_reader: &mut R2,
+    writer: &mut W,
+    decoy_metadata: &VaultMetadata,
+    hidden_metadata: &VaultMetadata,
+    decoy_password: &[u8],
+    hidden_password: &[u8],
+    opts: &HiddenEncryptOptions,
+    threads: usize,
+    decoy_progress: impl FnMut(u64),
+    hidden_progress: impl FnMut(u64),
+    cancel: Option<&AtomicBool>,
+) -> Result<HiddenEncryptSummary, CryptoError> {
+    let (summary, _) = encrypt_hidden_stream_with_threads_for_verify_impl(
+        decoy_reader,
+        hidden_reader,
+        writer,
+        decoy_metadata,
+        hidden_metadata,
+        decoy_password,
+        hidden_password,
+        opts,
+        true,
+        threads,
+        decoy_progress,
+        hidden_progress,
+        cancel,
+    )?;
+    Ok(summary)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn encrypt_hidden_stream_with_threads_for_verify_impl<R1: Read, R2: Read, W: Write>(
+    decoy_reader: &mut R1,
+    hidden_reader: &mut R2,
+    writer: &mut W,
+    decoy_metadata: &VaultMetadata,
+    hidden_metadata: &VaultMetadata,
+    decoy_password: &[u8],
+    hidden_password: &[u8],
+    opts: &HiddenEncryptOptions,
+    allow_custom_stealth_kdf: bool,
+    threads: usize,
+    decoy_progress: impl FnMut(u64),
+    hidden_progress: impl FnMut(u64),
+    cancel: Option<&AtomicBool>,
+) -> Result<(HiddenEncryptSummary, EncryptVerificationMaterial), CryptoError> {
     if crate::vault::is_cancelled(cancel) {
         return Err(CryptoError::Cancelled);
     }
@@ -463,6 +570,7 @@ pub fn encrypt_hidden_stream_with_threads_for_verify<R1: Read, R2: Read, W: Writ
             decoy_password,
             hidden_password,
             opts,
+            allow_custom_stealth_kdf,
             aead_threads,
             decoy_progress,
             hidden_progress,
@@ -489,6 +597,7 @@ pub fn encrypt_hidden_stream_with_threads_for_verify<R1: Read, R2: Read, W: Writ
             decoy_password,
             hidden_password,
             opts,
+            allow_custom_stealth_kdf,
             threads,
             decoy_progress,
             hidden_progress,
@@ -507,6 +616,7 @@ fn encrypt_hidden_inner<R1: Read, R2: Read, W: Write>(
     decoy_password: &[u8],
     hidden_password: &[u8],
     opts: &HiddenEncryptOptions,
+    allow_custom_stealth_kdf: bool,
     threads: usize,
     decoy_progress: impl FnMut(u64),
     hidden_progress: impl FnMut(u64),
@@ -534,6 +644,11 @@ fn encrypt_hidden_inner<R1: Read, R2: Read, W: Write>(
             opts.container_size_bytes
         )));
     }
+    if opts.stealth && !allow_custom_stealth_kdf && opts.kdf != crate::STEALTH_KDF_PARAMS {
+        return Err(CryptoError::InvalidFormat(
+            "Stealth vaults require the fixed STEALTH_KDF_PARAMS profile (64 MiB / 3 iterations / 4 lanes)".into(),
+        ));
+    }
     opts.kdf.validate()?;
 
     let outer_opts = EncryptOptions {
@@ -554,6 +669,7 @@ fn encrypt_hidden_inner<R1: Read, R2: Read, W: Write>(
         decoy_metadata,
         decoy_password,
         &outer_opts,
+        allow_custom_stealth_kdf,
         threads,
         decoy_progress,
         cancel,
@@ -908,6 +1024,19 @@ pub fn unlock_seekable_with_kdf_threads_and_cancel<R: Read + Seek>(
     threads: usize,
     cancel: Option<&AtomicBool>,
 ) -> Result<UnlockedVault, CryptoError> {
+    unlock_seekable_with_options(reader, auth, stealth_kdf, threads, false, cancel)
+}
+
+/// Transparently unlock a standard, padded, hidden, Stealth, or Reed-Solomon vault with
+/// explicit policy control over expensive header KDF parameters (`allow_expensive_kdf`).
+pub fn unlock_seekable_with_options<R: Read + Seek>(
+    reader: &mut R,
+    auth: Auth<'_>,
+    stealth_kdf: &KdfParams,
+    threads: usize,
+    allow_expensive_kdf: bool,
+    cancel: Option<&AtomicBool>,
+) -> Result<UnlockedVault, CryptoError> {
     if crate::vault::is_cancelled(cancel) {
         return Err(CryptoError::Cancelled);
     }
@@ -927,13 +1056,27 @@ pub fn unlock_seekable_with_kdf_threads_and_cancel<R: Read + Seek>(
             Err(_) if crate::vault::is_cancelled(cancel) => return Err(CryptoError::Cancelled),
             Err(e) => return Err(e.into()),
         };
-        let inner = unlock_inner(&mut rs, auth, stealth_kdf, true, cancel)?;
+        let inner = unlock_inner(
+            &mut rs,
+            auth,
+            stealth_kdf,
+            true,
+            allow_expensive_kdf,
+            cancel,
+        )?;
         Ok(UnlockedVault::ReedSolomon {
             inner: Box::new(inner),
             repaired: rs.repaired_bytes(),
         })
     } else {
-        unlock_inner(reader, auth, stealth_kdf, false, cancel)
+        unlock_inner(
+            reader,
+            auth,
+            stealth_kdf,
+            false,
+            allow_expensive_kdf,
+            cancel,
+        )
     }
 }
 
@@ -942,6 +1085,7 @@ fn unlock_inner<R: Read + Seek>(
     auth: Auth<'_>,
     stealth_kdf: &KdfParams,
     rs: bool,
+    allow_expensive_kdf: bool,
     cancel: Option<&AtomicBool>,
 ) -> Result<UnlockedVault, CryptoError> {
     if crate::vault::is_cancelled(cancel) {
@@ -981,7 +1125,12 @@ fn unlock_inner<R: Read + Seek>(
     if crate::vault::is_cancelled(cancel) {
         return Err(CryptoError::Cancelled);
     }
-    let outer_err = match unlock_dek(&header, auth) {
+    if matches!(auth, Auth::Password { .. }) {
+        header
+            .kdf_params()
+            .check_unconfirmed_limits(header.container_size.is_some(), allow_expensive_kdf)?;
+    }
+    let outer_err = match unlock_dek_with_policy(&header, auth, allow_expensive_kdf) {
         Ok(dek) => {
             if crate::vault::is_cancelled(cancel) {
                 return Err(CryptoError::Cancelled);
@@ -994,6 +1143,7 @@ fn unlock_inner<R: Read + Seek>(
                 hdr_len,
             });
         }
+        Err(err @ CryptoError::ExpensiveKdf { .. }) => return Err(err),
         Err(err) => err,
     };
 
@@ -1064,10 +1214,26 @@ pub fn inspect_header_seekable_with_kdf_threads_and_cancel<R: Read + Seek>(
     threads: usize,
     cancel: Option<&AtomicBool>,
 ) -> Result<VaultInfo, CryptoError> {
-    Ok(
-        unlock_seekable_with_kdf_threads_and_cancel(reader, auth, stealth_kdf, threads, cancel)?
-            .vault_info(),
-    )
+    inspect_header_seekable_with_options(reader, auth, stealth_kdf, threads, false, cancel)
+}
+
+pub fn inspect_header_seekable_with_options<R: Read + Seek>(
+    reader: &mut R,
+    auth: Auth<'_>,
+    stealth_kdf: &KdfParams,
+    threads: usize,
+    allow_expensive_kdf: bool,
+    cancel: Option<&AtomicBool>,
+) -> Result<VaultInfo, CryptoError> {
+    Ok(unlock_seekable_with_options(
+        reader,
+        auth,
+        stealth_kdf,
+        threads,
+        allow_expensive_kdf,
+        cancel,
+    )?
+    .vault_info())
 }
 
 /// Decrypt the chunked payload of an already-unlocked outer or hidden compartment.

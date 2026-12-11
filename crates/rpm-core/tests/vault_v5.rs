@@ -982,8 +982,7 @@ fn rekey_stream_validates_chunk_frames_final_flag_and_exact_eof() {
 #[test]
 fn post_encryption_verify_covers_standard_stealth_rs_and_hidden_and_rejects_corruption() {
     use rpm_core::{
-        encrypt_hidden_stream_with_threads_for_verify, encrypt_stream_with_threads_for_verify,
-        verify_encrypted_vault_reader, HiddenEncryptOptions,
+        encrypt_stream_with_threads_for_verify, verify_encrypted_vault_reader, HiddenEncryptOptions,
     };
 
     let kf = hash_keyfile_reader(&mut Cursor::new(b"verify-kf-bytes")).unwrap();
@@ -1026,7 +1025,7 @@ fn post_encryption_verify_covers_standard_stealth_rs_and_hidden_and_rejects_corr
     stealth_opts.stealth = true;
     stealth_opts.recovery_key = Some(rec.clone());
     let mut stealth_vault = Vec::new();
-    let (_, stealth_mat) = encrypt_stream_with_threads_for_verify(
+    let (_, stealth_mat) = rpm_core::encrypt_stream_with_threads_for_verify_custom_stealth_kdf(
         &mut Cursor::new(&data),
         &mut stealth_vault,
         &sample_metadata(),
@@ -1089,21 +1088,22 @@ fn post_encryption_verify_covers_standard_stealth_rs_and_hidden_and_rejects_corr
             hidden_compressed: false,
         };
         let mut hv = Vec::new();
-        let (_, h_mat) = encrypt_hidden_stream_with_threads_for_verify(
-            &mut Cursor::new(b"outer-decoy-data".repeat(200)),
-            &mut Cursor::new(b"secret-hidden-data".repeat(200)),
-            &mut hv,
-            &sample_metadata(),
-            &sample_metadata(),
-            b"DecoyPw!1",
-            b"HiddenPw!2",
-            &h_opts,
-            2,
-            |_| {},
-            |_| {},
-            None,
-        )
-        .unwrap();
+        let (_, h_mat) =
+            rpm_core::encrypt_hidden_stream_with_threads_for_verify_custom_stealth_kdf(
+                &mut Cursor::new(b"outer-decoy-data".repeat(200)),
+                &mut Cursor::new(b"secret-hidden-data".repeat(200)),
+                &mut hv,
+                &sample_metadata(),
+                &sample_metadata(),
+                b"DecoyPw!1",
+                b"HiddenPw!2",
+                &h_opts,
+                2,
+                |_| {},
+                |_| {},
+                None,
+            )
+            .unwrap();
         verify_encrypted_vault_reader(&mut Cursor::new(&hv), &h_mat, 2, None).unwrap();
 
         // Corrupting the last byte (hidden mini-header / RS tail) must fail verification.
@@ -1114,4 +1114,182 @@ fn post_encryption_verify_covers_standard_stealth_rs_and_hidden_and_rejects_corr
             verify_encrypted_vault_reader(&mut Cursor::new(&hv_corrupt), &h_mat, 2, None).is_err()
         );
     }
+}
+
+#[test]
+fn expensive_kdf_ceiling_rejects_unconfirmed_headers_without_allocating_and_allows_opt_in() {
+    use rpm_core::{
+        inspect_header_seekable, inspect_header_seekable_with_options, rekey_stream_with_policy,
+        unlock_seekable, unlock_seekable_with_options, STEALTH_KDF_PARAMS,
+        UNCONFIRMED_MAX_KDF_ITERATIONS,
+    };
+
+    // 1. Craft a vault header advertising 2 GiB / 32 iterations (unpadded and padded).
+    //    Unlock/inspect/rekey must fail immediately with `ExpensiveKdf` BEFORE running Argon2id.
+    for is_padded in [false, true] {
+        let mut base_vault = Vec::new();
+        let mut opts = fast_opts();
+        opts.container_size_bytes = is_padded.then_some(256 * 1024);
+        opts.keyfile_hash = is_padded.then(|| SecretKey::new([0xAB; 32]));
+        encrypt_stream(
+            &mut Cursor::new(b"dos-test-payload"),
+            &mut base_vault,
+            &sample_metadata(),
+            b"DoSTest!1",
+            &opts,
+            |_| {},
+            None,
+        )
+        .unwrap();
+
+        let (mut hdr, enc_meta, meta_offset) =
+            rpm_core::header::read_header_and_meta(&mut Cursor::new(&base_vault)).unwrap();
+        hdr.kdf.memory_kib = 2 * 1024 * 1024; // 2 GiB > 1 GiB ceiling
+        hdr.kdf.iterations = 32;
+        hdr.kdf.parallelism = 4;
+        let mut forged = Vec::with_capacity(base_vault.len() + 64);
+        rpm_core::header::write_header_and_meta(&mut forged, &hdr, &enc_meta).unwrap();
+        forged.extend_from_slice(&base_vault[meta_offset as usize..]);
+        if let Some(sz) = hdr.container_size {
+            forged.resize(sz as usize, 0);
+        }
+
+        // Even with mismatched keyfile on padded vault (which normally falls through to hidden),
+        // unlock must reject with ExpensiveKdf immediately without running Argon2id.
+        let auth = Auth::Password {
+            password: b"DoSTest!1",
+            keyfile_hash: None,
+        };
+        let t0 = std::time::Instant::now();
+        let err = unlock_seekable(&mut Cursor::new(&forged), auth)
+            .err()
+            .expect("must reject 2 GiB KDF header");
+        assert!(
+            t0.elapsed() < std::time::Duration::from_secs(2),
+            "ExpensiveKdf check took too long ({:?}) — Argon2id may have run",
+            t0.elapsed()
+        );
+        assert!(matches!(
+            err,
+            CryptoError::ExpensiveKdf {
+                memory_kib: 2_097_152,
+                iterations: 32,
+                parallelism: 4,
+                is_padded: p,
+            } if p == is_padded
+        ));
+
+        let err_inspect = inspect_header_seekable(&mut Cursor::new(&forged), auth)
+            .expect_err("inspect must reject 2 GiB KDF header");
+        assert!(matches!(
+            err_inspect,
+            CryptoError::ExpensiveKdf { is_padded: p, .. } if p == is_padded
+        ));
+
+        let mut rekey_out = Vec::new();
+        let err_rekey = rekey_stream(
+            &mut Cursor::new(&forged),
+            &mut rekey_out,
+            &RekeyOptions {
+                old_password: b"DoSTest!1",
+                new_password: b"NewPass!2",
+                old_keyfile_hash: None,
+                new_keyfile_hash: None,
+                new_kdf: None,
+            },
+            None,
+        )
+        .expect_err("rekey must reject 2 GiB KDF header");
+        if is_padded {
+            assert!(matches!(err_rekey, CryptoError::UnsupportedOperation(_)));
+        } else {
+            assert!(matches!(err_rekey, CryptoError::ExpensiveKdf { .. }));
+        }
+    }
+
+    // 2. Real vault with iterations = UNCONFIRMED_MAX_KDF_ITERATIONS + 1 (8 MiB, fast in tests):
+    //    blocked by default, succeeds with explicit allow_expensive_kdf = true.
+    let expensive_kdf = KdfParams {
+        memory_kib: 8 * 1024,
+        iterations: UNCONFIRMED_MAX_KDF_ITERATIONS + 1,
+        parallelism: 1,
+    };
+    let mut vault = Vec::new();
+    let payload = b"opt-in expensive kdf payload".repeat(16);
+    encrypt_stream(
+        &mut Cursor::new(&payload),
+        &mut vault,
+        &sample_metadata(),
+        b"OptInPw!1",
+        &EncryptOptions {
+            kdf: expensive_kdf,
+            chunk_size: MIN_CHUNK_SIZE,
+            compressed: false,
+            ..Default::default()
+        },
+        |_| {},
+        None,
+    )
+    .unwrap();
+
+    let auth = Auth::Password {
+        password: b"OptInPw!1",
+        keyfile_hash: None,
+    };
+    assert!(matches!(
+        unlock_seekable(&mut Cursor::new(&vault), auth),
+        Err(CryptoError::ExpensiveKdf {
+            memory_kib: 8192,
+            iterations,
+            parallelism: 1,
+            is_padded: false,
+        }) if iterations == UNCONFIRMED_MAX_KDF_ITERATIONS + 1
+    ));
+
+    let info = inspect_header_seekable_with_options(
+        &mut Cursor::new(&vault),
+        auth,
+        &STEALTH_KDF_PARAMS,
+        1,
+        true,
+        None,
+    )
+    .unwrap();
+    assert_eq!(info.argon_iterations, UNCONFIRMED_MAX_KDF_ITERATIONS + 1);
+
+    let mut cur = Cursor::new(&vault);
+    let unlocked =
+        unlock_seekable_with_options(&mut cur, auth, &STEALTH_KDF_PARAMS, 1, true, None).unwrap();
+    let mut plain = Vec::new();
+    rpm_core::decrypt_unlocked_stream(&mut cur, &mut plain, &unlocked, |_| {}, None).unwrap();
+    assert_eq!(plain, payload);
+
+    // Rekey from expensive KDF to fast KDF succeeds with allow_expensive_kdf = true.
+    let mut rekeyed = Vec::new();
+    rekey_stream_with_policy(
+        &mut Cursor::new(&vault),
+        &mut rekeyed,
+        &RekeyOptions {
+            old_password: b"OptInPw!1",
+            new_password: b"LoweredPw!2",
+            old_keyfile_hash: None,
+            new_keyfile_hash: None,
+            new_kdf: Some(KdfParams::fast_test()),
+        },
+        true,
+        None,
+    )
+    .unwrap();
+    let mut plain2 = Vec::new();
+    let mut cur2 = Cursor::new(&rekeyed);
+    let u2 = unlock_seekable(
+        &mut cur2,
+        Auth::Password {
+            password: b"LoweredPw!2",
+            keyfile_hash: None,
+        },
+    )
+    .unwrap();
+    rpm_core::decrypt_unlocked_stream(&mut cur2, &mut plain2, &u2, |_| {}, None).unwrap();
+    assert_eq!(plain2, payload);
 }

@@ -1147,17 +1147,18 @@ pub fn ui(
                     let decoy_pw = Zeroizing::new(std::mem::take(&mut state.encrypt.password));
                     let hidden_pw =
                         Zeroizing::new(std::mem::take(&mut state.encrypt.hidden_password));
-                    let decoy_sources = std::mem::take(&mut state.encrypt.sources);
-                    let hidden_sources = std::mem::take(&mut state.encrypt.hidden_sources);
-                    state.clear_encrypt_secrets();
-                    state.enqueue_job(QueuedJobKind::EncryptHidden {
+                    let decoy_sources = state.encrypt.sources.clone();
+                    let hidden_sources = state.encrypt.hidden_sources.clone();
+                    let enqueued = state.try_enqueue_job(QueuedJobKind::EncryptHidden {
                         decoy_sources,
                         hidden_sources,
                         decoy_password: decoy_pw,
                         hidden_password: hidden_pw,
                         decoy_recovery_entropy: prompt.entropy.clone(),
                         decoy_keyfile: state.encrypt.keyfile.clone(),
+                        decoy_keyfile_hash: None,
                         hidden_keyfile: state.encrypt.hidden_keyfile.clone(),
+                        hidden_keyfile_hash: None,
                         output_dir: out_dir,
                         decoy_compressed: state.encrypt.compress,
                         hidden_compressed: state.encrypt.hidden_compress,
@@ -1169,15 +1170,20 @@ pub fn ui(
                         wipe_passes: state.config.wipe_passes,
                         kdf: state.config.kdf_params(),
                     });
+                    if enqueued.is_ok() {
+                        state.encrypt.sources.clear();
+                        state.encrypt.hidden_sources.clear();
+                    }
+                    state.clear_encrypt_secrets();
                 } else {
                     let pw = Zeroizing::new(std::mem::take(&mut state.encrypt.password));
-                    let sources = std::mem::take(&mut state.encrypt.sources);
-                    state.clear_encrypt_secrets();
-                    state.enqueue_job(QueuedJobKind::Encrypt {
+                    let sources = state.encrypt.sources.clone();
+                    let enqueued = state.try_enqueue_job(QueuedJobKind::Encrypt {
                         sources,
                         password: pw,
                         recovery_entropy: prompt.entropy.clone(),
                         keyfile: state.encrypt.keyfile.clone(),
+                        keyfile_hash: None,
                         output_dir: out_dir,
                         compress: state.encrypt.compress,
                         container_size_bytes: container_size,
@@ -1188,6 +1194,10 @@ pub fn ui(
                         wipe_passes: state.config.wipe_passes,
                         kdf: state.config.kdf_params(),
                     });
+                    if enqueued.is_ok() {
+                        state.encrypt.sources.clear();
+                    }
+                    state.clear_encrypt_secrets();
                 }
             } else {
                 if state.busy {

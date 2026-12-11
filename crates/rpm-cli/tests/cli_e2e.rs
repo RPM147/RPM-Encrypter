@@ -2188,3 +2188,303 @@ fn cli_wipe_aborts_if_post_encryption_vault_verification_fails() {
         "split source MUST be preserved when part 2 disappears"
     );
 }
+
+#[test]
+fn cli_expensive_kdf_requires_opt_in_across_decrypt_inspect_rekey_and_diff() {
+    use rpm_core::{EncryptOptions, UNCONFIRMED_MAX_KDF_ITERATIONS};
+    use rpm_storage::encrypt_sources_v5;
+    use std::sync::{atomic::AtomicBool, Arc};
+
+    let dir = tempfile::tempdir().unwrap();
+    let f1 = dir.path().join("alpha.txt");
+    let f2 = dir.path().join("beta.txt");
+    fs::write(&f1, b"alpha-content").unwrap();
+    fs::write(&f2, b"beta-content").unwrap();
+
+    let expensive_kdf = KdfParams {
+        memory_kib: 8 * 1024,
+        iterations: UNCONFIRMED_MAX_KDF_ITERATIONS + 1,
+        parallelism: 1,
+    };
+    let opts = EncryptOptions {
+        kdf: expensive_kdf,
+        compressed: false,
+        ..Default::default()
+    };
+
+    let v1 = dir.path().join("v1.vault");
+    let v2 = dir.path().join("v2.vault");
+    let cancel = Arc::new(AtomicBool::new(false));
+    encrypt_sources_v5(
+        std::slice::from_ref(&f1),
+        &v1,
+        b"ExpKdf!1",
+        &opts,
+        Arc::new(|_, _| {}),
+        Arc::clone(&cancel),
+        |_| {},
+    )
+    .unwrap();
+    encrypt_sources_v5(
+        std::slice::from_ref(&f2),
+        &v2,
+        b"ExpKdf!2",
+        &opts,
+        Arc::new(|_, _| {}),
+        Arc::clone(&cancel),
+        |_| {},
+    )
+    .unwrap();
+
+    // 1. inspect: blocked without --allow-expensive-kdf, succeeds with it.
+    let mut err = Vec::new();
+    let code = run_cli_args(
+        [
+            "rpm-encrypter-cli",
+            "inspect",
+            v1.to_str().unwrap(),
+            "--password-stdin",
+        ],
+        &mut Cursor::new(b"ExpKdf!1\n".to_vec()),
+        &mut Vec::new(),
+        &mut err,
+        None,
+    );
+    assert_ne!(code, 0);
+    assert!(
+        String::from_utf8_lossy(&err).contains("--allow-expensive-kdf"),
+        "expected hint in stderr, got: {}",
+        String::from_utf8_lossy(&err)
+    );
+
+    let mut out = Vec::new();
+    let mut err = Vec::new();
+    let code = run_cli_args(
+        [
+            "rpm-encrypter-cli",
+            "inspect",
+            v1.to_str().unwrap(),
+            "--allow-expensive-kdf",
+            "--password-stdin",
+        ],
+        &mut Cursor::new(b"ExpKdf!1\n".to_vec()),
+        &mut out,
+        &mut err,
+        None,
+    );
+    assert_eq!(code, 0, "stderr: {}", String::from_utf8_lossy(&err));
+    assert!(String::from_utf8_lossy(&out).contains("alpha.txt"));
+
+    // 2. decrypt: blocked without --allow-expensive-kdf, succeeds with it.
+    let dec_out = dir.path().join("dec_out");
+    fs::create_dir_all(&dec_out).unwrap();
+    let mut err = Vec::new();
+    let code = run_cli_args(
+        [
+            "rpm-encrypter-cli",
+            "decrypt",
+            v1.to_str().unwrap(),
+            "-o",
+            dec_out.to_str().unwrap(),
+            "--password-stdin",
+        ],
+        &mut Cursor::new(b"ExpKdf!1\n".to_vec()),
+        &mut Vec::new(),
+        &mut err,
+        None,
+    );
+    assert_ne!(code, 0);
+    assert!(String::from_utf8_lossy(&err).contains("--allow-expensive-kdf"));
+
+    let mut err = Vec::new();
+    let code = run_cli_args(
+        [
+            "rpm-encrypter-cli",
+            "decrypt",
+            v1.to_str().unwrap(),
+            "-o",
+            dec_out.to_str().unwrap(),
+            "--allow-expensive-kdf",
+            "--password-stdin",
+        ],
+        &mut Cursor::new(b"ExpKdf!1\n".to_vec()),
+        &mut Vec::new(),
+        &mut err,
+        None,
+    );
+    assert_eq!(code, 0, "stderr: {}", String::from_utf8_lossy(&err));
+    assert_eq!(
+        fs::read(dec_out.join("alpha.txt")).unwrap(),
+        b"alpha-content"
+    );
+
+    // 3. diff: blocked without --allow-expensive-kdf, succeeds with it.
+    let mut err = Vec::new();
+    let code = run_cli_args(
+        [
+            "rpm-encrypter-cli",
+            "diff",
+            v1.to_str().unwrap(),
+            v2.to_str().unwrap(),
+            "--password-stdin",
+        ],
+        &mut Cursor::new(b"ExpKdf!1\nExpKdf!2\n".to_vec()),
+        &mut Vec::new(),
+        &mut err,
+        None,
+    );
+    assert_ne!(code, 0);
+    assert!(String::from_utf8_lossy(&err).contains("--allow-expensive-kdf"));
+
+    let mut diff_out = Vec::new();
+    let mut err = Vec::new();
+    let code = run_cli_args(
+        [
+            "rpm-encrypter-cli",
+            "diff",
+            v1.to_str().unwrap(),
+            v2.to_str().unwrap(),
+            "--allow-expensive-kdf",
+            "--password-stdin",
+        ],
+        &mut Cursor::new(b"ExpKdf!1\nExpKdf!2\n".to_vec()),
+        &mut diff_out,
+        &mut err,
+        None,
+    );
+    assert_eq!(code, 0, "stderr: {}", String::from_utf8_lossy(&err));
+    assert!(String::from_utf8_lossy(&diff_out).contains("beta.txt"));
+
+    // 4. rekey: blocked without --allow-expensive-kdf, succeeds with it.
+    let mut err = Vec::new();
+    let code = run_cli_args(
+        [
+            "rpm-encrypter-cli",
+            "rekey",
+            v1.to_str().unwrap(),
+            "--password-stdin",
+        ],
+        &mut Cursor::new(b"ExpKdf!1\nRekeyed!2\n".to_vec()),
+        &mut Vec::new(),
+        &mut err,
+        Some(KdfParams::fast_test()),
+    );
+    assert_ne!(code, 0);
+    assert!(String::from_utf8_lossy(&err).contains("--allow-expensive-kdf"));
+
+    let mut err = Vec::new();
+    let code = run_cli_args(
+        [
+            "rpm-encrypter-cli",
+            "rekey",
+            v1.to_str().unwrap(),
+            "--allow-expensive-kdf",
+            "--password-stdin",
+        ],
+        &mut Cursor::new(b"ExpKdf!1\nRekeyed!2\n".to_vec()),
+        &mut Vec::new(),
+        &mut err,
+        Some(KdfParams::fast_test()),
+    );
+    assert_eq!(code, 0, "stderr: {}", String::from_utf8_lossy(&err));
+}
+
+#[test]
+fn cli_skipped_symlink_emits_warning_and_strict_mode_aborts() {
+    let dir = tempfile::tempdir().unwrap();
+    let src_folder = dir.path().join("with_link");
+    fs::create_dir_all(&src_folder).unwrap();
+    fs::write(src_folder.join("keep.txt"), b"keep-me").unwrap();
+
+    let target_dir = dir.path().join("outside_target");
+    fs::create_dir_all(&target_dir).unwrap();
+    fs::write(target_dir.join("secret.txt"), b"outside").unwrap();
+    let link_path = src_folder.join("escaped_link");
+
+    #[cfg(unix)]
+    let link_created = std::os::unix::fs::symlink(&target_dir, &link_path).is_ok();
+    #[cfg(windows)]
+    let link_created = std::os::windows::fs::symlink_dir(&target_dir, &link_path).is_ok()
+        || std::process::Command::new("cmd")
+            .args([
+                "/C",
+                "mklink",
+                "/J",
+                link_path.to_str().unwrap(),
+                target_dir.to_str().unwrap(),
+            ])
+            .output()
+            .is_ok_and(|o| o.status.success());
+
+    assert!(
+        link_created,
+        "test requires symlink or NTFS directory junction creation"
+    );
+
+    // 1. Default mode: succeeds, emits skip warning + summary on stderr.
+    let out_warn = dir.path().join("out_warn");
+    fs::create_dir_all(&out_warn).unwrap();
+    let mut err_warn = Vec::new();
+    let code_warn = run_cli_args(
+        [
+            "rpm-encrypter-cli",
+            "encrypt",
+            src_folder.to_str().unwrap(),
+            "-o",
+            out_warn.to_str().unwrap(),
+            "--password-stdin",
+        ],
+        &mut Cursor::new(b"SkipWarn!1\n".to_vec()),
+        &mut Vec::new(),
+        &mut err_warn,
+        Some(KdfParams::fast_test()),
+    );
+    assert_eq!(
+        code_warn,
+        0,
+        "stderr: {}",
+        String::from_utf8_lossy(&err_warn)
+    );
+    let warn_text = String::from_utf8_lossy(&err_warn);
+    assert!(
+        warn_text.contains("Warning:") && warn_text.contains("skipped"),
+        "expected skipped item warning in stderr, got: {warn_text}"
+    );
+    assert!(out_warn.join("with_link.vault").is_file());
+
+    // 2. --strict mode: aborts with non-zero exit code, creates NO vault, preserves sources.
+    let out_strict = dir.path().join("out_strict");
+    fs::create_dir_all(&out_strict).unwrap();
+    let mut err_strict = Vec::new();
+    let code_strict = run_cli_args(
+        [
+            "rpm-encrypter-cli",
+            "encrypt",
+            src_folder.to_str().unwrap(),
+            "-o",
+            out_strict.to_str().unwrap(),
+            "--strict",
+            "--wipe",
+            "--password-stdin",
+        ],
+        &mut Cursor::new(b"SkipStrict!1\n".to_vec()),
+        &mut Vec::new(),
+        &mut err_strict,
+        Some(KdfParams::fast_test()),
+    );
+    assert_ne!(code_strict, 0);
+    let strict_text = String::from_utf8_lossy(&err_strict);
+    assert!(
+        strict_text.contains("--strict") && strict_text.contains("skipped"),
+        "expected --strict failure reason in stderr, got: {strict_text}"
+    );
+    assert!(
+        !out_strict.join("with_link.vault").exists(),
+        "--strict must not leave a created vault behind when items were skipped"
+    );
+    assert_eq!(
+        fs::read(src_folder.join("keep.txt")).unwrap(),
+        b"keep-me",
+        "--strict abort must never wipe sources"
+    );
+}

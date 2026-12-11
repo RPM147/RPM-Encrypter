@@ -8,7 +8,8 @@ pub mod packager;
 pub mod pipe;
 mod preview;
 pub use preview::{
-    extract_entry_to_memory_v5, extract_entry_to_memory_v5_with_stealth_kdf,
+    extract_entry_to_memory_v5, extract_entry_to_memory_v5_with_options,
+    extract_entry_to_memory_v5_with_stealth_kdf,
     extract_entry_to_memory_v5_with_stealth_kdf_and_threads, DEFAULT_PREVIEW_MAX_BYTES,
 };
 pub mod recovery_sheet;
@@ -41,16 +42,20 @@ pub use wiper::{
 };
 pub use workflow::{
     check_compartment_sources, check_wipe_targets, decrypt_vault_selected_v5, decrypt_vault_v5,
-    decrypt_vault_v5_with_stealth_kdf, decrypt_vault_v5_with_stealth_kdf_and_threads,
-    encrypt_hidden_sources_v5, encrypt_hidden_sources_v5_split,
-    encrypt_hidden_sources_v5_split_with_threads,
+    decrypt_vault_v5_with_options, decrypt_vault_v5_with_stealth_kdf,
+    decrypt_vault_v5_with_stealth_kdf_and_threads, encrypt_hidden_sources_v5,
+    encrypt_hidden_sources_v5_split, encrypt_hidden_sources_v5_split_with_threads,
     encrypt_hidden_sources_v5_split_with_threads_and_wipe_plan,
+    encrypt_hidden_sources_v5_split_with_threads_custom_stealth_kdf,
     encrypt_hidden_sources_v5_split_with_threads_for_wipe, encrypt_hidden_sources_v5_with_threads,
     encrypt_hidden_sources_v5_with_threads_and_wipe_plan,
+    encrypt_hidden_sources_v5_with_threads_custom_stealth_kdf,
     encrypt_hidden_sources_v5_with_threads_for_wipe, encrypt_sources_v5, encrypt_sources_v5_split,
     encrypt_sources_v5_split_with_threads, encrypt_sources_v5_split_with_threads_and_wipe_plan,
+    encrypt_sources_v5_split_with_threads_custom_stealth_kdf,
     encrypt_sources_v5_split_with_threads_for_wipe, encrypt_sources_v5_with_threads,
-    encrypt_sources_v5_with_threads_and_wipe_plan, encrypt_sources_v5_with_threads_for_wipe,
-    rekey_vault_v5, repair_vault_v5, repair_vault_v5_with_threads, unique_path,
-    verify_encrypted_vault_for_wipe, DecryptSummary,
+    encrypt_sources_v5_with_threads_and_wipe_plan,
+    encrypt_sources_v5_with_threads_custom_stealth_kdf, encrypt_sources_v5_with_threads_for_wipe,
+    rekey_vault_v5, rekey_vault_v5_with_policy, repair_vault_v5, repair_vault_v5_with_threads,
+    unique_path, verify_encrypted_vault_for_wipe, DecryptSummary,
 };

@@ -1660,3 +1660,71 @@ fn finding5_progress_uses_source_bytes_and_never_reports_complete_on_cancel_or_e
         "cancelled encryption must never emit done >= total (100%)"
     );
 }
+
+#[test]
+fn failed_decrypt_cleans_up_staging_and_all_newly_created_intermediate_directories() {
+    let dir = tempfile::tempdir().unwrap();
+    let folder = dir.path().join("multi_chunk_src");
+    fs::create_dir_all(&folder).unwrap();
+    // Create 2 files > 2 chunks (MIN_CHUNK_SIZE = 16 KiB) so chunk 0 succeeds into staging,
+    // and tampering the final chunk triggers staging cleanup + intermediate dir rollback.
+    fs::write(folder.join("01_first.bin"), vec![0x42u8; 24 * 1024]).unwrap();
+    fs::write(folder.join("02_second.bin"), vec![0x77u8; 24 * 1024]).unwrap();
+
+    let vault = dir.path().join("tampered.vault");
+    let cancel = Arc::new(AtomicBool::new(false));
+    encrypt_sources_v5(
+        std::slice::from_ref(&folder),
+        &vault,
+        b"StageClean!1",
+        &EncryptOptions {
+            kdf: KdfParams::fast_test(),
+            chunk_size: rpm_core::constants::MIN_CHUNK_SIZE,
+            compressed: false,
+            ..Default::default()
+        },
+        Arc::new(|_, _| {}),
+        Arc::clone(&cancel),
+        |_| {},
+    )
+    .unwrap();
+
+    // Flip a byte in the final chunk's AEAD tag.
+    let mut raw = fs::read(&vault).unwrap();
+    let last = raw.len() - 2;
+    raw[last] ^= 0xFF;
+    fs::write(&vault, raw).unwrap();
+
+    // Pre-existing parent dir must remain, while all newly created nested dirs a/b/c must be removed.
+    let existing_parent = dir.path().join("existing_parent");
+    fs::create_dir_all(&existing_parent).unwrap();
+    let nested_dest = existing_parent.join("lvl_a").join("lvl_b").join("lvl_c");
+
+    let err = decrypt_vault_v5(
+        &vault,
+        &nested_dest,
+        Auth::Password {
+            password: b"StageClean!1",
+            keyfile_hash: None,
+        },
+        Arc::new(|_, _| {}),
+        cancel,
+    )
+    .unwrap_err();
+    assert!(matches!(
+        err,
+        StorageError::Crypto(CryptoError::AuthenticationFailed)
+    ));
+    assert!(
+        existing_parent.is_dir(),
+        "pre-existing parent directory must not be removed"
+    );
+    assert!(
+        !existing_parent.join("lvl_a").exists(),
+        "all newly created intermediate directories (lvl_a/lvl_b/lvl_c) must be cleaned up on decrypt failure"
+    );
+    assert!(
+        fs::read_dir(&existing_parent).unwrap().next().is_none(),
+        "no leftover staging or intermediate entries should remain under existing_parent"
+    );
+}

@@ -496,12 +496,22 @@ pub enum Auth<'a> {
 }
 
 pub fn unlock_dek(header: &VaultHeader, auth: Auth<'_>) -> Result<SecretKey, CryptoError> {
+    unlock_dek_with_policy(header, auth, false)
+}
+
+pub fn unlock_dek_with_policy(
+    header: &VaultHeader,
+    auth: Auth<'_>,
+    allow_expensive_kdf: bool,
+) -> Result<SecretKey, CryptoError> {
     let payload_ctx = header.payload_context();
     match auth {
         Auth::Password {
             password,
             keyfile_hash,
         } => {
+            let kdf = header.kdf_params();
+            kdf.check_unconfirmed_limits(header.container_size.is_some(), allow_expensive_kdf)?;
             if header.has_keyfile() && keyfile_hash.is_none() {
                 return Err(CryptoError::KeyfileRequired);
             }
@@ -509,7 +519,6 @@ pub fn unlock_dek(header: &VaultHeader, auth: Auth<'_>) -> Result<SecretKey, Cry
                 return Err(CryptoError::AuthenticationFailed);
             }
             let salt = header.password_salt()?;
-            let kdf = header.kdf_params();
             let kek = derive_kek(password, &salt, &kdf, keyfile_hash)?;
             let aad = password_slot_aad(&payload_ctx, &salt, &kdf, header.has_keyfile());
             unwrap_dek(&kek, &header.password_slot, &aad)

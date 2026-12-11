@@ -247,14 +247,19 @@ pub fn ui(
             .clicked()
         {
             if let Some(req) = take_validated_decrypt_request(state, s) {
-                state.decrypt.vaults.clear();
-                state.enqueue_job(QueuedJobKind::Decrypt {
-                    vaults: req.vaults,
-                    use_recovery: req.use_recovery,
-                    secret: req.secret,
-                    keyfile: req.keyfile,
-                    output_dir: req.output_dir,
-                });
+                if state
+                    .try_enqueue_job(QueuedJobKind::Decrypt {
+                        vaults: req.vaults,
+                        use_recovery: req.use_recovery,
+                        secret: req.secret,
+                        keyfile: req.keyfile,
+                        keyfile_hash: None,
+                        output_dir: req.output_dir,
+                    })
+                    .is_ok()
+                {
+                    state.decrypt.vaults.clear();
+                }
             }
         }
     });

@@ -10,12 +10,14 @@ name = "rpm-encrypter"
 path = "src/main.rs"
 
 [dependencies]
+arboard = { version = "3.7", default-features = false }
 image = { version = "0.25", default-features = false, features = ["png", "jpeg", "webp", "gif", "bmp"] }
 eframe.workspace = true
 rand.workspace = true
 rfd.workspace = true
 rpm-core = { path = "../rpm-core" }
 rpm-storage = { path = "../rpm-storage" }
+sha2.workspace = true
 zeroize.workspace = true
 zxcvbn.workspace = true
 

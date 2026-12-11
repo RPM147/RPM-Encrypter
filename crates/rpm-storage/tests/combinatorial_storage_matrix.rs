@@ -12,7 +12,8 @@ use rpm_storage::shell_integration::{
     get_status_with_backend, install_with_backend, uninstall_with_backend, MemoryRegistryBackend,
 };
 use rpm_storage::{
-    decrypt_vault_v5_with_stealth_kdf, encrypt_hidden_sources_v5, encrypt_sources_v5,
+    decrypt_vault_v5_with_stealth_kdf, encrypt_hidden_sources_v5_with_threads_custom_stealth_kdf,
+    encrypt_sources_v5, encrypt_sources_v5_with_threads_custom_stealth_kdf,
     extract_entry_to_memory_v5_with_stealth_kdf, parse_gui_launch_args, rekey_vault_v5,
     repair_vault_v5, unique_path, GuiLaunchIntent, LaunchTab, SecureWiper,
 };
@@ -135,13 +136,15 @@ fn run_storage_24_configs(mode: EnvelopeMode) {
                             hidden_keyfile_hash: hidden_kf.clone(),
                             container_size_bytes: HIDDEN_BYTES,
                         };
-                        encrypt_hidden_sources_v5(
+                        encrypt_hidden_sources_v5_with_threads_custom_stealth_kdf(
                             std::slice::from_ref(&outer_dir),
                             std::slice::from_ref(&hidden_dir),
                             &vault_path,
                             b"OuterPw!1",
                             b"HiddenPw!2",
                             &opts,
+                            0,
+                            false,
                             Arc::clone(&progress),
                             Arc::clone(&cancel),
                             |_| {},
@@ -159,11 +162,13 @@ fn run_storage_24_configs(mode: EnvelopeMode) {
                             container_size_bytes: (layout == ContainerLayout::Padded)
                                 .then_some(PADDED_BYTES),
                         };
-                        encrypt_sources_v5(
+                        encrypt_sources_v5_with_threads_custom_stealth_kdf(
                             std::slice::from_ref(&outer_dir),
                             &vault_path,
                             b"OuterPw!1",
                             &opts,
+                            0,
+                            false,
                             Arc::clone(&progress),
                             Arc::clone(&cancel),
                             |_| {},
@@ -535,7 +540,7 @@ fn storage_payload_edge_cases_and_stealth_self_exclusion_matrix() {
                 compressed: compress,
                 ..Default::default()
             };
-            encrypt_sources_v5(
+            encrypt_sources_v5_with_threads_custom_stealth_kdf(
                 &[
                     folder_a.join("dup.txt"),
                     folder_b.join("dup.txt"),
@@ -546,6 +551,8 @@ fn storage_payload_edge_cases_and_stealth_self_exclusion_matrix() {
                 &v1,
                 b"EdgePw!1",
                 &opts,
+                0,
+                false,
                 Arc::clone(&progress),
                 Arc::clone(&cancel),
                 |_| {},
@@ -554,11 +561,13 @@ fn storage_payload_edge_cases_and_stealth_self_exclusion_matrix() {
 
             let v2 = unique_path(&base_vault);
             assert_ne!(v1, v2);
-            encrypt_sources_v5(
+            encrypt_sources_v5_with_threads_custom_stealth_kdf(
                 std::slice::from_ref(&single),
                 &v2,
                 b"EdgePw!1",
                 &opts,
+                0,
+                false,
                 Arc::clone(&progress),
                 Arc::clone(&cancel),
                 |_| {},
@@ -629,7 +638,7 @@ fn storage_payload_edge_cases_and_stealth_self_exclusion_matrix() {
     )
     .unwrap();
     let stealth_inside = payload_dir.join("inside.bin");
-    encrypt_sources_v5(
+    encrypt_sources_v5_with_threads_custom_stealth_kdf(
         std::slice::from_ref(&payload_dir),
         &stealth_inside,
         b"SelfExcl!1",
@@ -639,6 +648,8 @@ fn storage_payload_edge_cases_and_stealth_self_exclusion_matrix() {
             chunk_size: TEST_CHUNK_SIZE,
             ..Default::default()
         },
+        0,
+        false,
         Arc::clone(&progress),
         Arc::clone(&cancel),
         |_| {},
@@ -730,7 +741,7 @@ fn storage_wipe_passes_and_output_modes_matrix() {
                         custom_out.join(format!("v_{ran}.vault"))
                     };
 
-                    encrypt_sources_v5(
+                    encrypt_sources_v5_with_threads_custom_stealth_kdf(
                         std::slice::from_ref(&source),
                         &out_vault,
                         b"WipePw!1",
@@ -741,6 +752,8 @@ fn storage_wipe_passes_and_output_modes_matrix() {
                             chunk_size: TEST_CHUNK_SIZE,
                             ..Default::default()
                         },
+                        0,
+                        false,
                         Arc::clone(&progress),
                         Arc::clone(&cancel),
                         |_| {},

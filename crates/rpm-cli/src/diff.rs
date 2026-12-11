@@ -1,8 +1,8 @@
 use super::{load_keyfile, read_secret_line, MAX_PIPELINE_THREADS_I64};
 use clap::Args;
 use rpm_core::{
-    diff_metadata, inspect_header_seekable_with_kdf_and_threads, mnemonic_to_entropy, Auth,
-    KdfParams, VaultMetadata,
+    diff_metadata, inspect_header_seekable_with_options, mnemonic_to_entropy, Auth, KdfParams,
+    VaultMetadata,
 };
 use rpm_storage::{open_vault_reader, StorageError};
 use std::io::{BufRead, Write};
@@ -30,6 +30,9 @@ pub struct DiffArgs {
     /// Worker threads for parallel Reed-Solomon header decoding (0 = auto-detect CPU cores, 1 = single-threaded).
     #[arg(long, value_name = "N", default_value_t = 0, value_parser = clap::value_parser!(u16).range(0..=MAX_PIPELINE_THREADS_I64))]
     threads: u16,
+    /// Allow unlocking headers that request expensive Argon2id KDF parameters (> 1 GiB RAM, > 16 iterations, or > 16 lanes).
+    #[arg(long)]
+    allow_expensive_kdf: bool,
 }
 
 impl DiffArgs {
@@ -72,11 +75,13 @@ impl DiffArgs {
                 keyfile_hash: keyfile.as_ref(),
             }
         };
-        Ok(inspect_header_seekable_with_kdf_and_threads(
+        Ok(inspect_header_seekable_with_options(
             &mut reader,
             auth,
             kdf,
             usize::from(self.threads),
+            self.allow_expensive_kdf,
+            None,
         )?
         .metadata)
     }

@@ -1,4 +1,5 @@
 pub mod app;
+pub mod clipboard;
 pub mod estimator;
 pub mod explorer;
 pub mod fonts;

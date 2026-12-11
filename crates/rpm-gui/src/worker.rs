@@ -10,30 +10,29 @@ use std::time::{Duration, Instant};
 
 use eframe::egui;
 use rpm_core::{
-    diff_metadata, hash_keyfile_reader, inspect_header_seekable_with_kdf_threads_and_cancel,
-    mnemonic_to_entropy, Auth, CryptoError, EncryptOptions, HiddenEncryptOptions, IntegrityReport,
-    KdfParams, SecretKey, VaultDiff, VaultInfo, STEALTH_KDF_PARAMS,
+    diff_metadata, hash_keyfile_reader, inspect_header_seekable_with_options, mnemonic_to_entropy,
+    Auth, CryptoError, EncryptOptions, HiddenEncryptOptions, IntegrityReport, KdfParams, SecretKey,
+    VaultDiff, VaultInfo, STEALTH_KDF_PARAMS,
 };
 use rpm_storage::config::AppLanguage;
 use rpm_storage::{
     check_compartment_sources, check_vault_integrity_with_parts_threads_and_cancel,
-    check_wipe_targets, decrypt_vault_v5_with_stealth_kdf_and_threads, discover_split_parts,
+    check_wipe_targets, decrypt_vault_v5_with_options, discover_split_parts,
     encrypt_hidden_sources_v5_split_with_threads,
     encrypt_hidden_sources_v5_split_with_threads_for_wipe, encrypt_hidden_sources_v5_with_threads,
     encrypt_hidden_sources_v5_with_threads_for_wipe, encrypt_sources_v5_split_with_threads,
     encrypt_sources_v5_split_with_threads_for_wipe, encrypt_sources_v5_with_threads,
-    encrypt_sources_v5_with_threads_for_wipe,
-    extract_entry_to_memory_v5_with_stealth_kdf_and_threads, join_vault_parts, open_vault_reader,
-    rekey_vault_v5, repair_vault_v5_with_threads, split_vault_file, unique_path, unique_split_base,
-    verify_encrypted_vault_for_wipe, PackedWipePlan, SecureWiper, StorageError,
-    WipePreservedReason, WipeReport,
+    encrypt_sources_v5_with_threads_for_wipe, extract_entry_to_memory_v5_with_options,
+    join_vault_parts, open_vault_reader, rekey_vault_v5_with_policy, repair_vault_v5_with_threads,
+    split_vault_file, unique_path, unique_split_base, verify_encrypted_vault_for_wipe,
+    PackedWipePlan, SecureWiper, StorageError, WipePreservedReason, WipeReport,
 };
 use zeroize::Zeroizing;
 
 use crate::estimator::{scan_sources_sync, SourceSizeSummary};
 use crate::progress::{TransferMeter, TransferSnapshot};
 use crate::queue::{QueuedJob, QueuedJobKind};
-use crate::state::WorkerUpdate;
+use crate::state::{ExpensiveKdfPrompt, ExpensiveKdfRetry, WorkerUpdate};
 
 const PROGRESS_INTERVAL: Duration = Duration::from_millis(80);
 const MAX_REPORT_ENTRIES: usize = 150;
@@ -876,6 +875,53 @@ pub(crate) fn spawn_encrypt_scoped(
     threads: usize,
     lang: AppLanguage,
 ) {
+    spawn_encrypt_scoped_with_keyfile_hash(
+        ctx,
+        tx,
+        cancel,
+        scope,
+        sources,
+        password,
+        recovery_entropy,
+        keyfile,
+        None,
+        output_dir,
+        compress,
+        container_size_bytes,
+        split_part_bytes,
+        stealth,
+        reed_solomon,
+        secure_wipe,
+        wipe_passes,
+        kdf,
+        threads,
+        lang,
+    );
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn spawn_encrypt_scoped_with_keyfile_hash(
+    ctx: egui::Context,
+    tx: mpsc::Sender<WorkerUpdate>,
+    cancel: Arc<AtomicBool>,
+    scope: Option<WorkerScope>,
+    sources: Vec<PathBuf>,
+    password: Zeroizing<String>,
+    recovery_entropy: SecretKey,
+    keyfile: Option<PathBuf>,
+    prehashed_keyfile: Option<SecretKey>,
+    output_dir: Option<PathBuf>,
+    compress: bool,
+    container_size_bytes: Option<u64>,
+    split_part_bytes: Option<u64>,
+    stealth: bool,
+    reed_solomon: bool,
+    secure_wipe: bool,
+    wipe_passes: u8,
+    kdf: KdfParams,
+    threads: usize,
+    lang: AppLanguage,
+) {
     spawn_guarded_worker(tx.clone(), ctx.clone(), scope, lang, move || {
         if cancel.load(Ordering::Relaxed) {
             send_scoped(
@@ -908,16 +954,20 @@ pub(crate) fn spawn_encrypt_scoped(
             return;
         }
 
-        let keyfile_hash = match load_optional_keyfile(keyfile.as_deref()) {
-            Ok(k) => k,
-            Err(e) => {
-                send_scoped(
-                    &tx,
-                    &ctx,
-                    scope,
-                    WorkerUpdate::Error(keyfile_error_msg(&e, lang)),
-                );
-                return;
+        let keyfile_hash = if prehashed_keyfile.is_some() {
+            prehashed_keyfile
+        } else {
+            match load_optional_keyfile(keyfile.as_deref()) {
+                Ok(k) => k,
+                Err(e) => {
+                    send_scoped(
+                        &tx,
+                        &ctx,
+                        scope,
+                        WorkerUpdate::Error(keyfile_error_msg(&e, lang)),
+                    );
+                    return;
+                }
             }
         };
         if cancel.load(Ordering::Relaxed) {
@@ -1339,6 +1389,63 @@ pub(crate) fn spawn_encrypt_hidden_scoped(
     threads: usize,
     lang: AppLanguage,
 ) {
+    spawn_encrypt_hidden_scoped_with_keyfile_hashes(
+        ctx,
+        tx,
+        cancel,
+        scope,
+        decoy_sources,
+        hidden_sources,
+        decoy_password,
+        hidden_password,
+        decoy_recovery_entropy,
+        decoy_keyfile,
+        None,
+        hidden_keyfile,
+        None,
+        output_dir,
+        decoy_compressed,
+        hidden_compressed,
+        container_size_bytes,
+        split_part_bytes,
+        stealth,
+        reed_solomon,
+        secure_wipe,
+        wipe_passes,
+        kdf,
+        threads,
+        lang,
+    );
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn spawn_encrypt_hidden_scoped_with_keyfile_hashes(
+    ctx: egui::Context,
+    tx: mpsc::Sender<WorkerUpdate>,
+    cancel: Arc<AtomicBool>,
+    scope: Option<WorkerScope>,
+    decoy_sources: Vec<PathBuf>,
+    hidden_sources: Vec<PathBuf>,
+    decoy_password: Zeroizing<String>,
+    hidden_password: Zeroizing<String>,
+    decoy_recovery_entropy: SecretKey,
+    decoy_keyfile: Option<PathBuf>,
+    prehashed_decoy_keyfile: Option<SecretKey>,
+    hidden_keyfile: Option<PathBuf>,
+    prehashed_hidden_keyfile: Option<SecretKey>,
+    output_dir: Option<PathBuf>,
+    decoy_compressed: bool,
+    hidden_compressed: bool,
+    container_size_bytes: u64,
+    split_part_bytes: Option<u64>,
+    stealth: bool,
+    reed_solomon: bool,
+    secure_wipe: bool,
+    wipe_passes: u8,
+    kdf: KdfParams,
+    threads: usize,
+    lang: AppLanguage,
+) {
     spawn_guarded_worker(tx.clone(), ctx.clone(), scope, lang, move || {
         if cancel.load(Ordering::Relaxed) {
             send_scoped(
@@ -1384,27 +1491,35 @@ pub(crate) fn spawn_encrypt_hidden_scoped(
             return;
         }
 
-        let decoy_keyfile_hash = match load_optional_keyfile(decoy_keyfile.as_deref()) {
-            Ok(k) => k,
-            Err(e) => {
-                send_scoped(
-                    &tx,
-                    &ctx,
-                    scope,
-                    WorkerUpdate::Error(keyfile_error_msg(&e, lang)),
-                );
-                return;
+        let decoy_keyfile_hash = if prehashed_decoy_keyfile.is_some() {
+            prehashed_decoy_keyfile
+        } else {
+            match load_optional_keyfile(decoy_keyfile.as_deref()) {
+                Ok(k) => k,
+                Err(e) => {
+                    send_scoped(
+                        &tx,
+                        &ctx,
+                        scope,
+                        WorkerUpdate::Error(keyfile_error_msg(&e, lang)),
+                    );
+                    return;
+                }
             }
         };
-        let hidden_keyfile_hash = match load_optional_keyfile(hidden_keyfile.as_deref()) {
-            Ok(k) => k,
-            Err(e) => {
-                let msg = match lang {
-                    AppLanguage::Tr => format!("Gizli anahtar dosyası hatası: {e}"),
-                    AppLanguage::En => format!("Hidden keyfile error: {e}"),
-                };
-                send_scoped(&tx, &ctx, scope, WorkerUpdate::Error(msg));
-                return;
+        let hidden_keyfile_hash = if prehashed_hidden_keyfile.is_some() {
+            prehashed_hidden_keyfile
+        } else {
+            match load_optional_keyfile(hidden_keyfile.as_deref()) {
+                Ok(k) => k,
+                Err(e) => {
+                    let msg = match lang {
+                        AppLanguage::Tr => format!("Gizli anahtar dosyası hatası: {e}"),
+                        AppLanguage::En => format!("Hidden keyfile error: {e}"),
+                    };
+                    send_scoped(&tx, &ctx, scope, WorkerUpdate::Error(msg));
+                    return;
+                }
             }
         };
         if cancel.load(Ordering::Relaxed) {
@@ -1745,6 +1860,39 @@ pub(crate) fn spawn_decrypt_scoped(
     threads: usize,
     lang: AppLanguage,
 ) {
+    spawn_decrypt_scoped_with_options(
+        ctx,
+        tx,
+        cancel,
+        scope,
+        vaults,
+        use_recovery,
+        secret,
+        keyfile,
+        None,
+        output_dir,
+        threads,
+        false,
+        lang,
+    );
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn spawn_decrypt_scoped_with_options(
+    ctx: egui::Context,
+    tx: mpsc::Sender<WorkerUpdate>,
+    cancel: Arc<AtomicBool>,
+    scope: Option<WorkerScope>,
+    vaults: Vec<PathBuf>,
+    use_recovery: bool,
+    secret: Zeroizing<String>,
+    keyfile: Option<PathBuf>,
+    prehashed_keyfile: Option<SecretKey>,
+    output_dir: Option<PathBuf>,
+    threads: usize,
+    allow_expensive_kdf: bool,
+    lang: AppLanguage,
+) {
     spawn_guarded_worker(tx.clone(), ctx.clone(), scope, lang, move || {
         if cancel.load(Ordering::Relaxed) {
             send_scoped(
@@ -1757,6 +1905,8 @@ pub(crate) fn spawn_decrypt_scoped(
         }
         let keyfile_hash = if use_recovery {
             None
+        } else if prehashed_keyfile.is_some() {
+            prehashed_keyfile
         } else {
             match load_optional_keyfile(keyfile.as_deref()) {
                 Ok(k) => k,
@@ -1816,13 +1966,14 @@ pub(crate) fn spawn_decrypt_scoped(
             let item = (vaults.len() > 1).then_some((idx + 1, vaults.len()));
             let progress = make_progress_cb(tx.clone(), ctx.clone(), scope, item);
 
-            match decrypt_vault_v5_with_stealth_kdf_and_threads(
+            match decrypt_vault_v5_with_options(
                 vault,
                 &root_out,
                 auth,
                 None,
                 &rpm_core::STEALTH_KDF_PARAMS,
                 threads,
+                allow_expensive_kdf,
                 progress,
                 Arc::clone(&cancel),
             ) {
@@ -1846,6 +1997,34 @@ pub(crate) fn spawn_decrypt_scoped(
                         ),
                     };
                     send_scoped(&tx, &ctx, scope, WorkerUpdate::Log(line));
+                }
+                Err(StorageError::Crypto(CryptoError::ExpensiveKdf {
+                    memory_kib,
+                    iterations,
+                    parallelism,
+                    is_padded,
+                })) => {
+                    let remaining_vaults = vaults[idx..].to_vec();
+                    send_scoped(
+                        &tx,
+                        &ctx,
+                        scope,
+                        WorkerUpdate::ExpensiveKdfRequired(ExpensiveKdfPrompt {
+                            memory_kib,
+                            iterations,
+                            parallelism,
+                            is_padded,
+                            retry: ExpensiveKdfRetry::Decrypt {
+                                vaults: remaining_vaults,
+                                use_recovery,
+                                secret,
+                                keyfile,
+                                keyfile_hash,
+                                output_dir,
+                            },
+                        }),
+                    );
+                    return;
                 }
                 Err(e) if is_storage_cancelled(&e) || cancel.load(Ordering::Relaxed) => {
                     send_scoped(
@@ -2036,6 +2215,35 @@ pub(crate) fn spawn_inspect_scoped(
     threads: usize,
     lang: AppLanguage,
 ) {
+    spawn_inspect_scoped_with_options(
+        ctx,
+        tx,
+        cancel,
+        scope,
+        vault,
+        use_recovery,
+        secret,
+        keyfile,
+        threads,
+        false,
+        lang,
+    );
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn spawn_inspect_scoped_with_options(
+    ctx: egui::Context,
+    tx: mpsc::Sender<WorkerUpdate>,
+    cancel: Arc<AtomicBool>,
+    scope: Option<WorkerScope>,
+    vault: PathBuf,
+    use_recovery: bool,
+    secret: Zeroizing<String>,
+    keyfile: Option<PathBuf>,
+    threads: usize,
+    allow_expensive_kdf: bool,
+    lang: AppLanguage,
+) {
     spawn_guarded_worker(tx.clone(), ctx.clone(), scope, lang, move || {
         if cancel.load(Ordering::Relaxed) {
             send_scoped(
@@ -2100,11 +2308,12 @@ pub(crate) fn spawn_inspect_scoped(
             }
         };
 
-        match inspect_header_seekable_with_kdf_threads_and_cancel(
+        match inspect_header_seekable_with_options(
             &mut reader,
             auth,
             &STEALTH_KDF_PARAMS,
             threads,
+            allow_expensive_kdf,
             Some(cancel.as_ref()),
         ) {
             Ok(info) => {
@@ -2137,6 +2346,28 @@ pub(crate) fn spawn_inspect_scoped(
                     },
                 );
             }
+            Err(CryptoError::ExpensiveKdf {
+                memory_kib,
+                iterations,
+                parallelism,
+                is_padded,
+            }) => send_scoped(
+                &tx,
+                &ctx,
+                scope,
+                WorkerUpdate::ExpensiveKdfRequired(ExpensiveKdfPrompt {
+                    memory_kib,
+                    iterations,
+                    parallelism,
+                    is_padded,
+                    retry: ExpensiveKdfRetry::Inspect {
+                        vault,
+                        use_recovery,
+                        secret,
+                        keyfile,
+                    },
+                }),
+            ),
             Err(e) if matches!(e, CryptoError::Cancelled) || cancel.load(Ordering::Relaxed) => {
                 send_scoped(
                     &tx,
@@ -2159,6 +2390,12 @@ pub struct VaultDiffTarget {
 
 enum DiffUnlockError {
     Cancelled,
+    ExpensiveKdf {
+        memory_kib: u32,
+        iterations: u32,
+        parallelism: u32,
+        is_padded: bool,
+    },
     Message(String),
 }
 
@@ -2166,6 +2403,7 @@ fn unlock_vault_header_for_diff(
     label: &str,
     target: &VaultDiffTarget,
     threads: usize,
+    allow_expensive_kdf: bool,
     cancel: &AtomicBool,
     lang: AppLanguage,
 ) -> Result<VaultInfo, DiffUnlockError> {
@@ -2211,19 +2449,29 @@ fn unlock_vault_header_for_diff(
             keyfile_hash: keyfile_hash.as_ref(),
         }
     };
-    inspect_header_seekable_with_kdf_threads_and_cancel(
+    inspect_header_seekable_with_options(
         &mut reader,
         auth,
         &STEALTH_KDF_PARAMS,
         threads,
+        allow_expensive_kdf,
         Some(cancel),
     )
-    .map_err(|e| {
-        if matches!(e, CryptoError::Cancelled) || cancel.load(Ordering::Relaxed) {
-            DiffUnlockError::Cancelled
-        } else {
-            DiffUnlockError::Message(format!("{prefix}: {e}"))
-        }
+    .map_err(|e| match e {
+        CryptoError::Cancelled => DiffUnlockError::Cancelled,
+        CryptoError::ExpensiveKdf {
+            memory_kib,
+            iterations,
+            parallelism,
+            is_padded,
+        } => DiffUnlockError::ExpensiveKdf {
+            memory_kib,
+            iterations,
+            parallelism,
+            is_padded,
+        },
+        _ if cancel.load(Ordering::Relaxed) => DiffUnlockError::Cancelled,
+        other => DiffUnlockError::Message(format!("{prefix}: {other}")),
     })
 }
 
@@ -2268,8 +2516,32 @@ pub(crate) fn spawn_vault_diff_scoped(
     threads: usize,
     lang: AppLanguage,
 ) {
+    spawn_vault_diff_scoped_with_options(
+        ctx, tx, cancel, scope, vault_a, vault_b, threads, false, lang,
+    );
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn spawn_vault_diff_scoped_with_options(
+    ctx: egui::Context,
+    tx: mpsc::Sender<WorkerUpdate>,
+    cancel: Arc<AtomicBool>,
+    scope: Option<WorkerScope>,
+    vault_a: VaultDiffTarget,
+    vault_b: VaultDiffTarget,
+    threads: usize,
+    allow_expensive_kdf: bool,
+    lang: AppLanguage,
+) {
     spawn_guarded_worker(tx.clone(), ctx.clone(), scope, lang, move || {
-        let info_a = match unlock_vault_header_for_diff("A", &vault_a, threads, &cancel, lang) {
+        let info_a = match unlock_vault_header_for_diff(
+            "A",
+            &vault_a,
+            threads,
+            allow_expensive_kdf,
+            &cancel,
+            lang,
+        ) {
             Ok(info) => info,
             Err(DiffUnlockError::Cancelled) => {
                 send_scoped(
@@ -2280,12 +2552,48 @@ pub(crate) fn spawn_vault_diff_scoped(
                 );
                 return;
             }
+            Err(DiffUnlockError::ExpensiveKdf {
+                memory_kib,
+                iterations,
+                parallelism,
+                is_padded,
+            }) => {
+                send_scoped(
+                    &tx,
+                    &ctx,
+                    scope,
+                    WorkerUpdate::ExpensiveKdfRequired(ExpensiveKdfPrompt {
+                        memory_kib,
+                        iterations,
+                        parallelism,
+                        is_padded,
+                        retry: ExpensiveKdfRetry::Diff {
+                            vault_a: vault_a.path,
+                            use_recovery_a: vault_a.use_recovery,
+                            secret_a: vault_a.secret,
+                            keyfile_a: vault_a.keyfile,
+                            vault_b: vault_b.path,
+                            use_recovery_b: vault_b.use_recovery,
+                            secret_b: vault_b.secret,
+                            keyfile_b: vault_b.keyfile,
+                        },
+                    }),
+                );
+                return;
+            }
             Err(DiffUnlockError::Message(err)) => {
                 send_scoped(&tx, &ctx, scope, WorkerUpdate::Error(err));
                 return;
             }
         };
-        let info_b = match unlock_vault_header_for_diff("B", &vault_b, threads, &cancel, lang) {
+        let info_b = match unlock_vault_header_for_diff(
+            "B",
+            &vault_b,
+            threads,
+            allow_expensive_kdf,
+            &cancel,
+            lang,
+        ) {
             Ok(info) => info,
             Err(DiffUnlockError::Cancelled) => {
                 send_scoped(
@@ -2293,6 +2601,35 @@ pub(crate) fn spawn_vault_diff_scoped(
                     &ctx,
                     scope,
                     WorkerUpdate::Error(cancelled_status_msg(lang)),
+                );
+                return;
+            }
+            Err(DiffUnlockError::ExpensiveKdf {
+                memory_kib,
+                iterations,
+                parallelism,
+                is_padded,
+            }) => {
+                send_scoped(
+                    &tx,
+                    &ctx,
+                    scope,
+                    WorkerUpdate::ExpensiveKdfRequired(ExpensiveKdfPrompt {
+                        memory_kib,
+                        iterations,
+                        parallelism,
+                        is_padded,
+                        retry: ExpensiveKdfRetry::Diff {
+                            vault_a: vault_a.path,
+                            use_recovery_a: vault_a.use_recovery,
+                            secret_a: vault_a.secret,
+                            keyfile_a: vault_a.keyfile,
+                            vault_b: vault_b.path,
+                            use_recovery_b: vault_b.use_recovery,
+                            secret_b: vault_b.secret,
+                            keyfile_b: vault_b.keyfile,
+                        },
+                    }),
                 );
                 return;
             }
@@ -2419,6 +2756,39 @@ pub(crate) fn spawn_selective_extract_scoped(
     threads: usize,
     lang: AppLanguage,
 ) {
+    spawn_selective_extract_scoped_with_options(
+        ctx,
+        tx,
+        cancel,
+        scope,
+        vault,
+        use_recovery,
+        secret,
+        keyfile,
+        selected_paths,
+        output_dir,
+        threads,
+        false,
+        lang,
+    );
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn spawn_selective_extract_scoped_with_options(
+    ctx: egui::Context,
+    tx: mpsc::Sender<WorkerUpdate>,
+    cancel: Arc<AtomicBool>,
+    scope: Option<WorkerScope>,
+    vault: PathBuf,
+    use_recovery: bool,
+    secret: Zeroizing<String>,
+    keyfile: Option<PathBuf>,
+    selected_paths: Vec<String>,
+    output_dir: Option<PathBuf>,
+    threads: usize,
+    allow_expensive_kdf: bool,
+    lang: AppLanguage,
+) {
     spawn_guarded_worker(tx.clone(), ctx.clone(), scope, lang, move || {
         if cancel.load(Ordering::Relaxed) {
             send_scoped(
@@ -2466,7 +2836,7 @@ pub(crate) fn spawn_selective_extract_scoped(
             return;
         }
 
-        let root_out = output_dir.unwrap_or_else(|| {
+        let root_out = output_dir.clone().unwrap_or_else(|| {
             vault
                 .parent()
                 .filter(|p| !p.as_os_str().is_empty())
@@ -2485,13 +2855,14 @@ pub(crate) fn spawn_selective_extract_scoped(
 
         let progress = make_progress_cb(tx.clone(), ctx.clone(), scope, None);
 
-        match decrypt_vault_v5_with_stealth_kdf_and_threads(
+        match decrypt_vault_v5_with_options(
             &vault,
             &root_out,
             auth,
             Some(&selected_paths),
             &rpm_core::STEALTH_KDF_PARAMS,
             threads,
+            allow_expensive_kdf,
             progress,
             Arc::clone(&cancel),
         ) {
@@ -2528,6 +2899,30 @@ pub(crate) fn spawn_selective_extract_scoped(
                     },
                 );
             }
+            Err(StorageError::Crypto(CryptoError::ExpensiveKdf {
+                memory_kib,
+                iterations,
+                parallelism,
+                is_padded,
+            })) => send_scoped(
+                &tx,
+                &ctx,
+                scope,
+                WorkerUpdate::ExpensiveKdfRequired(ExpensiveKdfPrompt {
+                    memory_kib,
+                    iterations,
+                    parallelism,
+                    is_padded,
+                    retry: ExpensiveKdfRetry::SelectiveExtract {
+                        vault,
+                        use_recovery,
+                        secret,
+                        keyfile,
+                        selected_paths,
+                        output_dir,
+                    },
+                }),
+            ),
             Err(e) if is_storage_cancelled(&e) || cancel.load(Ordering::Relaxed) => send_scoped(
                 &tx,
                 &ctx,
@@ -2579,6 +2974,37 @@ pub(crate) fn spawn_rekey_scoped(
     old_keyfile: Option<PathBuf>,
     new_keyfile: Option<PathBuf>,
     new_kdf: KdfParams,
+    lang: AppLanguage,
+) {
+    spawn_rekey_scoped_with_options(
+        ctx,
+        tx,
+        cancel,
+        scope,
+        vault,
+        old_password,
+        new_password,
+        old_keyfile,
+        new_keyfile,
+        new_kdf,
+        false,
+        lang,
+    );
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn spawn_rekey_scoped_with_options(
+    ctx: egui::Context,
+    tx: mpsc::Sender<WorkerUpdate>,
+    cancel: Arc<AtomicBool>,
+    scope: Option<WorkerScope>,
+    vault: PathBuf,
+    old_password: Zeroizing<String>,
+    new_password: Zeroizing<String>,
+    old_keyfile: Option<PathBuf>,
+    new_keyfile: Option<PathBuf>,
+    new_kdf: KdfParams,
+    allow_expensive_kdf: bool,
     lang: AppLanguage,
 ) {
     spawn_guarded_worker(tx.clone(), ctx.clone(), scope, lang, move || {
@@ -2638,13 +3064,14 @@ pub(crate) fn spawn_rekey_scoped(
             }
         };
 
-        match rekey_vault_v5(
+        match rekey_vault_v5_with_policy(
             &primary_vault,
             old_password.as_bytes(),
             new_password.as_bytes(),
             old_kf.as_ref(),
             new_kf.as_ref(),
             Some(new_kdf),
+            allow_expensive_kdf,
             Some(&cancel),
         ) {
             Ok(()) => {
@@ -2673,6 +3100,30 @@ pub(crate) fn spawn_rekey_scoped(
                     },
                 );
             }
+            Err(StorageError::Crypto(CryptoError::ExpensiveKdf {
+                memory_kib,
+                iterations,
+                parallelism,
+                is_padded,
+            })) => send_scoped(
+                &tx,
+                &ctx,
+                scope,
+                WorkerUpdate::ExpensiveKdfRequired(ExpensiveKdfPrompt {
+                    memory_kib,
+                    iterations,
+                    parallelism,
+                    is_padded,
+                    retry: ExpensiveKdfRetry::Rekey {
+                        vault: primary_vault,
+                        old_password,
+                        new_password,
+                        old_keyfile,
+                        new_keyfile,
+                        new_kdf,
+                    },
+                }),
+            ),
             Err(e) if is_storage_cancelled(&e) || cancel.load(Ordering::Relaxed) => send_scoped(
                 &tx,
                 &ctx,
@@ -2770,6 +3221,24 @@ pub(crate) fn spawn_preview_scoped(
     threads: usize,
     lang: AppLanguage,
 ) {
+    spawn_preview_scoped_with_options(
+        ctx, tx, cancel, scope, gen, target, path, threads, false, lang,
+    );
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn spawn_preview_scoped_with_options(
+    ctx: egui::Context,
+    tx: mpsc::Sender<WorkerUpdate>,
+    cancel: Arc<AtomicBool>,
+    scope: Option<WorkerScope>,
+    gen: u64,
+    target: VaultDiffTarget,
+    path: String,
+    threads: usize,
+    allow_expensive_kdf: bool,
+    lang: AppLanguage,
+) {
     spawn_guarded_preview_worker(tx.clone(), ctx.clone(), scope, gen, lang, move || {
         let s = crate::i18n::strings(lang);
         let result = (|| {
@@ -2796,13 +3265,14 @@ pub(crate) fn spawn_preview_scoped(
                     keyfile_hash: key.as_ref(),
                 },
             };
-            extract_entry_to_memory_v5_with_stealth_kdf_and_threads(
+            extract_entry_to_memory_v5_with_options(
                 &target.path,
                 auth,
                 &path,
                 rpm_storage::DEFAULT_PREVIEW_MAX_BYTES,
                 &rpm_core::STEALTH_KDF_PARAMS,
                 threads,
+                allow_expensive_kdf,
                 make_progress_cb(tx.clone(), ctx.clone(), scope, None),
                 Arc::clone(&cancel),
             )
@@ -2819,6 +3289,24 @@ pub(crate) fn spawn_preview_scoped(
                 bytes,
                 status: s.preview_ready.into(),
             },
+            Err(StorageError::Crypto(CryptoError::ExpensiveKdf {
+                memory_kib,
+                iterations,
+                parallelism,
+                is_padded,
+            })) => WorkerUpdate::ExpensiveKdfRequired(ExpensiveKdfPrompt {
+                memory_kib,
+                iterations,
+                parallelism,
+                is_padded,
+                retry: ExpensiveKdfRetry::Preview {
+                    vault: target.path,
+                    use_recovery: target.use_recovery,
+                    secret: target.secret,
+                    keyfile: target.keyfile,
+                    entry_path: path,
+                },
+            }),
             Err(e) if is_storage_cancelled(&e) || cancel.load(Ordering::Relaxed) => {
                 WorkerUpdate::PreviewError {
                     gen,
@@ -3230,6 +3718,7 @@ pub(crate) fn spawn_queued_job_scoped(
             password,
             recovery_entropy,
             keyfile,
+            keyfile_hash,
             output_dir,
             compress,
             container_size_bytes,
@@ -3240,7 +3729,7 @@ pub(crate) fn spawn_queued_job_scoped(
             wipe_passes,
             kdf,
         } => {
-            spawn_encrypt_scoped(
+            spawn_encrypt_scoped_with_keyfile_hash(
                 ctx,
                 tx,
                 cancel,
@@ -3249,6 +3738,7 @@ pub(crate) fn spawn_queued_job_scoped(
                 password,
                 recovery_entropy,
                 keyfile,
+                keyfile_hash,
                 output_dir,
                 compress,
                 container_size_bytes,
@@ -3270,7 +3760,9 @@ pub(crate) fn spawn_queued_job_scoped(
             hidden_password,
             decoy_recovery_entropy,
             decoy_keyfile,
+            decoy_keyfile_hash,
             hidden_keyfile,
+            hidden_keyfile_hash,
             output_dir,
             decoy_compressed,
             hidden_compressed,
@@ -3282,7 +3774,7 @@ pub(crate) fn spawn_queued_job_scoped(
             wipe_passes,
             kdf,
         } => {
-            spawn_encrypt_hidden_scoped(
+            spawn_encrypt_hidden_scoped_with_keyfile_hashes(
                 ctx,
                 tx,
                 cancel,
@@ -3293,7 +3785,9 @@ pub(crate) fn spawn_queued_job_scoped(
                 hidden_password,
                 decoy_recovery_entropy,
                 decoy_keyfile,
+                decoy_keyfile_hash,
                 hidden_keyfile,
+                hidden_keyfile_hash,
                 output_dir,
                 decoy_compressed,
                 hidden_compressed,
@@ -3314,9 +3808,10 @@ pub(crate) fn spawn_queued_job_scoped(
             use_recovery,
             secret,
             keyfile,
+            keyfile_hash,
             output_dir,
         } => {
-            spawn_decrypt_scoped(
+            spawn_decrypt_scoped_with_options(
                 ctx,
                 tx,
                 cancel,
@@ -3325,8 +3820,10 @@ pub(crate) fn spawn_queued_job_scoped(
                 use_recovery,
                 secret,
                 keyfile,
+                keyfile_hash,
                 output_dir,
                 threads,
+                false,
                 lang,
             );
             s.status_dec_running

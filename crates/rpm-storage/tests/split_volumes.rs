@@ -13,12 +13,14 @@ use rpm_core::{
 use rpm_storage::{
     check_vault_integrity, check_vault_integrity_with_parts, decrypt_vault_selected_v5,
     decrypt_vault_v5, decrypt_vault_v5_with_stealth_kdf, discover_split_parts,
-    encrypt_hidden_sources_v5, encrypt_hidden_sources_v5_split, encrypt_sources_v5,
-    encrypt_sources_v5_split, extract_entry_to_memory_v5, is_vault_or_split_filename,
-    join_vault_parts, open_vault_reader, parse_split_part_path, rekey_vault_v5, repair_vault_v5,
-    split_part_path, split_vault_file, unique_split_base, vault_display_stem, EncryptProfile,
-    SplitDiscoveryCache, SplitVolumePart, SplitVolumeReader, SplitVolumeSet, StorageError,
-    MIN_SPLIT_PART_SIZE,
+    encrypt_hidden_sources_v5, encrypt_hidden_sources_v5_split,
+    encrypt_hidden_sources_v5_split_with_threads_custom_stealth_kdf, encrypt_sources_v5,
+    encrypt_sources_v5_split, encrypt_sources_v5_split_with_threads_custom_stealth_kdf,
+    encrypt_sources_v5_with_threads_custom_stealth_kdf, extract_entry_to_memory_v5,
+    is_vault_or_split_filename, join_vault_parts, open_vault_reader, parse_split_part_path,
+    rekey_vault_v5, repair_vault_v5, split_part_path, split_vault_file, unique_split_base,
+    vault_display_stem, EncryptProfile, SplitDiscoveryCache, SplitVolumePart, SplitVolumeReader,
+    SplitVolumeSet, StorageError, MIN_SPLIT_PART_SIZE,
 };
 
 fn deterministic_bytes(len: usize, seed: u8) -> Vec<u8> {
@@ -499,12 +501,14 @@ fn hidden_rs_and_stealth_split_volumes_and_in_place_split_repair() {
         compressed: false,
         ..Default::default()
     };
-    let (_, _, stealth_parts) = encrypt_sources_v5_split(
+    let (_, _, stealth_parts, _, _) = encrypt_sources_v5_split_with_threads_custom_stealth_kdf(
         std::slice::from_ref(&stealth_dir),
         &stealth_base,
         MIN_SPLIT_PART_SIZE,
         b"StealthSplit!1",
         &stealth_opts,
+        0,
+        false,
         Arc::new(|_, _| {}),
         Arc::clone(&cancel),
         |_| {},
@@ -1023,11 +1027,13 @@ fn in_source_non_stealth_excludes_temp_files_and_stealth_preserves_existing_numb
     };
     let skipped_count = Arc::new(std::sync::atomic::AtomicUsize::new(0));
     let skipped_clone = Arc::clone(&skipped_count);
-    let (_, meta) = encrypt_sources_v5(
+    let (_, meta, _, _) = encrypt_sources_v5_with_threads_custom_stealth_kdf(
         std::slice::from_ref(&stealth_dir),
         &stealth_out,
         b"StealthPreserve!1",
         &stealth_opts,
+        0,
+        false,
         Arc::new(|_, _| {}),
         Arc::clone(&cancel),
         move |_| {
@@ -1076,12 +1082,14 @@ fn in_source_non_stealth_excludes_temp_files_and_stealth_preserves_existing_numb
     )
     .unwrap();
     let split_stealth_base = split_stealth_dir.join("opaque.bin");
-    let (_, split_meta, ss_parts) = encrypt_sources_v5_split(
+    let (_, split_meta, ss_parts, _, _) = encrypt_sources_v5_split_with_threads_custom_stealth_kdf(
         std::slice::from_ref(&split_stealth_dir),
         &split_stealth_base,
         MIN_SPLIT_PART_SIZE,
         b"SplitStealthPreserve!1",
         &stealth_opts,
+        0,
+        false,
         Arc::new(|_, _| {}),
         Arc::clone(&cancel),
         |_| {},
@@ -1308,12 +1316,14 @@ fn turkish_unicode_case_numeric_extensions_single_non_vault_and_dot_escape_guard
         stealth: true,
         ..opts.clone()
     };
-    let (_, _, stealth_tr_parts) = encrypt_sources_v5_split(
+    let (_, _, stealth_tr_parts, _, _) = encrypt_sources_v5_split_with_threads_custom_stealth_kdf(
         std::slice::from_ref(&src),
         &stealth_tr_base,
         MIN_SPLIT_PART_SIZE,
         b"TurkceStealth!1",
         &stealth_opts,
+        0,
+        false,
         Arc::new(|_, _| {}),
         Arc::clone(&cancel),
         |_| {},
@@ -1406,11 +1416,13 @@ fn turkish_unicode_case_numeric_extensions_single_non_vault_and_dot_escape_guard
     assert_eq!(discover_split_parts(&photo_001).unwrap(), None);
 
     let stealth_single_001 = single_dir.join("stealth.001");
-    encrypt_sources_v5(
+    encrypt_sources_v5_with_threads_custom_stealth_kdf(
         std::slice::from_ref(&src),
         &stealth_single_001,
         b"StealthSingle!1",
         &stealth_opts,
+        0,
+        false,
         Arc::new(|_, _| {}),
         Arc::clone(&cancel),
         |_| {},
@@ -1941,19 +1953,22 @@ fn combinatorial_stealth_hidden_rs_keyfile_recovery_split_matrix() {
         container_size_bytes: 256 * 1024,
         ..Default::default()
     };
-    let (_, _, _, sh_parts) = encrypt_hidden_sources_v5_split(
-        std::slice::from_ref(&decoy),
-        std::slice::from_ref(&hidden),
-        &sh_base,
-        MIN_SPLIT_PART_SIZE,
-        b"ShDecoy!1",
-        b"ShHidden!2",
-        &sh_opts,
-        Arc::new(|_, _| {}),
-        Arc::clone(&cancel),
-        |_| {},
-    )
-    .unwrap();
+    let (_, _, _, sh_parts, _, _) =
+        encrypt_hidden_sources_v5_split_with_threads_custom_stealth_kdf(
+            std::slice::from_ref(&decoy),
+            std::slice::from_ref(&hidden),
+            &sh_base,
+            MIN_SPLIT_PART_SIZE,
+            b"ShDecoy!1",
+            b"ShHidden!2",
+            &sh_opts,
+            0,
+            false,
+            Arc::new(|_, _| {}),
+            Arc::clone(&cancel),
+            |_| {},
+        )
+        .unwrap();
     assert_eq!(sh_parts.len(), 4);
     let sh_dec_d = dir.path().join("sh_dec_d");
     decrypt_vault_v5_with_stealth_kdf(
@@ -2068,12 +2083,14 @@ fn combinatorial_stealth_hidden_rs_keyfile_recovery_split_matrix() {
         recovery_key: Some(rec_entropy),
         ..Default::default()
     };
-    let (_, _, skr_parts) = encrypt_sources_v5_split(
+    let (_, _, skr_parts, _, _) = encrypt_sources_v5_split_with_threads_custom_stealth_kdf(
         &[skr_src],
         &skr_base,
         MIN_SPLIT_PART_SIZE,
         b"StealthKfRec!1",
         &skr_opts,
+        0,
+        false,
         Arc::new(|_, _| {}),
         Arc::clone(&cancel),
         |_| {},

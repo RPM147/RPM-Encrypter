@@ -1,8 +1,6 @@
 [advisories]
 version = 2
-ignore = [
-    { id = "RUSTSEC-2026-0543", reason = "Transitive unmaintained notice for chrono 0.4.45 via zxcvbn 3.1.1 (latest release); used only for offline password-strength date-pattern checks. Direct chrono usage was removed from rpm-storage." },
-]
+ignore = []
 
 [licenses]
 version = 2

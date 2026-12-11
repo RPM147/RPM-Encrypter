@@ -529,7 +529,10 @@ mod tests {
 
     #[test]
     fn renders_offline_csp_locked_html_in_tr_and_en_without_hidden_leakage() {
-        let entropy = generate_recovery_entropy();
+        // Use fixed entropy so the test is deterministic: "hidden" is itself a valid
+        // BIP-39 English word (~1.2% chance per random 24-word phrase), which would
+        // otherwise trigger a false positive in the template-leakage check below.
+        let entropy = rpm_core::SecretKey::new([0x42u8; 32]);
         let phrase = entropy_to_mnemonic(&entropy).unwrap();
         let words: Vec<&str> = phrase.split_whitespace().collect();
         assert_eq!(words.len(), 24);

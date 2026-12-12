@@ -2,6 +2,13 @@
 
 > **English** (default) · [Türkçe](CHANGELOG.tr.md)
 
+## v4.8.1
+
+- **Vault creation and recovery.** Reject oversized encrypted metadata before publishing a vault. Prevent concurrent writers from overwriting new vaults or replacing another split set. Validate recovery journal paths and retain backups and the journal if rollback fails.
+- **Keyfiles and passwords.** Recheck outer and hidden keyfiles before wiping sources. Reject the vault and its parts as new keyfiles during rekey. CLI password rotation raises inherited weak Argon2id settings to the production minimum. GUI approval for high KDF costs applies to the displayed vault header only.
+- **Extraction and desktop integration.** Restrict access to staging files and bound TAR extension reads during extraction and RAM preview. Explorer integration preserves other applications’ associations and restores the previous default when available.
+- **CLI and releases.** Fix a terminal progress deadlock and enforce locked dependencies in release tests and builds. Vault Format v5 remains unchanged.
+
 ## v4.8.0
 
 - **Dual Licensing (`MIT OR Apache-2.0`):** Relicensed the project from GPL-3.0-only to permissive dual `MIT OR Apache-2.0` (`LICENSE-MIT`, `LICENSE-APACHE`) across workspace manifests, release packaging, and documentation.

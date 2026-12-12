@@ -2,6 +2,13 @@
 
 > [English](CHANGELOG.md) (varsayılan) · **Türkçe**
 
+## v4.8.1
+
+- **Kasa oluşturma ve kurtarma.** Uygulama, şifreli üst veri sınırı aşıldığında kasayı kaydetmeden işlemi durdurur. Eşzamanlı yazıcıların yeni kasaların ve başka işlemlere ait parçaların üzerine yazması önlendi. Parçalı kasa kurtarma işlemi günlükteki yolları doğrular. Geri alma başarısız olursa yedekler ve günlük korunur.
+- **Anahtar dosyaları ve parolalar.** Kaynakları silmeden önce dış ve gizli anahtar dosyaları yeniden doğrulanır. Parola değiştirirken kasa ve parçaları yeni anahtar dosyası olarak seçilemez. CLI, eski zayıf Argon2id ayarlarını en az üretim sınırına yükseltir. GUI’de yüksek KDF maliyetine verilen onay yalnızca gösterilen kasa başlığı için geçerlidir.
+- **Dosya çıkarma ve masaüstü.** Geçici dosyalara erişim kısıtlandı. Çıkarma ve RAM önizleme sırasında TAR uzantıları için okuma sınırı eklendi. Explorer entegrasyonu kaldırıldığında diğer uygulamaların kayıtları korunur ve varsa önceki varsayılan geri yüklenir.
+- **CLI ve yayın.** Terminalde ilerleme gösteriminin işlemi kilitlemesine yol açan hata düzeltildi. Sürüm testleri ve derlemeleri kilitli bağımlılıklarla çalışır. Kasa Biçimi v5 değişmedi.
+
 ## v4.8.0
 
 - **Çift Lisans (`MIT OR Apache-2.0`):** Proje lisansı GPL-3.0-only yerine izin verici `MIT OR Apache-2.0` (`LICENSE-MIT`, `LICENSE-APACHE`) çift lisansına geçirildi; çalışma alanı manifestleri, sürüm paketleme ve belgeler güncellendi.

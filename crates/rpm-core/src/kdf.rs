@@ -48,6 +48,15 @@ impl KdfParams {
         }
     }
 
+    /// Preserve stronger legacy settings when rotating a password without an override.
+    pub fn for_rekey(self) -> Self {
+        Self {
+            memory_kib: self.memory_kib.max(MIN_ENCRYPT_KDF_MEMORY_KIB),
+            iterations: self.iterations.max(MIN_ENCRYPT_KDF_ITERATIONS),
+            parallelism: self.parallelism.max(MIN_ENCRYPT_KDF_PARALLELISM),
+        }
+    }
+
     pub fn fast_test() -> Self {
         Self {
             memory_kib: 8192,

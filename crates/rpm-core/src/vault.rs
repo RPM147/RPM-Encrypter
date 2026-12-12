@@ -266,7 +266,7 @@ fn write_standard_header(
         password_slot,
         recovery_slot,
         meta_nonce: B64.encode(meta_nonce),
-        encrypted_meta_len: enc_meta.len() as u32,
+        encrypted_meta_len: crate::header::metadata_len(enc_meta.len())?,
         container_size: opts.container_size_bytes,
         container_salt: container_salt_raw.map(|s| B64.encode(s)),
     };
@@ -1187,11 +1187,11 @@ pub fn rekey_stream(
 }
 
 /// O(1) key rotation with explicit policy control for headers requesting expensive KDF parameters.
-pub fn rekey_stream_with_policy(
+pub fn rekey_stream_with_policy<'a>(
     reader: &mut impl Read,
     writer: &mut impl Write,
     opts: &RekeyOptions<'_>,
-    allow_expensive_kdf: bool,
+    allow_expensive_kdf: impl Into<crate::header::KdfPolicy<'a>>,
     cancel: Option<&AtomicBool>,
 ) -> Result<(), CryptoError> {
     if is_cancelled(cancel) {
@@ -1232,8 +1232,17 @@ pub fn rekey_stream_with_policy(
         return Err(CryptoError::Cancelled);
     }
 
-    let kdf = opts.new_kdf.unwrap_or_else(|| header.kdf_params());
-    kdf.validate()?;
+    let kdf = match opts.new_kdf {
+        Some(explicit) => {
+            explicit.validate()?;
+            explicit
+        }
+        None => {
+            let upgraded = header.kdf_params().for_rekey();
+            upgraded.validate_for_encrypt()?;
+            upgraded
+        }
+    };
     let payload_ctx = header.payload_context()?;
     let (hdr_kdf, new_slot, _kek) = build_password_slot_kdf_and_kek(
         &dek,

@@ -25,7 +25,7 @@ try {
     }
 
     if (-not $SkipBuild) {
-        cargo build --release --workspace
+        cargo build --locked --release --workspace
         if ($LASTEXITCODE -ne 0) { throw "Cargo build failed with exit code $LASTEXITCODE." }
     }
 
@@ -48,7 +48,7 @@ try {
         }
     )
     if ($missing.Count -gt 0) {
-        throw ("Missing release artifact(s): " + ($missing -join ', ') + ". Run 'cargo build --release --workspace' or omit -SkipBuild.")
+        throw ("Missing release artifact(s): " + ($missing -join ', ') + ". Run 'cargo build --locked --release --workspace' or omit -SkipBuild.")
     }
 
     $outputPath = $ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($OutDir)

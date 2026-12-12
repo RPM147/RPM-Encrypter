@@ -13,9 +13,10 @@ use sha2::{Digest, Sha256};
 use zeroize::Zeroizing;
 
 use crate::constants::{
-    AES_KEY_SIZE, AES_NONCE_SIZE, ALL_KNOWN_FLAGS, CHUNKED_CIPHER_NAME, FLAG_COMPRESSED,
-    FLAG_HAS_KEYFILE, FLAG_HAS_RECOVERY, KDF_NAME, MAX_CHUNK_SIZE, MAX_CONTAINER_SIZE,
-    MAX_HEADER_SIZE, MIN_CHUNK_SIZE, MIN_CONTAINER_SIZE, SALT_SIZE, VAULT_MAGIC, VAULT_VERSION,
+    AES_KEY_SIZE, AES_NONCE_SIZE, AES_TAG_SIZE, ALL_KNOWN_FLAGS, CHUNKED_CIPHER_NAME,
+    FLAG_COMPRESSED, FLAG_HAS_KEYFILE, FLAG_HAS_RECOVERY, KDF_NAME, MAX_CHUNK_SIZE,
+    MAX_CONTAINER_SIZE, MAX_HEADER_SIZE, MIN_CHUNK_SIZE, MIN_CONTAINER_SIZE, SALT_SIZE,
+    VAULT_MAGIC, VAULT_VERSION,
 };
 use crate::error::CryptoError;
 use crate::kdf::{derive_kek, derive_recovery_kek, KdfParams};
@@ -292,14 +293,43 @@ pub fn build_recovery_slot(
     })
 }
 
+fn metadata_limit() -> CryptoError {
+    CryptoError::InvalidFormat("Vault metadata exceeds 1 MiB. Split the input into smaller sets. / Kasa üst verisi 1 MiB sınırını aşıyor. Kaynakları daha küçük gruplara ayırın.".into())
+}
+
+pub(crate) fn metadata_len(len: usize) -> Result<u32, CryptoError> {
+    if !(AES_TAG_SIZE..=MAX_HEADER_SIZE).contains(&len) {
+        return Err(metadata_limit());
+    }
+    u32::try_from(len).map_err(|_| metadata_limit())
+}
+
+// Limit JSON while serializing, before allocating a second copy for AEAD.
+pub(crate) fn metadata_json(metadata: &VaultMetadata) -> Result<Zeroizing<Vec<u8>>, CryptoError> {
+    struct Bounded(Zeroizing<Vec<u8>>);
+    impl Write for Bounded {
+        fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+            if bytes.len() > MAX_HEADER_SIZE - AES_TAG_SIZE - self.0.len() {
+                return Err(std::io::ErrorKind::FileTooLarge.into());
+            }
+            self.0.extend_from_slice(bytes);
+            Ok(bytes.len())
+        }
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+    let mut out = Bounded(Zeroizing::new(Vec::new()));
+    serde_json::to_writer(&mut out, metadata).map_err(|_| metadata_limit())?;
+    Ok(out.0)
+}
+
 pub fn encrypt_metadata(
     dek: &SecretKey,
     metadata: &VaultMetadata,
     payload_ctx: &[u8; 32],
 ) -> Result<([u8; AES_NONCE_SIZE], Vec<u8>), CryptoError> {
-    let meta_json = Zeroizing::new(
-        serde_json::to_vec(metadata).map_err(|e| CryptoError::InvalidFormat(e.to_string()))?,
-    );
+    let meta_json = metadata_json(metadata)?;
     let mut nonce = [0u8; AES_NONCE_SIZE];
     OsRng.fill_bytes(&mut nonce);
     let cipher =
@@ -345,6 +375,12 @@ pub fn write_header_and_meta(
     header: &VaultHeader,
     encrypted_meta: &[u8],
 ) -> Result<(), CryptoError> {
+    validate_header(header)?;
+    if metadata_len(encrypted_meta.len())? != header.encrypted_meta_len {
+        return Err(CryptoError::InvalidFormat(
+            "encrypted_meta_len mismatch / üst veri boyutu uyuşmuyor".into(),
+        ));
+    }
     let json_bytes =
         serde_json::to_vec(header).map_err(|e| CryptoError::InvalidFormat(e.to_string()))?;
     if json_bytes.len() > MAX_HEADER_SIZE {
@@ -352,9 +388,10 @@ pub fn write_header_and_meta(
             "header exceeds maximum allowed size".into(),
         ));
     }
+    let header_len = u32::try_from(json_bytes.len()).map_err(|_| metadata_limit())?;
     writer.write_all(&VAULT_MAGIC)?;
     writer.write_all(&[VAULT_VERSION])?;
-    writer.write_all(&(json_bytes.len() as u32).to_be_bytes())?;
+    writer.write_all(&header_len.to_be_bytes())?;
     writer.write_all(&json_bytes)?;
     writer.write_all(encrypted_meta)?;
     Ok(())
@@ -443,11 +480,7 @@ pub fn validate_header(header: &VaultHeader) -> Result<(), CryptoError> {
             header.chunk_size
         )));
     }
-    if header.encrypted_meta_len < 16 || header.encrypted_meta_len as usize > MAX_HEADER_SIZE {
-        return Err(CryptoError::InvalidFormat(
-            "invalid encrypted_meta_len".into(),
-        ));
-    }
+    metadata_len(header.encrypted_meta_len as usize)?;
     if !(16..=128).contains(&header.vault_id.len())
         || !header
             .vault_id
@@ -492,14 +525,63 @@ pub enum Auth<'a> {
     RecoveryKey(&'a SecretKey),
 }
 
+/// One interactive approval, bound to the actual v5 header used for derivation.
+/// Keep a separate instance per input. A refusal records a request, never a grant.
+#[derive(Debug, Default)]
+pub struct KdfConsent {
+    approved: Option<[u8; 32]>,
+    pending: std::cell::Cell<Option<[u8; 32]>>,
+}
+impl KdfConsent {
+    pub fn pending(&self) -> bool {
+        self.pending.get().is_some()
+    }
+    pub fn confirm(&mut self) {
+        if let Some(header) = self.pending.take() {
+            self.approved = Some(header)
+        }
+    }
+}
+#[derive(Clone, Copy)]
+pub enum KdfPolicy<'a> {
+    Explicit(bool),
+    Interactive(&'a KdfConsent),
+}
+impl From<bool> for KdfPolicy<'_> {
+    fn from(value: bool) -> Self {
+        Self::Explicit(value)
+    }
+}
+impl KdfPolicy<'_> {
+    fn allows(self, header: &VaultHeader) -> Result<bool, CryptoError> {
+        match self {
+            Self::Explicit(allowed) => Ok(allowed),
+            Self::Interactive(consent) => {
+                if !header.kdf_params().exceeds_unconfirmed_limits() {
+                    return Ok(false);
+                }
+                let mut hash = Sha256::new();
+                serde_json::to_writer(&mut hash, header)
+                    .map_err(|e| CryptoError::InvalidFormat(e.to_string()))?;
+                let digest: [u8; 32] = hash.finalize().into();
+                let allowed = consent.approved == Some(digest);
+                if !allowed {
+                    consent.pending.set(Some(digest));
+                }
+                Ok(allowed)
+            }
+        }
+    }
+}
+
 pub fn unlock_dek(header: &VaultHeader, auth: Auth<'_>) -> Result<SecretKey, CryptoError> {
     unlock_dek_with_policy(header, auth, false)
 }
 
-pub fn unlock_dek_with_policy(
+pub fn unlock_dek_with_policy<'a>(
     header: &VaultHeader,
     auth: Auth<'_>,
-    allow_expensive_kdf: bool,
+    allow_expensive_kdf: impl Into<crate::header::KdfPolicy<'a>>,
 ) -> Result<SecretKey, CryptoError> {
     let payload_ctx = header.payload_context()?;
     match auth {
@@ -508,7 +590,10 @@ pub fn unlock_dek_with_policy(
             keyfile_hash,
         } => {
             let kdf = header.kdf_params();
-            kdf.check_unconfirmed_limits(header.container_size.is_some(), allow_expensive_kdf)?;
+            kdf.check_unconfirmed_limits(
+                header.container_size.is_some(),
+                allow_expensive_kdf.into().allows(header)?,
+            )?;
             if header.has_keyfile() && keyfile_hash.is_none() {
                 return Err(CryptoError::KeyfileRequired);
             }

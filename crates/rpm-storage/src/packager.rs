@@ -914,6 +914,16 @@ fn matches_selector(rel_unix: &str, selected: &HashSet<String>) -> bool {
     })
 }
 
+fn create_unpack_dirs(path: &Path) -> io::Result<()> {
+    let mut builder = fs::DirBuilder::new();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::DirBuilderExt;
+        builder.mode(0o700);
+    }
+    builder.recursive(true).create(long_fs_path(path))
+}
+
 fn unpack_tar_stream<R: Read>(
     reader: R,
     dest_dir: &Path,
@@ -922,7 +932,7 @@ fn unpack_tar_stream<R: Read>(
     cancel: Option<&AtomicBool>,
     mut on_bytes: Option<&mut dyn FnMut(u64)>,
 ) -> Result<u64, StorageError> {
-    fs::create_dir_all(long_fs_path(dest_dir))?;
+    create_unpack_dirs(dest_dir)?;
     let mut file_count = 0u64;
     let mut buf = [0u8; 64 * 1024];
     visit_tar_entries(reader, limits, cancel, |rel, entry| {
@@ -943,12 +953,18 @@ fn unpack_tar_stream<R: Read>(
         validate_windows_extract_path(rel)?;
 
         if is_dir {
-            fs::create_dir_all(long_fs_path(&out_path))?;
+            create_unpack_dirs(&out_path)?;
         } else {
             if let Some(parent) = out_path.parent() {
-                fs::create_dir_all(long_fs_path(parent))?;
+                create_unpack_dirs(parent)?;
             }
-            let mut out_file = fs::OpenOptions::new()
+            let mut opts = fs::OpenOptions::new();
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::OpenOptionsExt;
+                opts.mode(0o600);
+            }
+            let mut out_file = opts
                 .write(true)
                 .create_new(true)
                 .open(long_fs_path(&out_path))
@@ -988,19 +1004,68 @@ fn unpack_tar_stream<R: Read>(
     Ok(file_count)
 }
 
+// tar 0.4 consumes GNU long names/links and PAX records inside next(), before
+// returning an Entry. Bound that entire read (including sparse extensions), while
+// letting tar interpret checksums, padding, PAX size overrides and path precedence.
+struct TarBudget<'a, R> {
+    input: R,
+    remaining: &'a std::cell::Cell<u64>,
+    cancel: Option<&'a AtomicBool>,
+}
+impl<R: Read> Read for TarBudget<'_, R> {
+    fn read(&mut self, out: &mut [u8]) -> io::Result<usize> {
+        if out.is_empty() {
+            return Ok(0);
+        }
+        if self.cancel.is_some_and(|c| c.load(Ordering::Relaxed)) {
+            return Err(io::Error::other("cancelled"));
+        }
+        let limit = self.remaining.get().min(out.len() as u64) as usize;
+        if limit == 0 {
+            return Err(io::ErrorKind::FileTooLarge.into());
+        }
+        let n = self.input.read(&mut out[..limit])?;
+        self.remaining.set(self.remaining.get() - n as u64);
+        Ok(n)
+    }
+}
+
 pub(crate) fn visit_tar_entries<R: Read>(
     reader: R,
     limits: UnpackLimits,
     cancel: Option<&AtomicBool>,
-    mut visit: impl FnMut(&Path, &mut tar::Entry<'_, R>) -> Result<(), StorageError>,
+    mut visit: impl FnMut(&Path, &mut tar::Entry<'_, &mut dyn Read>) -> Result<(), StorageError>,
 ) -> Result<(), StorageError> {
-    let mut archive = Archive::new(reader);
+    let remaining = std::cell::Cell::new(0);
+    let mut limited = TarBudget {
+        input: reader,
+        remaining: &remaining,
+        cancel,
+    };
+    let mut archive = Archive::new(&mut limited as &mut dyn Read);
+    let mut padding = 0;
+    let mut scratch = zeroize::Zeroizing::new([0u8; 8192]);
     let mut entries_seen = 0u64;
     let mut total_bytes = 0u64;
 
-    for entry_res in archive.entries()? {
+    let mut entries = archive.entries()?;
+    loop {
         check_cancelled(cancel)?;
-        let mut entry = entry_res?;
+        // 1 MiB for extension records (including their headers), plus the
+        // regular header and the preceding member's alignment padding.
+        remaining.set(padding + rpm_core::constants::MAX_HEADER_SIZE as u64 + 512);
+        let Some(result) = entries.next() else { break };
+        check_cancelled(cancel)?;
+        let mut entry = result.map_err(|err| {
+            if remaining.get() == 0 {
+                StorageError::LimitExceeded(
+                    "TAR extension data exceeds 1 MiB / TAR uzantı verisi 1 MiB sınırını aşıyor"
+                        .into(),
+                )
+            } else {
+                StorageError::Io(err)
+            }
+        })?;
         let etype = entry.header().entry_type();
         if etype != EntryType::Regular && etype != EntryType::Directory {
             return Err(StorageError::InvalidPath(format!(
@@ -1029,7 +1094,16 @@ pub(crate) fn visit_tar_entries<R: Read>(
                 limits.max_total_bytes
             )));
         }
+        padding = (512 - entry.size() % 512) % 512;
+        remaining.set(entry.size());
         visit(&rel, &mut entry)?;
+        // Drain skipped data under its own size budget, never the next header's.
+        while remaining.get() != 0 {
+            check_cancelled(cancel)?;
+            if entry.read(&mut scratch[..])? == 0 {
+                return Err(io::Error::from(io::ErrorKind::UnexpectedEof).into());
+            }
+        }
     }
     Ok(())
 }
@@ -1436,5 +1510,23 @@ mod tests {
             err.to_string().contains("grew"),
             "expected growing-file abort error, got: {err}"
         );
+    }
+}
+
+#[test]
+fn tar_extension_budget_precedes_payload_allocation() {
+    for kind in *b"LKx" {
+        let mut h = Header::new_gnu();
+        h.set_entry_type(EntryType::new(kind));
+        h.set_size(128 * 1024 * 1024);
+        h.set_cksum();
+        let mut input = h
+            .as_bytes()
+            .as_slice()
+            .chain(io::repeat(0).take(2 * 1024 * 1024));
+        let err = visit_tar_entries(&mut input, UnpackLimits::default(), None, |_, _| Ok(()))
+            .unwrap_err();
+        assert!(matches!(err, StorageError::LimitExceeded(_)), "{err}");
+        assert!(input.get_ref().1.limit() > 900_000);
     }
 }

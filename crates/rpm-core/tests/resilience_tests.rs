@@ -218,3 +218,85 @@ fn deterministic_oversized_and_mutated_headers_never_panic() {
         }
     }
 }
+
+#[test]
+fn writer_respects_encrypted_manifest_boundary() {
+    use rpm_core::header::{write_header_and_meta, FileManifestEntry};
+    let mut meta = VaultMetadata {
+        filename: "ç".repeat(80),
+        source_type: "folder".into(),
+        original_size: 3,
+        file_count: 12000,
+        created_at: String::new(),
+        compressed: false,
+        files: (0..12000)
+            .map(|n| FileManifestEntry {
+                path: format!("belgeler/空-{n}.txt"),
+                size: 0,
+                modified_unix: 0,
+            })
+            .collect(),
+    };
+    let overhead = serde_json::to_vec(&meta).unwrap().len() + AES_TAG_SIZE;
+    for size in [MAX_HEADER_SIZE + 1, MAX_HEADER_SIZE, MAX_HEADER_SIZE - 1] {
+        meta.filename.truncate(160);
+        meta.filename.push_str(&"x".repeat(size - overhead));
+        let mut bytes = Vec::new();
+        let opts = EncryptOptions {
+            kdf: KdfParams::fast_test(),
+            compressed: false,
+            ..Default::default()
+        };
+        let result = encrypt_stream(
+            &mut &b"abc"[..],
+            &mut bytes,
+            &meta,
+            b"pw",
+            &opts,
+            |_| {},
+            None,
+        );
+        if size > MAX_HEADER_SIZE {
+            assert!(result.is_err() && bytes.is_empty());
+            continue;
+        }
+        result.unwrap();
+        let (mut header, enc, _) = read_header_and_meta(&mut &bytes[..]).unwrap();
+        assert_eq!(enc.len(), size);
+        let mut out = Vec::new();
+        let opened = decrypt_stream(
+            &mut &bytes[..],
+            &mut out,
+            Auth::Password {
+                password: b"pw",
+                keyfile_hash: None,
+            },
+            |_| {},
+            None,
+        )
+        .unwrap();
+        assert_eq!(opened, meta);
+        assert_eq!(out, b"abc");
+        out.clear();
+        header.encrypted_meta_len -= 1;
+        assert!(write_header_and_meta(&mut out, &header, &enc).is_err());
+        assert!(out.is_empty());
+    }
+}
+
+#[test]
+fn inherited_rekey_cost_never_decreases() {
+    let strong = KdfParams {
+        memory_kib: 131072,
+        iterations: 7,
+        parallelism: 6,
+    };
+    assert_eq!(strong.for_rekey(), strong);
+    let mixed = KdfParams {
+        iterations: 1,
+        ..strong
+    }
+    .for_rekey();
+    mixed.validate_for_encrypt().unwrap();
+    assert_eq!(mixed.memory_kib, strong.memory_kib);
+}

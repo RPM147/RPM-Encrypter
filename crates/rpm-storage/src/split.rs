@@ -1030,6 +1030,42 @@ fn random_hex_6() -> String {
     hex
 }
 
+// A deterministic sibling journal serializes publication for one volume set.
+// The actual stage names stay random so concurrent packers never share files.
+fn publication_id(base: &Path) -> String {
+    use sha2::{Digest, Sha256};
+    let mut digest = Sha256::new();
+    let name = os_name_key(base.file_name().unwrap_or_default());
+    #[cfg(windows)]
+    for unit in name {
+        digest.update(unit.to_le_bytes());
+    }
+    #[cfg(not(windows))]
+    digest.update(name.as_encoded_bytes());
+    format!("{:x}", digest.finalize())[..12].to_owned()
+}
+fn publication_path(base: &Path) -> PathBuf {
+    parent_or_dot(base).join(format!(".rpm_split_journal_{}.json", publication_id(base)))
+}
+type PartId = [u64; 3];
+fn part_id(file: &File) -> io::Result<PartId> {
+    let id = crate::wiper::file_handle_info(file)?.identity;
+    Ok([id.volume_id, id.file_id, id.file_id_high])
+}
+fn current_id(path: &Path) -> io::Result<PartId> {
+    let m = fs::symlink_metadata(path)?;
+    if !m.is_file() || is_link_metadata(&m) {
+        return Err(io::ErrorKind::InvalidInput.into());
+    }
+    part_id(&File::open(path)?)
+}
+fn conflict() -> io::Error {
+    io::Error::new(
+        io::ErrorKind::AlreadyExists,
+        "Split set changed or already exists / Parçalı kasa değişti veya zaten var",
+    )
+}
+
 /// Streaming writer that splits an outgoing vault byte stream into bounded parts
 /// (`<base>.001`, `.002`, ...) with atomic temp-file staging (or direct `create_new` in Stealth mode).
 pub struct SplitVolumeWriter {
@@ -1043,6 +1079,8 @@ pub struct SplitVolumeWriter {
     total_written: u64,
     current_writer: Option<BufWriter<File>>,
     staged_parts: Vec<(PathBuf, PathBuf)>,
+    ids: Vec<PartId>,
+    originals: Vec<PartId>,
     exclusion: Option<Arc<OutputExclusion>>,
 }
 
@@ -1073,6 +1111,8 @@ impl SplitVolumeWriter {
             total_written: 0,
             current_writer: None,
             staged_parts: Vec::new(),
+            ids: Vec::new(),
+            originals: Vec::new(),
             exclusion,
         })
     }
@@ -1116,7 +1156,20 @@ impl SplitVolumeWriter {
             .write(true)
             .create_new(true)
             .open(&staging_path)?;
+        let id = match part_id(&file) {
+            Ok(id) => id,
+            Err(e) => {
+                drop(file);
+                let _ = fs::remove_file(&staging_path);
+                return Err(e);
+            }
+        };
+        self.ids.push(id);
         self.staged_parts.push((staging_path, final_path));
+        // Stealth reserves .001 directly, with no journal or staging artifact.
+        if self.stealth && idx == 1 && publication_path(&self.base_target).try_exists()? {
+            return Err(conflict());
+        }
         self.current_writer = Some(BufWriter::with_capacity(IO_BUF_CAPACITY, file));
         self.written_in_current = 0;
         self.next_part_idx += 1;
@@ -1125,17 +1178,17 @@ impl SplitVolumeWriter {
 
     fn cleanup_staged(&mut self) {
         self.current_writer = None;
-        for (staging, _) in self.staged_parts.drain(..) {
-            let _ = fs::remove_file(staging);
+        for ((staging, _), id) in self.staged_parts.drain(..).zip(&self.ids) {
+            if current_id(&staging).is_ok_and(|actual| actual == *id) {
+                let _ = fs::remove_file(staging);
+            }
         }
     }
 
     fn commit(self, obsolete_old_parts: &[PathBuf]) -> Result<Vec<PathBuf>, StorageError> {
-        self.commit_with_ops(
-            obsolete_old_parts,
-            |from, to| fs::rename(from, to),
-            |p| fs::remove_file(p),
-        )
+        self.commit_with_ops(obsolete_old_parts, crate::atomic::rename_noreplace, |p| {
+            fs::remove_file(p)
+        })
     }
 
     fn commit_with_ops<FRename, FRemove>(
@@ -1156,64 +1209,38 @@ impl SplitVolumeWriter {
         }
 
         let mut finals = Vec::with_capacity(self.staged_parts.len());
+        // Do not complete a set with an adjacent part from another writer.
+        let occupied = self.staged_parts.len().max(obsolete_old_parts.len());
+        if split_part_path(&self.base_target, occupied + 1).try_exists()? {
+            return Err(conflict().into());
+        }
         if self.stealth {
-            for (_, final_path) in self.staged_parts.drain(..) {
-                finals.push(final_path);
-            }
-            return Ok(finals);
-        }
-
-        let staged = std::mem::take(&mut self.staged_parts);
-
-        let cleanup_all_staged = |items: Vec<(PathBuf, PathBuf)>| {
-            for (s, _) in items {
-                let _ = fs::remove_file(s);
-            }
-        };
-
-        // Step A: Collect every existing file that will be replaced or removed in O(N) using
-        // canonical deduplication keys, and verify none is a directory or marked read-only
-        // before mutating any target on disk.
-        let mut to_backup_keys: HashSet<PathDedupKey> =
-            HashSet::with_capacity(obsolete_old_parts.len() + staged.len());
-        let mut to_backup: Vec<PathBuf> = Vec::with_capacity(obsolete_old_parts.len());
-        for old in obsolete_old_parts {
-            if to_backup_keys.insert(path_dedup_key(old)) {
-                to_backup.push(old.clone());
-            }
-        }
-        for (_, final_path) in &staged {
-            if fs::symlink_metadata(final_path).is_ok()
-                && to_backup_keys.insert(path_dedup_key(final_path))
-            {
-                to_backup.push(final_path.clone());
-            }
-        }
-
-        for target in &to_backup {
-            match fs::symlink_metadata(target) {
-                Ok(meta) => {
-                    if meta.is_dir() {
-                        cleanup_all_staged(staged);
-                        return Err(StorageError::Io(io::Error::new(
-                            io::ErrorKind::PermissionDenied,
-                            format!("split target path is a directory: {}", target.display()),
-                        )));
-                    }
-                    if meta.permissions().readonly() {
-                        cleanup_all_staged(staged);
-                        return Err(StorageError::Io(io::Error::new(
-                            io::ErrorKind::PermissionDenied,
-                            format!("split volume part is read-only: {}", target.display()),
-                        )));
-                    }
-                }
-                Err(err) => {
-                    cleanup_all_staged(staged);
-                    return Err(StorageError::Io(err));
+            for ((path, _), id) in self.staged_parts.iter().zip(&self.ids) {
+                if current_id(path)? != *id {
+                    return Err(conflict().into());
                 }
             }
+            return Ok(self.staged_parts.drain(..).map(|(_, path)| path).collect());
         }
+        // Only an explicit replacement may move originals aside. Never infer
+        // permission to replace from a file appearing during encryption.
+        let to_backup = obsolete_old_parts;
+        if self.originals.is_empty() {
+            self.originals = to_backup
+                .iter()
+                .map(|p| current_id(p))
+                .collect::<io::Result<_>>()?;
+        }
+        for target in to_backup {
+            if fs::symlink_metadata(target)?.permissions().readonly() {
+                return Err(io::Error::new(
+                    io::ErrorKind::PermissionDenied,
+                    format!("Read-only part / Salt okunur parça: {}", target.display()),
+                )
+                .into());
+            }
+        }
+        let staged = &self.staged_parts;
 
         // Step B: Move all existing parts aside to sibling backups BEFORE promoting any new part.
         // Record a minimal atomic crash-recovery journal first so a crash during Step B-C can
@@ -1227,69 +1254,88 @@ impl SplitVolumeWriter {
             })
             .collect();
 
-        let journal_path = if !planned_backups.is_empty() {
-            let jparent = parent_or_dot(&self.base_target);
-            let jpath = jparent.join(format!(".rpm_split_journal_{}.json", self.run_hex));
-            let journal = SplitCommitJournal {
-                pairs: planned_backups.clone(),
-                promoted_targets: staged.iter().map(|(_, f)| f.clone()).collect(),
-            };
-            let jbytes = serde_json::to_vec(&journal)?;
-            if let Err(err) = crate::atomic::atomic_write(&jpath, |w| {
-                w.write_all(&jbytes)?;
-                Ok(())
-            }) {
-                cleanup_all_staged(staged);
-                return Err(err);
-            }
-            Some(jpath)
-        } else {
-            None
+        let jp = self
+            .parent
+            .join(format!(".rpm_split_journal_{}.json", self.run_hex));
+        let journal = Publication {
+            plan: SplitCommitJournal {
+                pairs: planned_backups
+                    .iter()
+                    .map(|(a, b)| (journal_leaf(a), journal_leaf(b)))
+                    .collect(),
+                promoted_targets: staged.iter().map(|(_, f)| journal_leaf(f)).collect(),
+            },
+            ids: Some(self.ids.clone()),
+            originals: self.originals.clone(),
         };
+        let bytes = serde_json::to_vec(&journal)?;
+        crate::atomic::atomic_write_private_new(&jp, |w| {
+            w.write_all(&bytes)?;
+            Ok(())
+        })?;
+        // Revalidate after taking the exclusive journal, before moving any part.
+        let ready = (|| -> io::Result<()> {
+            for ((orig, bak), id) in planned_backups.iter().zip(&self.originals) {
+                if current_id(orig)? != *id || bak.try_exists()? {
+                    return Err(conflict());
+                }
+            }
+            for (_, path) in staged.iter().skip(to_backup.len()) {
+                if path.try_exists()? {
+                    return Err(conflict());
+                }
+            }
+            Ok(())
+        })();
+        if let Err(err) = ready {
+            fs::remove_file(&jp)?;
+            return Err(err.into());
+        }
 
         let mut backed_up: Vec<(PathBuf, PathBuf)> = Vec::with_capacity(planned_backups.len());
         for (orig, bak) in planned_backups {
             if let Err(err) = rename_fn(&orig, &bak) {
-                for (prev_orig, prev_bak) in backed_up.into_iter().rev() {
-                    let _ = fs::rename(prev_bak, prev_orig);
-                }
-                if let Some(ref jp) = journal_path {
-                    let _ = fs::remove_file(jp);
-                }
-                cleanup_all_staged(staged);
-                return Err(StorageError::Io(err));
+                return Err(rollback_error(
+                    err,
+                    &finals,
+                    &backed_up,
+                    &jp,
+                    &self.ids,
+                    &mut rename_fn,
+                    &mut remove_fn,
+                ));
             }
             backed_up.push((orig, bak));
         }
 
         // Step C: Promote every new staged part into its final destination; on any failure,
         // remove already-promoted new parts and restore every backed-up original part.
-        let mut iter = staged.into_iter();
-        while let Some((staging, final_path)) = iter.next() {
-            if let Err(err) = rename_fn(&staging, &final_path) {
-                let _ = fs::remove_file(&staging);
-                for (rem_staging, _) in iter {
-                    let _ = fs::remove_file(rem_staging);
+        for ((staging, final_path), id) in staged.iter().zip(&self.ids) {
+            let promote = current_id(staging).and_then(|actual| {
+                if actual == *id {
+                    rename_fn(staging, final_path)
+                } else {
+                    Err(conflict())
                 }
-                for promoted in finals.into_iter().rev() {
-                    let _ = fs::remove_file(promoted);
-                }
-                for (orig, bak) in backed_up.into_iter().rev() {
-                    let _ = fs::rename(bak, orig);
-                }
-                if let Some(ref jp) = journal_path {
-                    let _ = fs::remove_file(jp);
-                }
-                return Err(StorageError::Io(err));
+            });
+            if let Err(err) = promote {
+                return Err(rollback_error(
+                    err,
+                    &finals,
+                    &backed_up,
+                    &jp,
+                    &self.ids,
+                    &mut rename_fn,
+                    &mut remove_fn,
+                ));
             }
-            finals.push(final_path);
+            finals.push(final_path.clone());
         }
 
+        self.staged_parts.clear();
         // All new parts are now promoted — remove the crash journal before Step D removes
         // backups so a Step D backup-unlink error can never cause a rollback of committed parts.
-        if let Some(ref jp) = journal_path {
-            let _ = fs::remove_file(jp);
-        }
+        fs::remove_file(&jp)?;
         #[cfg(unix)]
         crate::atomic::sync_parent_dir(parent_or_dot(&self.base_target));
 
@@ -1308,6 +1354,45 @@ impl SplitVolumeWriter {
         }
 
         Ok(finals)
+    }
+}
+
+fn rollback_error(
+    cause: io::Error,
+    published: &[PathBuf],
+    backups: &[(PathBuf, PathBuf)],
+    journal: &Path,
+    ids: &[PartId],
+    rename: &mut impl FnMut(&Path, &Path) -> io::Result<()>,
+    remove: &mut impl FnMut(&Path) -> io::Result<()>,
+) -> StorageError {
+    // Stop before consuming further backups if cleanup fails. Recovery is idempotent.
+    let rollback = (|| -> io::Result<()> {
+        for (path, id) in published.iter().zip(ids).rev() {
+            if current_id(path)? != *id {
+                return Err(conflict());
+            }
+            remove(path)?;
+        }
+        for (orig, bak) in backups.iter().rev() {
+            rename(bak, orig)?;
+        }
+        fs::remove_file(journal)?;
+        Ok(())
+    })();
+    match rollback {
+        Ok(()) => cause.into(),
+        Err(e) => {
+            let hint = format!(
+                " · Recovery journal / Kurtarma günlüğü: {}",
+                journal.display()
+            );
+            io::Error::new(
+                cause.kind(),
+                format!("{cause}. Rollback incomplete / Geri alma tamamlanamadı: {e}{hint}"),
+            )
+            .into()
+        }
     }
 }
 
@@ -1346,58 +1431,166 @@ struct SplitCommitJournal {
     promoted_targets: Vec<PathBuf>,
 }
 
-/// Recover an interrupted split-volume commit using a `.rpm_split_journal_<hex>.json` file
-/// left behind by a power loss or crash during Step B–C of an atomic split replacement.
-///
-/// Restores every backed-up original part to its original path, removes partially promoted
-/// new parts, deletes the journal file, and returns the number of restored parts.
-pub fn recover_split_journal(journal_path: &Path) -> Result<usize, StorageError> {
-    let bytes = fs::read(journal_path)?;
-    let journal: SplitCommitJournal = serde_json::from_slice(&bytes)?;
+#[derive(Serialize, Deserialize)]
+struct Publication {
+    #[serde(flatten)]
+    plan: SplitCommitJournal,
+    // Old journals had no identity records. They always contained backups.
+    #[serde(default)]
+    ids: Option<Vec<PartId>>,
+    #[serde(default)]
+    originals: Vec<PartId>,
+}
 
-    let any_backup_exists = journal
+fn journal_leaf(path: &Path) -> PathBuf {
+    path.file_name().map(PathBuf::from).unwrap_or_default()
+}
+
+fn bad_journal() -> StorageError {
+    StorageError::InvalidPath(
+        "Invalid split recovery journal / Geçersiz parçalı kasa kurtarma günlüğü".into(),
+    )
+}
+
+fn regular_or_missing(path: &Path) -> Result<bool, StorageError> {
+    match fs::symlink_metadata(path) {
+        Ok(m) if m.is_file() && !is_link_metadata(&m) => Ok(true),
+        Ok(_) => Err(bad_journal()),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(false),
+        Err(e) => Err(e.into()),
+    }
+}
+
+fn validate_journal(jp: &Path, j: &mut SplitCommitJournal) -> Result<(), StorageError> {
+    let id = jp
+        .file_name()
+        .and_then(OsStr::to_str)
+        .and_then(|n| n.strip_prefix(".rpm_split_journal_"))
+        .and_then(|n| n.strip_suffix(".json"))
+        .filter(|s| s.len() == 12 && s.bytes().all(|b| b.is_ascii_hexdigit()))
+        .ok_or_else(bad_journal)?;
+    if j.pairs.len() > MAX_SPLIT_PARTS || !(1..=MAX_SPLIT_PARTS).contains(&j.promoted_targets.len())
+    {
+        return Err(bad_journal());
+    }
+    let dir = fs::canonicalize(parent_or_dot(jp))?;
+    let resolve = |p: &mut PathBuf| -> Result<(), StorageError> {
+        // Older writers recorded absolute paths or repeated the caller's relative parent.
+        // Never resolve a recorded relative path against the recovery process's CWD.
+        if p.components().any(|c| matches!(c, Component::ParentDir)) {
+            return Err(bad_journal());
+        }
+        let parent = p.parent().ok_or_else(bad_journal)?;
+        if p.is_absolute() {
+            if fs::canonicalize(parent)? != dir {
+                return Err(bad_journal());
+            }
+        } else if !parent.as_os_str().is_empty()
+            && !dir.ends_with(parent)
+            && parent != Path::new(".")
+        {
+            return Err(bad_journal());
+        }
+        let name = p
+            .file_name()
+            .and_then(OsStr::to_str)
+            .ok_or_else(bad_journal)?;
+        if name.contains([':', '/', '\\', '\0']) {
+            return Err(bad_journal());
+        }
+        *p = dir.join(name);
+        regular_or_missing(p)?;
+        Ok(())
+    };
+    let mut base = None;
+    let mut check_part = |path: &mut PathBuf, idx: usize| -> Result<(), StorageError> {
+        resolve(path)?;
+        let (stem, n) = parse_split_part_path(path).ok_or_else(bad_journal)?;
+        let key = os_name_key(stem.file_name().ok_or_else(bad_journal)?);
+        if n != idx || *base.get_or_insert_with(|| key.clone()) != key {
+            return Err(bad_journal());
+        }
+        Ok(())
+    };
+    for (i, (orig, bak)) in j.pairs.iter_mut().enumerate() {
+        check_part(orig, i + 1)?;
+        resolve(bak)?;
+        if *bak != split_backup_path(orig, id, i + 1)
+            || (!regular_or_missing(orig)? && !regular_or_missing(bak)?)
+        {
+            return Err(bad_journal());
+        }
+    }
+    for (i, target) in j.promoted_targets.iter_mut().enumerate() {
+        check_part(target, i + 1)?;
+    }
+    Ok(())
+}
+
+/// Restore sibling volume backups after an interrupted replacement. An already
+/// completed recovery is a no-op. Validate *all* records before the first mutation.
+pub fn recover_split_journal(journal_path: &Path) -> Result<usize, StorageError> {
+    if !regular_or_missing(journal_path)? {
+        return Ok(0);
+    }
+    let mut file = File::open(journal_path)?;
+    // More than enough for 9999 triples of 255-character leaf names.
+    const MAX_JOURNAL: u64 = 32 * 1024 * 1024;
+    let mut bytes = Vec::new();
+    (&mut file).take(MAX_JOURNAL + 1).read_to_end(&mut bytes)?;
+    if bytes.len() as u64 > MAX_JOURNAL {
+        return Err(bad_journal());
+    }
+    let Publication {
+        plan: mut j,
+        ids,
+        originals,
+    } = serde_json::from_slice(&bytes)?;
+    if j.pairs.is_empty() && ids.is_none() {
+        return Err(bad_journal());
+    }
+    validate_journal(journal_path, &mut j)?;
+    let present = j
         .pairs
         .iter()
-        .any(|(_, bak)| fs::symlink_metadata(bak).is_ok());
-
-    let mut restored = 0usize;
-    if any_backup_exists {
-        let orig_keys_with_backup: HashSet<PathDedupKey> = journal
-            .pairs
-            .iter()
-            .filter(|(_, bak)| fs::symlink_metadata(bak).is_ok())
-            .map(|(orig, _)| path_dedup_key(orig))
-            .collect();
-        let all_orig_keys: HashSet<PathDedupKey> = journal
-            .pairs
-            .iter()
-            .map(|(orig, _)| path_dedup_key(orig))
-            .collect();
-
-        // Remove only newly promoted targets: either brand-new trailing parts not in `pairs`,
-        // or paths whose original was already safely moved aside to its backup.
-        for target in &journal.promoted_targets {
-            let key = path_dedup_key(target);
-            if (!all_orig_keys.contains(&key) || orig_keys_with_backup.contains(&key))
-                && fs::symlink_metadata(target).is_ok()
+        .map(|(_, b)| regular_or_missing(b))
+        .collect::<Result<Vec<_>, _>>()?;
+    let mut restored = 0;
+    if let Some(ids) = &ids {
+        if ids.len() != j.promoted_targets.len() || originals.len() != j.pairs.len() {
+            return Err(bad_journal());
+        }
+        for (i, (orig, bak)) in j.pairs.iter().enumerate() {
+            if current_id(if present[i] { bak } else { orig })? != originals[i] {
+                return Err(conflict().into());
+            }
+        }
+        for (i, path) in j.promoted_targets.iter().enumerate() {
+            if present.get(i).copied().unwrap_or(true)
+                && regular_or_missing(path)?
+                && current_id(path)? != ids[i]
             {
+                return Err(conflict().into());
+            }
+        }
+    }
+    if j.pairs.is_empty() || present.iter().any(|v| *v) {
+        for (i, target) in j.promoted_targets.iter().enumerate() {
+            if present.get(i).copied().unwrap_or(true) && regular_or_missing(target)? {
                 fs::remove_file(target)?;
             }
         }
-
-        for (orig, bak) in journal.pairs.iter().rev() {
-            if fs::symlink_metadata(bak).is_ok() {
-                fs::rename(bak, orig)?;
+        for ((orig, bak), exists) in j.pairs.iter().zip(present).rev() {
+            if exists {
+                crate::atomic::rename_noreplace(bak, orig)?;
                 restored += 1;
             }
         }
     }
-
-    let _ = fs::remove_file(journal_path);
+    drop(file);
+    fs::remove_file(journal_path)?;
     #[cfg(unix)]
-    if let Some(parent) = journal_path.parent().filter(|p| !p.as_os_str().is_empty()) {
-        crate::atomic::sync_parent_dir(parent);
-    }
+    crate::atomic::sync_parent_dir(parent_or_dot(journal_path));
     Ok(restored)
 }
 
@@ -1465,10 +1658,15 @@ where
     F: FnOnce(&mut SplitVolumeWriter) -> Result<(), StorageError>,
 {
     let mut writer = SplitVolumeWriter::new(base_target, part_size_bytes, stealth, exclusion)?;
+    writer.originals = obsolete_old_parts
+        .iter()
+        .map(|p| current_id(p))
+        .collect::<io::Result<_>>()?;
     if let Err(err) = write_fn(&mut writer) {
         writer.cleanup_staged();
         return Err(err);
     }
+    writer.run_hex = publication_id(base_target);
     writer.commit(obsolete_old_parts)
 }
 
@@ -1854,5 +2052,124 @@ mod tests {
         assert!(!p3.exists(), "stray newly promoted part 3 must be removed");
         assert!(!b1.exists() && !b2.exists());
         assert!(!journal_path.exists());
+    }
+}
+
+#[cfg(test)]
+mod journal_guards {
+    use super::*;
+    #[test]
+    fn reject_outside_before_touching_any_part() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("inside");
+        fs::create_dir(&root).unwrap();
+        let id = "123456789abc";
+        let jp = root.join(format!(".rpm_split_journal_{id}.json"));
+        let orig = root.join("x.vault.001");
+        let bak = split_backup_path(&orig, id, 1);
+        let outside = dir.path().join("x.vault.002");
+        fs::write(&outside, b"keep").unwrap();
+        fs::write(&orig, b"new").unwrap();
+        fs::write(&bak, b"old").unwrap();
+        for target in [
+            &outside,
+            &root.join("../x.vault.002"),
+            &root.join("unrelated.002"),
+            &root.join("x.vault.005"),
+        ] {
+            let journal = SplitCommitJournal {
+                pairs: vec![(orig.clone(), bak.clone())],
+                promoted_targets: vec![orig.clone(), target.to_owned()],
+            };
+            fs::write(&jp, serde_json::to_vec(&journal).unwrap()).unwrap();
+            assert!(recover_split_journal(&jp).is_err());
+            assert_eq!(fs::read(&outside).unwrap(), b"keep");
+            assert_eq!(fs::read(&orig).unwrap(), b"new");
+            assert_eq!(fs::read(&bak).unwrap(), b"old");
+        }
+        let name = PathBuf::from("x.vault.001");
+        let journal = SplitCommitJournal {
+            pairs: vec![(name.clone(), split_backup_path(&name, id, 1))],
+            promoted_targets: vec![name],
+        };
+        fs::write(&jp, serde_json::to_vec(&journal).unwrap()).unwrap();
+        assert_eq!(recover_split_journal(&jp).unwrap(), 1);
+        assert_eq!(fs::read(orig).unwrap(), b"old");
+        assert_eq!(recover_split_journal(&jp).unwrap(), 0);
+    }
+
+    #[test]
+    fn failed_rollback_keeps_journal_for_retry() {
+        for attempts in [[2, 3], [4, 5]] {
+            let dir = tempfile::tempdir().unwrap();
+            let base = dir.path().join("a.vault");
+            let parts = [split_part_path(&base, 1), split_part_path(&base, 2)];
+            for p in &parts {
+                fs::write(p, b"old").unwrap();
+            }
+            let mut w = SplitVolumeWriter::new(&base, MIN_SPLIT_PART_SIZE, false, None).unwrap();
+            let jp = dir
+                .path()
+                .join(format!(".rpm_split_journal_{}.json", w.run_hex));
+            w.write_all(&vec![22; MIN_SPLIT_PART_SIZE as usize + 5])
+                .unwrap();
+            let mut n = 0;
+            let err = w
+                .commit_with_ops(
+                    &parts,
+                    |a, b| {
+                        n += 1;
+                        if attempts.contains(&n) {
+                            Err(io::ErrorKind::PermissionDenied.into())
+                        } else {
+                            fs::rename(a, b)
+                        }
+                    },
+                    |p| fs::remove_file(p),
+                )
+                .unwrap_err();
+            assert!(jp.is_file(), "{err}");
+            assert!(err.to_string().contains(".rpm_split_journal_"));
+            assert!(recover_split_journal(&jp).unwrap() > 0);
+            for p in parts {
+                assert_eq!(fs::read(p).unwrap(), b"old")
+            }
+            assert_eq!(recover_split_journal(&jp).unwrap(), 0);
+        }
+    }
+}
+
+#[test]
+fn concurrent_creation_collision_during_second_promotion() {
+    let tmp = tempfile::tempdir().unwrap();
+    let base = tmp.path().join("partial.vault");
+    let mut w = SplitVolumeWriter::new(&base, MIN_SPLIT_PART_SIZE, false, None).unwrap();
+    w.write_all(&vec![1; MIN_SPLIT_PART_SIZE as usize + 1])
+        .unwrap();
+    let p1 = split_part_path(&base, 1);
+    let p2 = split_part_path(&base, 2);
+    let result = w.commit_with_ops(
+        &[],
+        |a, b| {
+            if b == p2 {
+                fs::write(&p2, b"competitor")?
+            }
+            crate::atomic::rename_noreplace(a, b)
+        },
+        |p| fs::remove_file(p),
+    );
+    assert!(result.is_err());
+    assert!(!p1.exists());
+    assert_eq!(fs::read(&p2).unwrap(), b"competitor");
+    assert_eq!(fs::read_dir(tmp.path()).unwrap().count(), 1);
+    for stealth in [false, true] {
+        let err = write_split_vault(&base, MIN_SPLIT_PART_SIZE, stealth, None, |w| {
+            w.write_all(b"data")?;
+            Err(StorageError::Cancelled)
+        })
+        .unwrap_err();
+        assert!(matches!(err, StorageError::Cancelled));
+        assert!(!p1.exists());
+        assert_eq!(fs::read(&p2).unwrap(), b"competitor");
     }
 }

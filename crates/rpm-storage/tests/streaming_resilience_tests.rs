@@ -40,13 +40,13 @@ fn late_stream_errors_leave_existing_and_new_destinations_clean() {
     let sentinel = prior.join("note.txt");
     fs::write(&sentinel, b"prior contents").unwrap();
     let fresh = dir.path().join("fresh");
-    let vault = dir.path().join("bundle.vault");
     let cancel = Arc::new(AtomicBool::new(false));
     let auth = || Auth::Password {
         password: b"test",
         keyfile_hash: None,
     };
     for compressed in [false, true] {
+        let vault = dir.path().join(format!("bundle-{compressed}.vault"));
         let options = EncryptOptions {
             kdf: KdfParams::fast_test(),
             chunk_size: rpm_core::constants::MIN_CHUNK_SIZE,
@@ -356,4 +356,52 @@ fn gzip_bounded_pipe_parallel_aead_and_rs_round_trip_across_thread_counts() {
     let (clean_rep, _) = check_vault_integrity_with_parts_and_threads(&repaired_path, 4).unwrap();
     assert!(clean_rep.ok);
     assert_eq!(clean_rep.rs_repaired_bytes, 0);
+}
+
+#[cfg(unix)]
+#[test]
+fn private_extraction_under_shared_and_private_parents() {
+    use std::os::unix::fs::PermissionsExt;
+    for mode in [0o777, 0o700] {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path();
+        let src = root.join("a");
+        fs::create_dir(&src).unwrap();
+        fs::write(src.join("data"), b"secret").unwrap();
+        let vault = root.join("a.vault");
+        encrypt_sources_v5(
+            &[src],
+            &vault,
+            b"pw",
+            &EncryptOptions {
+                kdf: KdfParams::fast_test(),
+                ..Default::default()
+            },
+            Arc::new(|_, _| {}),
+            Arc::default(),
+            |_| {},
+        )
+        .unwrap();
+        let out = root.join("shared");
+        fs::create_dir(&out).unwrap();
+        fs::set_permissions(&out, fs::Permissions::from_mode(mode)).unwrap();
+        decrypt_vault_v5(
+            &vault,
+            &out,
+            Auth::Password {
+                password: b"pw",
+                keyfile_hash: None,
+            },
+            Arc::new(|_, _| {}),
+            Arc::default(),
+        )
+        .unwrap();
+        for p in [out.join("a"), out.join("a/data")] {
+            assert_eq!(fs::metadata(p).unwrap().permissions().mode() & 0o077, 0)
+        }
+        assert_eq!(
+            fs::metadata(out).unwrap().permissions().mode() & 0o777,
+            mode
+        );
+    }
 }

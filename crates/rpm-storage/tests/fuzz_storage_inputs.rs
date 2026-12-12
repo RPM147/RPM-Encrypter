@@ -522,3 +522,83 @@ fn authenticated_malformed_archives_rollback() {
         assert_eq!(fs::read(&outside).unwrap(), b"untouched");
     }
 }
+
+#[test]
+fn tar_extension_budget_on_disk_and_in_ram() {
+    use std::io::Write;
+    let dir = tempfile::tempdir().unwrap();
+    let file = dir.path().join("input");
+    let out = dir.path().join("out");
+    for compressed in [false, true] {
+        for valid in [false, true] {
+            let mut builder = tar::Builder::new(Vec::new());
+            let payload = vec![b'x'; if valid { 1_046_000 } else { 1_048_576 }];
+            builder
+                .append_pax_extensions([("comment", payload.as_slice()), ("size", b"4".as_slice())])
+                .unwrap();
+            let name = "q".repeat(132);
+            let mut h = tar::Header::new_gnu();
+            h.set_size(4);
+            h.set_mode(0o600);
+            builder.append_data(&mut h, &name, &b"data"[..]).unwrap();
+            let mut bytes = builder.into_inner().unwrap();
+            if compressed {
+                let mut gz = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::fast());
+                gz.write_all(&bytes).unwrap();
+                bytes = gz.finish().unwrap();
+            }
+            let meta = VaultMetadata {
+                filename: name.clone(),
+                source_type: "file".into(),
+                original_size: 4,
+                file_count: 1,
+                created_at: String::new(),
+                compressed,
+                files: vec![],
+            };
+            encrypt_stream(
+                &mut bytes.as_slice(),
+                &mut fs::File::create(&file).unwrap(),
+                &meta,
+                b"test",
+                &EncryptOptions {
+                    kdf: KdfParams::fast_test(),
+                    compressed,
+                    ..Default::default()
+                },
+                |_| {},
+                None,
+            )
+            .unwrap();
+            if !valid {
+                let (a, b, c) =
+                    reject_payload_with(&file, &out, auth(), &name, &KdfParams::fast_test());
+                for e in [a, b, c] {
+                    assert!(matches!(e, StorageError::LimitExceeded(_)), "{e}")
+                }
+            } else {
+                let got = extract_entry_to_memory_v5(
+                    &file,
+                    auth(),
+                    &name,
+                    64,
+                    Arc::new(|_, _| {}),
+                    cancel(),
+                )
+                .unwrap();
+                assert_eq!(&**got, b"data");
+                let result = decrypt_vault_selected_v5(
+                    &file,
+                    &out,
+                    auth(),
+                    &[name],
+                    Arc::new(|_, _| {}),
+                    cancel(),
+                )
+                .unwrap();
+                assert_eq!(fs::read(result.output_path).unwrap(), b"data");
+                fs::remove_dir_all(&out).unwrap();
+            }
+        }
+    }
+}

@@ -669,6 +669,13 @@ fn emit_wipe_report_logs(
     }
 }
 
+fn keyfile_changed(lang: AppLanguage) -> &'static str {
+    match lang {
+        AppLanguage::Tr => "Anahtar dosyası değişti veya okunamadı. Kaynaklar korundu.",
+        AppLanguage::En => "Keyfile changed or inaccessible. Sources preserved.",
+    }
+}
+
 fn wipe_packed_plan_for_gui(
     plan: &PackedWipePlan,
     wipe_passes: u8,
@@ -995,6 +1002,18 @@ pub(crate) fn spawn_encrypt_scoped_with_keyfile_hash(
             container_size_bytes,
         };
 
+        let keys_match = || {
+            rpm_storage::workflow::keyfile_matches(keyfile.as_deref(), opts.keyfile_hash.as_ref())
+        };
+        if secure_wipe && !keys_match() {
+            send_scoped(
+                &tx,
+                &ctx,
+                scope,
+                WorkerUpdate::Error(keyfile_changed(lang).into()),
+            );
+            return;
+        }
         let out_vault = resolve_output_vault_path(&sources, output_dir, split_part_bytes.is_some());
         let start_log = match (lang, split_part_bytes.is_some()) {
             (AppLanguage::Tr, true) => {
@@ -1133,6 +1152,24 @@ pub(crate) fn spawn_encrypt_scoped_with_keyfile_hash(
                             }
                             return;
                         }
+                    }
+                    if !keys_match() {
+                        let status = match lang {
+                            AppLanguage::Tr => {
+                                format!("Kasa oluşturuldu. {}", keyfile_changed(lang))
+                            }
+                            AppLanguage::En => format!("Vault created. {}", keyfile_changed(lang)),
+                        };
+                        send_scoped(
+                            &tx,
+                            &ctx,
+                            scope,
+                            WorkerUpdate::EncryptDone {
+                                status,
+                                output_path: primary_out,
+                            },
+                        );
+                        return;
                     }
                     drop(verify_material);
                     let (cancelled, report) = wipe_packed_plan_for_gui(
@@ -1549,6 +1586,24 @@ pub(crate) fn spawn_encrypt_hidden_scoped_with_keyfile_hashes(
             hidden_compressed,
         };
 
+        let keys_match = || {
+            rpm_storage::workflow::keyfile_matches(
+                decoy_keyfile.as_deref(),
+                opts.decoy_keyfile_hash.as_ref(),
+            ) && rpm_storage::workflow::keyfile_matches(
+                hidden_keyfile.as_deref(),
+                opts.hidden_keyfile_hash.as_ref(),
+            )
+        };
+        if secure_wipe && !keys_match() {
+            send_scoped(
+                &tx,
+                &ctx,
+                scope,
+                WorkerUpdate::Error(keyfile_changed(lang).into()),
+            );
+            return;
+        }
         let out_vault =
             resolve_output_vault_path(&decoy_sources, output_dir, split_part_bytes.is_some());
         let start_log = match (lang, split_part_bytes.is_some()) {
@@ -1707,6 +1762,24 @@ pub(crate) fn spawn_encrypt_hidden_scoped_with_keyfile_hashes(
                             }
                             return;
                         }
+                    }
+                    if !keys_match() {
+                        let status = match lang {
+                            AppLanguage::Tr => {
+                                format!("Kasa oluşturuldu. {}", keyfile_changed(lang))
+                            }
+                            AppLanguage::En => format!("Vault created. {}", keyfile_changed(lang)),
+                        };
+                        send_scoped(
+                            &tx,
+                            &ctx,
+                            scope,
+                            WorkerUpdate::EncryptDone {
+                                status,
+                                output_path: primary_out,
+                            },
+                        );
+                        return;
                     }
                     drop(verify_material);
                     let (cancelled, report) = wipe_packed_plan_for_gui(
@@ -1872,7 +1945,7 @@ pub(crate) fn spawn_decrypt_scoped(
         None,
         output_dir,
         threads,
-        false,
+        Default::default(),
         lang,
     );
 }
@@ -1890,7 +1963,7 @@ pub(crate) fn spawn_decrypt_scoped_with_options(
     prehashed_keyfile: Option<SecretKey>,
     output_dir: Option<PathBuf>,
     threads: usize,
-    allow_expensive_kdf: bool,
+    mut approvals: crate::state::KdfApprovals,
     lang: AppLanguage,
 ) {
     spawn_guarded_worker(tx.clone(), ctx.clone(), scope, lang, move || {
@@ -1937,6 +2010,9 @@ pub(crate) fn spawn_decrypt_scoped_with_options(
         let mut ok_count = 0usize;
         let mut first_output: Option<PathBuf> = None;
         for (idx, vault) in vaults.iter().enumerate() {
+            if idx > 0 {
+                approvals[0] = Default::default();
+            }
             if cancel.load(Ordering::Relaxed) {
                 send_scoped(
                     &tx,
@@ -1973,7 +2049,7 @@ pub(crate) fn spawn_decrypt_scoped_with_options(
                 None,
                 &rpm_core::STEALTH_KDF_PARAMS,
                 threads,
-                allow_expensive_kdf,
+                rpm_core::header::KdfPolicy::Interactive(&approvals[0]),
                 progress,
                 Arc::clone(&cancel),
             ) {
@@ -2010,6 +2086,7 @@ pub(crate) fn spawn_decrypt_scoped_with_options(
                         &ctx,
                         scope,
                         WorkerUpdate::ExpensiveKdfRequired(ExpensiveKdfPrompt {
+                            approvals,
                             memory_kib,
                             iterations,
                             parallelism,
@@ -2225,7 +2302,7 @@ pub(crate) fn spawn_inspect_scoped(
         secret,
         keyfile,
         threads,
-        false,
+        Default::default(),
         lang,
     );
 }
@@ -2241,7 +2318,7 @@ pub(crate) fn spawn_inspect_scoped_with_options(
     secret: Zeroizing<String>,
     keyfile: Option<PathBuf>,
     threads: usize,
-    allow_expensive_kdf: bool,
+    approvals: crate::state::KdfApprovals,
     lang: AppLanguage,
 ) {
     spawn_guarded_worker(tx.clone(), ctx.clone(), scope, lang, move || {
@@ -2313,7 +2390,7 @@ pub(crate) fn spawn_inspect_scoped_with_options(
             auth,
             &STEALTH_KDF_PARAMS,
             threads,
-            allow_expensive_kdf,
+            rpm_core::header::KdfPolicy::Interactive(&approvals[0]),
             Some(cancel.as_ref()),
         ) {
             Ok(info) => {
@@ -2356,6 +2433,7 @@ pub(crate) fn spawn_inspect_scoped_with_options(
                 &ctx,
                 scope,
                 WorkerUpdate::ExpensiveKdfRequired(ExpensiveKdfPrompt {
+                    approvals,
                     memory_kib,
                     iterations,
                     parallelism,
@@ -2403,7 +2481,7 @@ fn unlock_vault_header_for_diff(
     label: &str,
     target: &VaultDiffTarget,
     threads: usize,
-    allow_expensive_kdf: bool,
+    allow_expensive_kdf: rpm_core::header::KdfPolicy<'_>,
     cancel: &AtomicBool,
     lang: AppLanguage,
 ) -> Result<VaultInfo, DiffUnlockError> {
@@ -2517,7 +2595,15 @@ pub(crate) fn spawn_vault_diff_scoped(
     lang: AppLanguage,
 ) {
     spawn_vault_diff_scoped_with_options(
-        ctx, tx, cancel, scope, vault_a, vault_b, threads, false, lang,
+        ctx,
+        tx,
+        cancel,
+        scope,
+        vault_a,
+        vault_b,
+        threads,
+        Default::default(),
+        lang,
     );
 }
 
@@ -2530,7 +2616,7 @@ pub(crate) fn spawn_vault_diff_scoped_with_options(
     vault_a: VaultDiffTarget,
     vault_b: VaultDiffTarget,
     threads: usize,
-    allow_expensive_kdf: bool,
+    approvals: crate::state::KdfApprovals,
     lang: AppLanguage,
 ) {
     spawn_guarded_worker(tx.clone(), ctx.clone(), scope, lang, move || {
@@ -2538,7 +2624,7 @@ pub(crate) fn spawn_vault_diff_scoped_with_options(
             "A",
             &vault_a,
             threads,
-            allow_expensive_kdf,
+            rpm_core::header::KdfPolicy::Interactive(&approvals[0]),
             &cancel,
             lang,
         ) {
@@ -2563,6 +2649,7 @@ pub(crate) fn spawn_vault_diff_scoped_with_options(
                     &ctx,
                     scope,
                     WorkerUpdate::ExpensiveKdfRequired(ExpensiveKdfPrompt {
+                        approvals,
                         memory_kib,
                         iterations,
                         parallelism,
@@ -2590,7 +2677,7 @@ pub(crate) fn spawn_vault_diff_scoped_with_options(
             "B",
             &vault_b,
             threads,
-            allow_expensive_kdf,
+            rpm_core::header::KdfPolicy::Interactive(&approvals[1]),
             &cancel,
             lang,
         ) {
@@ -2615,6 +2702,7 @@ pub(crate) fn spawn_vault_diff_scoped_with_options(
                     &ctx,
                     scope,
                     WorkerUpdate::ExpensiveKdfRequired(ExpensiveKdfPrompt {
+                        approvals,
                         memory_kib,
                         iterations,
                         parallelism,
@@ -2768,7 +2856,7 @@ pub(crate) fn spawn_selective_extract_scoped(
         selected_paths,
         output_dir,
         threads,
-        false,
+        Default::default(),
         lang,
     );
 }
@@ -2786,7 +2874,7 @@ pub(crate) fn spawn_selective_extract_scoped_with_options(
     selected_paths: Vec<String>,
     output_dir: Option<PathBuf>,
     threads: usize,
-    allow_expensive_kdf: bool,
+    approvals: crate::state::KdfApprovals,
     lang: AppLanguage,
 ) {
     spawn_guarded_worker(tx.clone(), ctx.clone(), scope, lang, move || {
@@ -2862,7 +2950,7 @@ pub(crate) fn spawn_selective_extract_scoped_with_options(
             Some(&selected_paths),
             &rpm_core::STEALTH_KDF_PARAMS,
             threads,
-            allow_expensive_kdf,
+            rpm_core::header::KdfPolicy::Interactive(&approvals[0]),
             progress,
             Arc::clone(&cancel),
         ) {
@@ -2909,6 +2997,7 @@ pub(crate) fn spawn_selective_extract_scoped_with_options(
                 &ctx,
                 scope,
                 WorkerUpdate::ExpensiveKdfRequired(ExpensiveKdfPrompt {
+                    approvals,
                     memory_kib,
                     iterations,
                     parallelism,
@@ -2987,7 +3076,7 @@ pub(crate) fn spawn_rekey_scoped(
         old_keyfile,
         new_keyfile,
         new_kdf,
-        false,
+        Default::default(),
         lang,
     );
 }
@@ -3004,7 +3093,7 @@ pub(crate) fn spawn_rekey_scoped_with_options(
     old_keyfile: Option<PathBuf>,
     new_keyfile: Option<PathBuf>,
     new_kdf: KdfParams,
-    allow_expensive_kdf: bool,
+    approvals: crate::state::KdfApprovals,
     lang: AppLanguage,
 ) {
     spawn_guarded_worker(tx.clone(), ctx.clone(), scope, lang, move || {
@@ -3029,6 +3118,17 @@ pub(crate) fn spawn_rekey_scoped_with_options(
                 return;
             }
         };
+        if let Some(path) = new_keyfile.as_deref() {
+            if let Err(e) = rpm_storage::workflow::check_rekey_keyfile(&vault, path) {
+                send_scoped(
+                    &tx,
+                    &ctx,
+                    scope,
+                    WorkerUpdate::Error(format_rekey_error(&e, lang)),
+                );
+                return;
+            }
+        }
         let new_kf = match load_optional_keyfile(new_keyfile.as_deref()) {
             Ok(k) => k,
             Err(e) => {
@@ -3071,7 +3171,7 @@ pub(crate) fn spawn_rekey_scoped_with_options(
             old_kf.as_ref(),
             new_kf.as_ref(),
             Some(new_kdf),
-            allow_expensive_kdf,
+            rpm_core::header::KdfPolicy::Interactive(&approvals[0]),
             Some(&cancel),
         ) {
             Ok(()) => {
@@ -3110,6 +3210,7 @@ pub(crate) fn spawn_rekey_scoped_with_options(
                 &ctx,
                 scope,
                 WorkerUpdate::ExpensiveKdfRequired(ExpensiveKdfPrompt {
+                    approvals,
                     memory_kib,
                     iterations,
                     parallelism,
@@ -3222,7 +3323,16 @@ pub(crate) fn spawn_preview_scoped(
     lang: AppLanguage,
 ) {
     spawn_preview_scoped_with_options(
-        ctx, tx, cancel, scope, gen, target, path, threads, false, lang,
+        ctx,
+        tx,
+        cancel,
+        scope,
+        gen,
+        target,
+        path,
+        threads,
+        Default::default(),
+        lang,
     );
 }
 
@@ -3236,7 +3346,7 @@ pub(crate) fn spawn_preview_scoped_with_options(
     target: VaultDiffTarget,
     path: String,
     threads: usize,
-    allow_expensive_kdf: bool,
+    approvals: crate::state::KdfApprovals,
     lang: AppLanguage,
 ) {
     spawn_guarded_preview_worker(tx.clone(), ctx.clone(), scope, gen, lang, move || {
@@ -3272,7 +3382,7 @@ pub(crate) fn spawn_preview_scoped_with_options(
                 rpm_storage::DEFAULT_PREVIEW_MAX_BYTES,
                 &rpm_core::STEALTH_KDF_PARAMS,
                 threads,
-                allow_expensive_kdf,
+                rpm_core::header::KdfPolicy::Interactive(&approvals[0]),
                 make_progress_cb(tx.clone(), ctx.clone(), scope, None),
                 Arc::clone(&cancel),
             )
@@ -3295,6 +3405,7 @@ pub(crate) fn spawn_preview_scoped_with_options(
                 parallelism,
                 is_padded,
             })) => WorkerUpdate::ExpensiveKdfRequired(ExpensiveKdfPrompt {
+                approvals,
                 memory_kib,
                 iterations,
                 parallelism,
@@ -3823,7 +3934,7 @@ pub(crate) fn spawn_queued_job_scoped(
                 keyfile_hash,
                 output_dir,
                 threads,
-                false,
+                Default::default(),
                 lang,
             );
             s.status_dec_running
@@ -4070,5 +4181,164 @@ mod tests {
             assert!(!summary.contains("ETA"));
             assert!(!summary.contains("Kalan"));
         }
+    }
+}
+
+#[cfg(test)]
+mod key_policy_tests {
+    use super::*;
+    use crate::state::KdfApprovals;
+    use std::fs;
+    fn next(rx: mpsc::Receiver<WorkerUpdate>) -> WorkerUpdate {
+        loop {
+            match rx.recv_timeout(Duration::from_secs(12)).unwrap() {
+                WorkerUpdate::ExpensiveKdfRequired(prompt) => {
+                    return WorkerUpdate::ExpensiveKdfRequired(prompt)
+                }
+                done @ (WorkerUpdate::DecryptDone { .. } | WorkerUpdate::DiffDone { .. }) => {
+                    return done
+                }
+                WorkerUpdate::Error(msg) => panic!("{msg}"),
+                _ => (),
+            }
+        }
+    }
+    fn consent(update: WorkerUpdate, name: &str) -> KdfApprovals {
+        let WorkerUpdate::ExpensiveKdfRequired(mut prompt) = update else {
+            panic!("expected prompt for {name}")
+        };
+        assert!(prompt.target().ends_with(name));
+        assert_eq!(prompt.iterations, 17);
+        for approval in prompt.approvals.iter_mut() {
+            approval.confirm()
+        }
+        prompt.approvals
+    }
+    #[test]
+    fn separate_approvals_for_batch_diff_and_replaced_headers() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path();
+        let src = root.join("source");
+        fs::write(&src, b"data").unwrap();
+        let make = |name: &str, iterations| {
+            let path = root.join(name);
+            rpm_storage::encrypt_sources_v5(
+                std::slice::from_ref(&src),
+                &path,
+                b"pw",
+                &EncryptOptions {
+                    kdf: KdfParams {
+                        iterations,
+                        ..KdfParams::fast_test()
+                    },
+                    ..Default::default()
+                },
+                Arc::new(|_, _| {}),
+                Arc::default(),
+                |_| {},
+            )
+            .unwrap();
+            path
+        };
+        let a = make("a.vault", 17);
+        let b = make("b.vault", 17);
+        let normal = make("normal.vault", 1);
+        let run = |approvals| {
+            let (tx, rx) = mpsc::channel();
+            let input = |p: &Path| VaultDiffTarget {
+                path: p.to_owned(),
+                use_recovery: false,
+                secret: Zeroizing::new("pw".into()),
+                keyfile: None,
+            };
+            spawn_vault_diff_scoped_with_options(
+                Default::default(),
+                tx,
+                Arc::default(),
+                None,
+                input(&a),
+                input(&b),
+                1,
+                approvals,
+                AppLanguage::En,
+            );
+            next(rx)
+        };
+        drop(run(Default::default())); // dismiss without granting
+        let grant = consent(run(Default::default()), "a.vault");
+        fs::copy(make("replacement.vault", 17), &a).unwrap();
+        let grant = consent(run(grant), "a.vault");
+        let grants = consent(run(grant), "b.vault");
+        assert!(matches!(run(grants), WorkerUpdate::DiffDone { .. }));
+        let batch = |vaults, approvals| {
+            let (tx, rx) = mpsc::channel();
+            spawn_decrypt_scoped_with_options(
+                Default::default(),
+                tx,
+                Arc::default(),
+                None,
+                vaults,
+                false,
+                Zeroizing::new("pw".into()),
+                None,
+                None,
+                Some(root.to_owned()),
+                1,
+                approvals,
+                AppLanguage::En,
+            );
+            next(rx)
+        };
+        let first = consent(
+            batch(
+                vec![a.clone(), normal.clone(), b.clone()],
+                Default::default(),
+            ),
+            "a.vault",
+        );
+        let second = consent(batch(vec![a, normal, b.clone()], first), "b.vault");
+        assert!(matches!(
+            batch(vec![b], second),
+            WorkerUpdate::DecryptDone { .. }
+        ));
+    }
+    #[test]
+    fn queued_wipe_refuses_stale_keyfile_before_publication() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path();
+        let key = root.join("key");
+        let src = root.join("source");
+        fs::write(&src, b"original").unwrap();
+        fs::write(&key, b"first").unwrap();
+        let cached = load_optional_keyfile(Some(&key)).unwrap();
+        fs::write(&key, b"other").unwrap();
+        let (tx, rx) = mpsc::channel();
+        spawn_encrypt_scoped_with_keyfile_hash(
+            Default::default(),
+            tx,
+            Arc::default(),
+            None,
+            vec![src.clone()],
+            Zeroizing::new("pw".into()),
+            SecretKey::new([0; 32]),
+            Some(key),
+            cached,
+            Some(root.to_owned()),
+            true,
+            None,
+            None,
+            false,
+            false,
+            true,
+            1,
+            KdfParams::fast_test(),
+            1,
+            AppLanguage::En,
+        );
+        assert!(
+            matches!(rx.recv_timeout(Duration::from_secs(5)).unwrap(),WorkerUpdate::Error(s) if s.contains("preserved"))
+        );
+        assert_eq!(fs::read(src).unwrap(), b"original");
+        assert_eq!(fs::read_dir(root).unwrap().count(), 2);
     }
 }

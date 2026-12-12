@@ -118,13 +118,7 @@ pub(crate) fn write_header(
     let size = opts.container_size_bytes.unwrap_or(0);
     let ctx = context(&salt, &id, opts.chunk_size, flags, size);
     let (nonce, meta) = encrypt_metadata(dek, metadata, &ctx)?;
-    let meta_len = nonce.len() + meta.len();
-    if meta_len > MAX_HEADER_SIZE {
-        return Err(CryptoError::InvalidFormat(
-            "Stealth metadata exceeds header limit".into(),
-        ));
-    }
-
+    let meta_len = crate::header::metadata_len(nonce.len() + meta.len())?;
     let mut slot = Zeroizing::new([0; 80]);
     slot[..4].copy_from_slice(b"RPMS");
     slot[4] = VAULT_VERSION;
@@ -132,7 +126,7 @@ pub(crate) fn write_header(
     slot[8..12].copy_from_slice(&opts.chunk_size.to_be_bytes());
     slot[12..20].copy_from_slice(&size.to_be_bytes());
     slot[20..28].copy_from_slice(&META_OFFSET.to_be_bytes());
-    slot[28..32].copy_from_slice(&(meta_len as u32).to_be_bytes());
+    slot[28..32].copy_from_slice(&meta_len.to_be_bytes());
     slot[32..64].copy_from_slice(dek.as_bytes());
     slot[64..].copy_from_slice(&id);
 

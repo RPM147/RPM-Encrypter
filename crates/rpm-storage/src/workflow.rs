@@ -80,6 +80,35 @@ pub fn check_compartment_sources(
     Ok(())
 }
 
+/// Resolve aliases and compare the actual file IDs, including every volume.
+pub fn check_rekey_keyfile(vault: &Path, keyfile: &Path) -> Result<(), StorageError> {
+    let identity = |path: &Path| -> io::Result<_> {
+        Ok(crate::wiper::file_handle_info(&File::open(long_fs_path(path))?)?.identity)
+    };
+    let key = identity(keyfile)?;
+    let parts = discover_split_parts(vault)?
+        .map(|set| set.part_paths())
+        .unwrap_or_else(|| vec![vault.to_owned()]);
+    for path in parts {
+        if crate::split::paths_refer_to_same_target(&path, keyfile) || identity(&path)? == key {
+            return Err(StorageError::InvalidPath("The new keyfile cannot be the vault or one of its parts. / Yeni anahtar dosyası kasanın kendisi veya bir parçası olamaz.".into()));
+        }
+    }
+    Ok(())
+}
+
+/// Fail closed if a queued or freshly read keyfile no longer matches the encryption input.
+pub fn keyfile_matches(path: Option<&Path>, expected: Option<&SecretKey>) -> bool {
+    match (path, expected) {
+        (None, None) => true,
+        (Some(path), Some(expected)) => File::open(long_fs_path(path))
+            .ok()
+            .and_then(|mut file| rpm_core::hash_keyfile_reader(&mut file).ok())
+            .is_some_and(|current| current.as_bytes() == expected.as_bytes()),
+        _ => false,
+    }
+}
+
 /// Reject secure-wipe configurations where any source path is an ancestor of (or identical to)
 /// the vault output directory or a required keyfile.
 pub fn check_wipe_targets<'a>(
@@ -1419,14 +1448,14 @@ pub fn decrypt_vault_v5_with_stealth_kdf_and_threads(
 }
 
 #[allow(clippy::too_many_arguments)]
-pub fn decrypt_vault_v5_with_options(
+pub fn decrypt_vault_v5_with_options<'a>(
     vault_path: &Path,
     output_root: &Path,
     auth: Auth<'_>,
     selected_paths: Option<&[String]>,
     stealth_kdf: &KdfParams,
     threads: usize,
-    allow_expensive_kdf: bool,
+    allow_expensive_kdf: impl Into<rpm_core::header::KdfPolicy<'a>>,
     progress: Arc<dyn Fn(u64, u64) + Send + Sync>,
     cancel: Arc<AtomicBool>,
 ) -> Result<DecryptSummary, StorageError> {
@@ -1496,11 +1525,12 @@ pub fn decrypt_vault_v5_with_options(
     let created_dirs = create_dir_all_collecting(output_root)?;
 
     let staging_dir = output_root.join(format!(".rpm_unpack_{}.part", random_hex_6()));
-    fs::create_dir(&staging_dir)?;
     let mut staging_guard = DecryptStagingGuard {
-        staging_dir: Some(staging_dir.clone()),
+        staging_dir: None,
         created_dirs,
     };
+    crate::atomic::create_private_stage(&staging_dir)?;
+    staging_guard.staging_dir = Some(staging_dir.clone());
 
     let (mut pipe_tx, mut pipe_rx) = bounded_pipe(8);
     let staging_owned = staging_dir.clone();
@@ -1646,14 +1676,14 @@ pub fn rekey_vault_v5(
 
 /// Atomically re-key `vault_path` in place with explicit policy control over expensive header KDFs.
 #[allow(clippy::too_many_arguments)]
-pub fn rekey_vault_v5_with_policy(
+pub fn rekey_vault_v5_with_policy<'a>(
     vault_path: &Path,
     old_password: &[u8],
     new_password: &[u8],
     old_keyfile: Option<&SecretKey>,
     new_keyfile: Option<&SecretKey>,
     new_kdf: Option<KdfParams>,
-    allow_expensive_kdf: bool,
+    allow_expensive_kdf: impl Into<rpm_core::header::KdfPolicy<'a>>,
     cancel: Option<&AtomicBool>,
 ) -> Result<(), StorageError> {
     if cancel.is_some_and(|c| c.load(Ordering::Relaxed)) {

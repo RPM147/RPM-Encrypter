@@ -861,6 +861,12 @@ where
                 Some((hidden_password, hidden_keyfile_hash))
             };
 
+            let wipe_keys = wipe.then(|| {
+                (
+                    keyfile_hash.clone(),
+                    hidden_creds.as_ref().and_then(|(_, hash)| hash.clone()),
+                )
+            });
             let rec_entropy = generate_recovery_entropy();
             let phrase = match entropy_to_mnemonic(&rec_entropy) {
                 Ok(p) => p,
@@ -1249,7 +1255,8 @@ where
                 hook();
             }
 
-            if wipe {
+            let mut wipe_refused = false;
+            if let Some((outer, inner)) = wipe_keys {
                 if let Some(material) = verify_material.as_ref() {
                     let primary_vault = created_outputs.first().unwrap_or(&out_vault);
                     if let Err(err) = verify_encrypted_vault_for_wipe(
@@ -1266,11 +1273,21 @@ where
                     }
                 }
                 drop(verify_material);
-                let wiper = SecureWiper::new(1);
-                match wiper.wipe_packed_plan(&wipe_plan, Some(&cancel)) {
-                    Ok(report) => emit_wipe_report(stderr, &report),
-                    Err(e) => {
-                        let _ = writeln!(stderr, "Warning wiping sources: {e}");
+                if !rpm_storage::workflow::keyfile_matches(keyfile.as_deref(), outer.as_ref())
+                    || !rpm_storage::workflow::keyfile_matches(
+                        hidden_keyfile.as_deref(),
+                        inner.as_ref(),
+                    )
+                {
+                    wipe_refused = true;
+                    let _=writeln!(stderr,"Error: vault created, keyfile changed or inaccessible. Sources preserved. / Kasa oluşturuldu, anahtar dosyası değişti veya okunamadı. Kaynaklar korundu.");
+                } else {
+                    let wiper = SecureWiper::new(1);
+                    match wiper.wipe_packed_plan(&wipe_plan, Some(&cancel)) {
+                        Ok(report) => emit_wipe_report(stderr, &report),
+                        Err(e) => {
+                            let _ = writeln!(stderr, "Warning wiping sources: {e}");
+                        }
                     }
                 }
             }
@@ -1302,7 +1319,7 @@ where
                 );
                 let _ = writeln!(stdout, "  {}", phrase.as_str());
             }
-            0
+            i32::from(wipe_refused)
         }
 
         Commands::Decrypt {
@@ -1724,6 +1741,15 @@ where
             if let Err(err) = discover_split_parts(&vault) {
                 let _ = writeln!(stderr, "Error re-keying: {err}");
                 return exit_code_for_storage_error(&err);
+            }
+            if let Some(path) = new_keyfile
+                .as_deref()
+                .or_else(|| keyfile.as_deref().filter(|_| !clear_keyfile))
+            {
+                if let Err(err) = rpm_storage::workflow::check_rekey_keyfile(&vault, path) {
+                    let _ = writeln!(stderr, "Error: {err}");
+                    return 1;
+                }
             }
             let old_kf = match load_keyfile(keyfile.as_deref()) {
                 Ok(k) => k,

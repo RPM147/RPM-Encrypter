@@ -150,14 +150,14 @@ pub fn extract_entry_to_memory_v5_with_stealth_kdf_and_threads(
 }
 
 #[allow(clippy::too_many_arguments)]
-pub fn extract_entry_to_memory_v5_with_options(
+pub fn extract_entry_to_memory_v5_with_options<'a>(
     vault_path: &Path,
     auth: Auth<'_>,
     target_path: &str,
     max_bytes: usize,
     stealth_kdf: &rpm_core::KdfParams,
     threads: usize,
-    allow_expensive_kdf: bool,
+    allow_expensive_kdf: impl Into<rpm_core::header::KdfPolicy<'a>>,
     progress: Arc<dyn Fn(u64, u64) + Send + Sync>,
     cancel: Arc<AtomicBool>,
 ) -> Result<Zeroizing<Vec<u8>>, StorageError> {

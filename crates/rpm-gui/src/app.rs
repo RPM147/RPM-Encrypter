@@ -515,7 +515,12 @@ impl RpmApp {
         self.maybe_start_next_queued_job(ctx);
     }
 
-    fn launch_expensive_kdf_retry(&mut self, ctx: &egui::Context, retry: ExpensiveKdfRetry) {
+    fn launch_expensive_kdf_retry(
+        &mut self,
+        ctx: &egui::Context,
+        retry: ExpensiveKdfRetry,
+        approvals: crate::state::KdfApprovals,
+    ) {
         let s = self.state.strings();
         let threads = usize::from(self.state.config.pipeline_threads);
         let lang = self.state.config.language;
@@ -543,7 +548,7 @@ impl RpmApp {
                     keyfile_hash,
                     output_dir,
                     threads,
-                    true,
+                    approvals,
                     lang,
                 );
             }
@@ -570,7 +575,7 @@ impl RpmApp {
                     selected_paths,
                     output_dir,
                     threads,
-                    true,
+                    approvals,
                     lang,
                 );
             }
@@ -592,7 +597,7 @@ impl RpmApp {
                     secret,
                     keyfile,
                     threads,
-                    true,
+                    approvals,
                     lang,
                 );
             }
@@ -620,7 +625,7 @@ impl RpmApp {
                     },
                     entry_path,
                     threads,
-                    true,
+                    approvals,
                     lang,
                 );
             }
@@ -655,7 +660,7 @@ impl RpmApp {
                         keyfile: keyfile_b,
                     },
                     threads,
-                    true,
+                    approvals,
                     lang,
                 );
             }
@@ -680,7 +685,7 @@ impl RpmApp {
                     old_keyfile,
                     new_keyfile,
                     new_kdf,
-                    true,
+                    approvals,
                     lang,
                 );
             }
@@ -1191,6 +1196,7 @@ impl RpmApp {
                     ui.set_max_width(460.0);
                     ui.label(s.modal_expensive_kdf_body);
                     ui.add_space(6.0);
+                    ui.label(prompt.target());
                     ui.strong(params_line);
                     if is_padded {
                         ui.add_space(6.0);
@@ -1221,8 +1227,11 @@ impl RpmApp {
             let msg = self.state.strings().status_cancelled;
             self.state.set_status(msg, false);
         } else if proceed_expensive_kdf {
-            if let Some(prompt) = self.state.expensive_kdf_prompt.take() {
-                self.launch_expensive_kdf_retry(ctx, prompt.retry);
+            if let Some(mut prompt) = self.state.expensive_kdf_prompt.take() {
+                for consent in prompt.approvals.iter_mut() {
+                    consent.confirm()
+                }
+                self.launch_expensive_kdf_retry(ctx, prompt.retry, prompt.approvals);
             }
         }
 
@@ -3253,6 +3262,7 @@ mod preview_tests {
                 job_id: scope.job_id,
                 update: Box::new(WorkerUpdate::ExpensiveKdfRequired(
                     crate::state::ExpensiveKdfPrompt {
+                        approvals: Default::default(),
                         memory_kib: 2 * 1024 * 1024,
                         iterations: 32,
                         parallelism: 4,

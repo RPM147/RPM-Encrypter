@@ -561,8 +561,35 @@ impl std::fmt::Debug for ExpensiveKdfRetry {
     }
 }
 
+pub(crate) type KdfApprovals = Box<[rpm_core::header::KdfConsent; 2]>;
+
+impl ExpensiveKdfPrompt {
+    pub fn target(&self) -> String {
+        match &self.retry {
+            ExpensiveKdfRetry::Decrypt { vaults, .. } => vaults
+                .first()
+                .map(|v| v.display().to_string())
+                .unwrap_or_default(),
+            ExpensiveKdfRetry::Diff {
+                vault_a, vault_b, ..
+            } => {
+                if self.approvals[1].pending() {
+                    format!("B · {}", vault_b.display())
+                } else {
+                    format!("A · {}", vault_a.display())
+                }
+            }
+            ExpensiveKdfRetry::Inspect { vault, .. }
+            | ExpensiveKdfRetry::Preview { vault, .. }
+            | ExpensiveKdfRetry::SelectiveExtract { vault, .. }
+            | ExpensiveKdfRetry::Rekey { vault, .. } => vault.display().to_string(),
+        }
+    }
+}
+
 #[derive(Debug)]
 pub struct ExpensiveKdfPrompt {
+    pub(crate) approvals: KdfApprovals,
     pub memory_kib: u32,
     pub iterations: u32,
     pub parallelism: u32,

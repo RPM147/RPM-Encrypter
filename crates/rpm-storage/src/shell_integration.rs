@@ -9,6 +9,7 @@ use std::path::{Path, PathBuf};
 
 use crate::error::StorageError;
 
+const PREVIOUS: &str = "RPMEncrypter.PreviousAssociation";
 pub const VAULT_PROG_ID: &str = "RPMEncrypter.Vault";
 pub const VAULT_EXT_KEY: &str = r"Software\Classes\.vault";
 pub const PROG_ID_KEY: &str = r"Software\Classes\RPMEncrypter.Vault";
@@ -27,7 +28,7 @@ pub struct ShellIntegrationStatus {
 pub trait RegistryBackend {
     fn get_value(&self, subkey: &str, name: &str) -> Option<String>;
     fn set_value(&mut self, subkey: &str, name: &str, value: &str) -> Result<(), StorageError>;
-    fn delete_tree(&mut self, subkey: &str) -> Result<(), StorageError>;
+    fn remove_values(&mut self, subkey: &str, names: &[&str]) -> Result<(), StorageError>;
     fn notify_shell(&self);
 }
 
@@ -50,10 +51,16 @@ impl RegistryBackend for MemoryRegistryBackend {
         Ok(())
     }
 
-    fn delete_tree(&mut self, subkey: &str) -> Result<(), StorageError> {
-        let prefix = format!("{subkey}\\");
-        self.keys
-            .retain(|k, _| k != subkey && !k.starts_with(&prefix));
+    fn remove_values(&mut self, subkey: &str, names: &[&str]) -> Result<(), StorageError> {
+        if let Some(values) = self.keys.get_mut(subkey) {
+            for name in names {
+                values.remove(*name);
+            }
+            let prefix = format!("{subkey}\\");
+            if values.is_empty() && !self.keys.keys().any(|k| k.starts_with(&prefix)) {
+                self.keys.remove(subkey);
+            }
+        }
         Ok(())
     }
 
@@ -89,16 +96,35 @@ impl RegistryBackend for WinRegBackend {
         Ok(())
     }
 
-    fn delete_tree(&mut self, subkey: &str) -> Result<(), StorageError> {
-        use winreg::enums::HKEY_CURRENT_USER;
-        use winreg::RegKey;
-
+    fn remove_values(&mut self, subkey: &str, names: &[&str]) -> Result<(), StorageError> {
+        use std::io::ErrorKind::NotFound;
+        use winreg::{
+            enums::{HKEY_CURRENT_USER, KEY_READ, KEY_SET_VALUE},
+            RegKey,
+        };
         let hkcu = RegKey::predef(HKEY_CURRENT_USER);
-        match hkcu.delete_subkey_all(subkey) {
-            Ok(()) => Ok(()),
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
-            Err(e) => Err(StorageError::ShellIntegration(e.to_string())),
+        let key = match hkcu.open_subkey_with_flags(subkey, KEY_READ | KEY_SET_VALUE) {
+            Ok(k) => k,
+            Err(e) if e.kind() == NotFound => return Ok(()),
+            Err(e) => return Err(e.into()),
+        };
+        for name in names {
+            if let Err(e) = key.delete_value(name) {
+                if e.kind() != NotFound {
+                    return Err(e.into());
+                }
+            }
         }
+        let info = key.query_info()?;
+        if info.values == 0 && info.sub_keys == 0 {
+            drop(key);
+            if let Err(e) = hkcu.delete_subkey(subkey) {
+                if e.kind() != NotFound {
+                    return Err(e.into());
+                }
+            }
+        }
+        Ok(())
     }
 
     fn notify_shell(&self) {
@@ -171,7 +197,15 @@ pub fn install_with_backend(
 ) -> Result<ShellIntegrationStatus, StorageError> {
     let icon_str = icon_path.map(|p| p.display().to_string());
 
-    backend.set_value(VAULT_EXT_KEY, "", VAULT_PROG_ID)?;
+    let current = backend.get_value(VAULT_EXT_KEY, "");
+    if current.as_deref() != Some(VAULT_PROG_ID) {
+        if let Some(previous) = current {
+            backend.set_value(PROG_ID_KEY, PREVIOUS, &previous)?;
+        } else if backend.get_value(PROG_ID_KEY, PREVIOUS).is_some() {
+            backend.remove_values(PROG_ID_KEY, &[PREVIOUS])?;
+        }
+        backend.set_value(VAULT_EXT_KEY, "", VAULT_PROG_ID)?;
+    }
     backend.set_value(PROG_ID_KEY, "", "RPM Encrypter Vault")?;
     if let Some(ico) = icon_str.as_deref() {
         backend.set_value(
@@ -213,11 +247,22 @@ pub fn uninstall_with_backend(
     backend: &mut dyn RegistryBackend,
 ) -> Result<ShellIntegrationStatus, StorageError> {
     if backend.get_value(VAULT_EXT_KEY, "").as_deref() == Some(VAULT_PROG_ID) {
-        backend.delete_tree(VAULT_EXT_KEY)?;
+        if let Some(previous) = backend.get_value(PROG_ID_KEY, PREVIOUS) {
+            backend.set_value(VAULT_EXT_KEY, "", &previous)?;
+        } else {
+            // Legacy installs did not save a previous association.
+            backend.remove_values(VAULT_EXT_KEY, &[""])?;
+        }
     }
-    backend.delete_tree(PROG_ID_KEY)?;
-    backend.delete_tree(FILE_MENU_KEY)?;
-    backend.delete_tree(DIR_MENU_KEY)?;
+    for menu in [FILE_MENU_KEY, DIR_MENU_KEY] {
+        backend.remove_values(&format!(r"{menu}\command"), &[""])?;
+        backend.remove_values(menu, &["", "MultiSelectModel", "Icon"])?;
+    }
+    for suffix in [r"shell\open\command", r"shell\open", "DefaultIcon"] {
+        backend.remove_values(&format!(r"{PROG_ID_KEY}\{suffix}"), &[""])?;
+    }
+    backend.remove_values(&format!(r"{PROG_ID_KEY}\shell"), &[])?;
+    backend.remove_values(PROG_ID_KEY, &["", PREVIOUS])?;
     backend.notify_shell();
     Ok(get_status_with_backend(backend))
 }
@@ -309,4 +354,30 @@ mod tests {
             Some("Single")
         );
     }
+}
+
+#[test]
+fn remove_only_owned_values_and_restore_default() {
+    let mut reg = MemoryRegistryBackend::default();
+    let foreign = format!(r"{VAULT_EXT_KEY}\OpenWithProgids");
+    reg.set_value(&foreign, "Other.Vault", "").unwrap();
+    reg.set_value(FILE_MENU_KEY, "foreign", "keep").unwrap();
+    reg.set_value(VAULT_EXT_KEY, "", "Other.Vault").unwrap();
+    let original = reg.keys.clone();
+    for _ in 0..2 {
+        install_with_backend(&mut reg, "rpm", Some(Path::new("icon"))).unwrap();
+    }
+    for _ in 0..2 {
+        uninstall_with_backend(&mut reg).unwrap();
+    }
+    assert_eq!(reg.keys, original);
+    install_with_backend(&mut reg, "rpm", None).unwrap();
+    reg.set_value(VAULT_EXT_KEY, "", "UserChoice").unwrap();
+    uninstall_with_backend(&mut reg).unwrap();
+    assert_eq!(reg.keys[VAULT_EXT_KEY][""], "UserChoice");
+    let mut legacy = MemoryRegistryBackend::default();
+    legacy.set_value(VAULT_EXT_KEY, "", VAULT_PROG_ID).unwrap();
+    legacy.set_value(&foreign, "Other.Vault", "").unwrap();
+    uninstall_with_backend(&mut legacy).unwrap();
+    assert!(legacy.keys.contains_key(&foreign));
 }

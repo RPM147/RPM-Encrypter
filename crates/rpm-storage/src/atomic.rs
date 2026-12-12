@@ -42,6 +42,43 @@ pub(crate) fn sync_parent_dir(parent: &Path) {
     }
 }
 
+#[cfg(unix)]
+pub(crate) fn create_private_stage(path: &Path) -> io::Result<()> {
+    use std::os::unix::fs::DirBuilderExt;
+    fs::DirBuilder::new().mode(0o700).create(path)
+}
+
+#[cfg(windows)]
+pub(crate) fn create_private_stage(path: &Path) -> io::Result<()> {
+    use std::os::windows::ffi::OsStrExt;
+    use windows_sys::Win32::{
+        Security::SECURITY_ATTRIBUTES, Storage::FileSystem::CreateDirectoryW,
+    };
+    let mut wide: Vec<u16> = long_fs_path(path).as_os_str().encode_wide().collect();
+    if wide.contains(&0) {
+        return Err(io::ErrorKind::InvalidInput.into());
+    }
+    wide.push(0);
+    with_user_descriptor("OICI", |descriptor| {
+        let attrs = SECURITY_ATTRIBUTES {
+            nLength: std::mem::size_of::<SECURITY_ATTRIBUTES>() as u32,
+            lpSecurityDescriptor: descriptor,
+            bInheritHandle: 0,
+        };
+        // SAFETY: the NUL-terminated path and security descriptor both outlive
+        // this synchronous call. The protected ACE propagates to files and subdirs.
+        if unsafe { CreateDirectoryW(wide.as_ptr(), &attrs) } == 0 {
+            return Err(io::Error::last_os_error());
+        }
+        Ok(())
+    })
+}
+
+#[cfg(not(any(unix, windows)))]
+pub(crate) fn create_private_stage(path: &Path) -> io::Result<()> {
+    fs::create_dir(path)
+}
+
 /// Restrict an open Windows file handle's DACL to the current user only (`D:P(A;;FA;;;<SID>)`),
 /// preventing other local accounts from reading sensitive recovery outputs (Windows analog of
 /// Unix `0o600`). Gracefully ignores non-ACL filesystems (e.g. FAT32/exFAT).
@@ -50,19 +87,61 @@ fn restrict_handle_to_current_user(file: &File) -> io::Result<()> {
     use std::os::windows::io::AsRawHandle;
     use std::ptr;
     use windows_sys::Win32::Foundation::{
-        CloseHandle, LocalFree, ERROR_INVALID_FUNCTION, ERROR_NOT_SUPPORTED, ERROR_SUCCESS, HANDLE,
-        HLOCAL,
+        ERROR_INVALID_FUNCTION, ERROR_NOT_SUPPORTED, ERROR_SUCCESS, HANDLE,
     };
+    use windows_sys::Win32::Security::Authorization::{SetSecurityInfo, SE_FILE_OBJECT};
+    use windows_sys::Win32::Security::{
+        GetSecurityDescriptorDacl, ACL, DACL_SECURITY_INFORMATION,
+        PROTECTED_DACL_SECURITY_INFORMATION,
+    };
+    with_user_descriptor("", |sd| {
+        let mut dacl_present = 0i32;
+        let mut dacl: *mut ACL = ptr::null_mut();
+        let mut dacl_defaulted = 0i32;
+        let ok = unsafe {
+            GetSecurityDescriptorDacl(sd, &mut dacl_present, &mut dacl, &mut dacl_defaulted)
+        };
+        if ok == 0 || dacl_present == 0 || dacl.is_null() {
+            return Err(io::Error::last_os_error());
+        }
+
+        let status = unsafe {
+            SetSecurityInfo(
+                file.as_raw_handle() as HANDLE,
+                SE_FILE_OBJECT,
+                DACL_SECURITY_INFORMATION | PROTECTED_DACL_SECURITY_INFORMATION,
+                ptr::null_mut(),
+                ptr::null_mut(),
+                dacl,
+                ptr::null_mut(),
+            )
+        };
+        if status == ERROR_SUCCESS
+            || status == ERROR_INVALID_FUNCTION
+            || status == ERROR_NOT_SUPPORTED
+        {
+            Ok(())
+        } else {
+            Err(io::Error::from_raw_os_error(status as i32))
+        }
+    })
+}
+
+#[cfg(windows)]
+fn with_user_descriptor(
+    flags: &str,
+    apply: impl FnOnce(windows_sys::Win32::Security::PSECURITY_DESCRIPTOR) -> io::Result<()>,
+) -> io::Result<()> {
+    use std::ptr;
+    use windows_sys::Win32::Foundation::{CloseHandle, LocalFree, HANDLE, HLOCAL};
     use windows_sys::Win32::Security::Authorization::{
         ConvertSidToStringSidW, ConvertStringSecurityDescriptorToSecurityDescriptorW,
-        SetSecurityInfo, SDDL_REVISION_1, SE_FILE_OBJECT,
+        SDDL_REVISION_1,
     };
     use windows_sys::Win32::Security::{
-        GetSecurityDescriptorDacl, GetTokenInformation, TokenUser, ACL, DACL_SECURITY_INFORMATION,
-        PROTECTED_DACL_SECURITY_INFORMATION, PSECURITY_DESCRIPTOR, TOKEN_QUERY, TOKEN_USER,
+        GetTokenInformation, TokenUser, PSECURITY_DESCRIPTOR, TOKEN_QUERY, TOKEN_USER,
     };
     use windows_sys::Win32::System::Threading::{GetCurrentProcess, OpenProcessToken};
-
     struct HandleGuard(HANDLE);
     impl Drop for HandleGuard {
         fn drop(&mut self) {
@@ -130,7 +209,7 @@ fn restrict_handle_to_current_user(file: &File) -> io::Result<()> {
     let sid_slice = unsafe { std::slice::from_raw_parts(sid_str_ptr, sid_len) };
     let sid_string = String::from_utf16_lossy(sid_slice);
 
-    let sddl = format!("D:P(A;;FA;;;{sid_string})\0");
+    let sddl = format!("D:P(A;{flags};FA;;;{sid_string})\0");
     let sddl_w: Vec<u16> = sddl.encode_utf16().collect();
 
     let mut sd: PSECURITY_DESCRIPTOR = ptr::null_mut();
@@ -147,32 +226,7 @@ fn restrict_handle_to_current_user(file: &File) -> io::Result<()> {
     }
     let _sd_guard = LocalMemGuard(sd);
 
-    let mut dacl_present = 0i32;
-    let mut dacl: *mut ACL = ptr::null_mut();
-    let mut dacl_defaulted = 0i32;
-    let ok =
-        unsafe { GetSecurityDescriptorDacl(sd, &mut dacl_present, &mut dacl, &mut dacl_defaulted) };
-    if ok == 0 || dacl_present == 0 || dacl.is_null() {
-        return Err(io::Error::last_os_error());
-    }
-
-    let status = unsafe {
-        SetSecurityInfo(
-            file.as_raw_handle() as HANDLE,
-            SE_FILE_OBJECT,
-            DACL_SECURITY_INFORMATION | PROTECTED_DACL_SECURITY_INFORMATION,
-            ptr::null_mut(),
-            ptr::null_mut(),
-            dacl,
-            ptr::null_mut(),
-        )
-    };
-    if status == ERROR_SUCCESS || status == ERROR_INVALID_FUNCTION || status == ERROR_NOT_SUPPORTED
-    {
-        Ok(())
-    } else {
-        Err(io::Error::from_raw_os_error(status as i32))
-    }
+    apply(sd)
 }
 
 /// Atomically rename `src` to `dst` without overwriting an existing destination.
@@ -208,14 +262,6 @@ fn rename_noreplace_unix_fallback(src: &Path, dst: &Path) -> io::Result<()> {
                 return Ok(());
             }
             Err(e) if e.kind() == io::ErrorKind::AlreadyExists => return Err(e),
-            Err(e)
-                if matches!(
-                    e.raw_os_error(),
-                    Some(libc::EPERM | libc::EOPNOTSUPP | libc::ENOSYS)
-                ) =>
-            {
-                // Filesystem without hard links (e.g. FAT32/exFAT): fall through to check + rename.
-            }
             Err(e) => return Err(e),
         }
     }
@@ -317,7 +363,7 @@ pub(crate) fn atomic_write_tracked<F>(
 where
     F: FnOnce(&mut BufWriter<File>) -> Result<(), StorageError>,
 {
-    atomic_write_impl(target, exclusion, false, false, write_fn)
+    atomic_write_impl(target, exclusion, false, true, write_fn)
 }
 
 fn atomic_write_impl<F>(
@@ -489,15 +535,6 @@ mod tests {
     #[cfg(windows)]
     #[test]
     fn atomic_write_private_applies_owner_only_protected_dacl_on_windows() {
-        use std::os::windows::ffi::OsStrExt;
-        use std::ptr;
-        use windows_sys::Win32::Foundation::{LocalFree, ERROR_SUCCESS, HLOCAL};
-        use windows_sys::Win32::Security::Authorization::{GetNamedSecurityInfoW, SE_FILE_OBJECT};
-        use windows_sys::Win32::Security::{
-            AclSizeInformation, GetAclInformation, ACL, ACL_SIZE_INFORMATION,
-            DACL_SECURITY_INFORMATION, PSECURITY_DESCRIPTOR,
-        };
-
         let dir = tempfile::tempdir().unwrap();
         let target = dir.path().join("owner_only.txt");
         atomic_write_private_new(&target, |w| {
@@ -507,6 +544,28 @@ mod tests {
         .unwrap();
         // Current user can read and delete the file normally.
         assert_eq!(fs::read(&target).unwrap(), b"top-secret-recovery");
+
+        assert_private_acl(&target);
+        let stage = dir.path().join(".rpm_unpack_test.part");
+        super::create_private_stage(&stage).unwrap();
+        assert_private_acl(&stage);
+        let nested = stage.join("nested");
+        fs::create_dir(&nested).unwrap();
+        let file = nested.join("data");
+        fs::write(&file, b"test").unwrap();
+        assert_private_acl(&nested);
+        assert_private_acl(&file);
+    }
+    #[cfg(windows)]
+    fn assert_private_acl(target: &std::path::Path) {
+        use std::os::windows::ffi::OsStrExt;
+        use std::ptr;
+        use windows_sys::Win32::Foundation::{LocalFree, ERROR_SUCCESS, HLOCAL};
+        use windows_sys::Win32::Security::Authorization::{GetNamedSecurityInfoW, SE_FILE_OBJECT};
+        use windows_sys::Win32::Security::{
+            AclSizeInformation, GetAclInformation, ACL, ACL_SIZE_INFORMATION,
+            DACL_SECURITY_INFORMATION, PSECURITY_DESCRIPTOR,
+        };
 
         let mut wide: Vec<u16> = target.as_os_str().encode_wide().collect();
         wide.push(0);

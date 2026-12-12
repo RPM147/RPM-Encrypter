@@ -692,17 +692,8 @@ fn encrypt_hidden_inner<R1: Read, R2: Read, W: Write>(
         )));
     }
 
-    let hidden_meta_json = Zeroizing::new(
-        serde_json::to_vec(hidden_metadata)
-            .map_err(|e| CryptoError::InvalidFormat(e.to_string()))?,
-    );
+    let hidden_meta_json = crate::header::metadata_json(hidden_metadata)?;
     let hidden_meta_ct_len = (hidden_meta_json.len() + AES_TAG_SIZE) as u64;
-    if hidden_meta_ct_len > MAX_HEADER_SIZE as u64 {
-        return Err(CryptoError::InvalidFormat(
-            "hidden metadata exceeds maximum header size".into(),
-        ));
-    }
-
     let available_after_outer = hidden_end_limit - outer_end;
     let pre_pad = choose_hidden_pre_pad(
         available_after_outer,
@@ -775,7 +766,7 @@ fn encrypt_hidden_inner<R1: Read, R2: Read, W: Write>(
     let mini_plain = encode_mini_header(
         hidden_flags,
         opts.chunk_size,
-        enc_hidden_meta.len() as u32,
+        crate::header::metadata_len(enc_hidden_meta.len())?,
         hidden_data_offset,
         hidden_data_len,
         &hidden_dek,
@@ -1029,12 +1020,12 @@ pub fn unlock_seekable_with_kdf_threads_and_cancel<R: Read + Seek>(
 
 /// Transparently unlock a standard, padded, hidden, Stealth, or Reed-Solomon vault with
 /// explicit policy control over expensive header KDF parameters (`allow_expensive_kdf`).
-pub fn unlock_seekable_with_options<R: Read + Seek>(
+pub fn unlock_seekable_with_options<'a, R: Read + Seek>(
     reader: &mut R,
     auth: Auth<'_>,
     stealth_kdf: &KdfParams,
     threads: usize,
-    allow_expensive_kdf: bool,
+    allow_expensive_kdf: impl Into<crate::header::KdfPolicy<'a>>,
     cancel: Option<&AtomicBool>,
 ) -> Result<UnlockedVault, CryptoError> {
     if crate::vault::is_cancelled(cancel) {
@@ -1080,12 +1071,12 @@ pub fn unlock_seekable_with_options<R: Read + Seek>(
     }
 }
 
-fn unlock_inner<R: Read + Seek>(
+fn unlock_inner<'a, R: Read + Seek>(
     reader: &mut R,
     auth: Auth<'_>,
     stealth_kdf: &KdfParams,
     rs: bool,
-    allow_expensive_kdf: bool,
+    allow_expensive_kdf: impl Into<crate::header::KdfPolicy<'a>>,
     cancel: Option<&AtomicBool>,
 ) -> Result<UnlockedVault, CryptoError> {
     if crate::vault::is_cancelled(cancel) {
@@ -1124,11 +1115,6 @@ fn unlock_inner<R: Read + Seek>(
 
     if crate::vault::is_cancelled(cancel) {
         return Err(CryptoError::Cancelled);
-    }
-    if matches!(auth, Auth::Password { .. }) {
-        header
-            .kdf_params()
-            .check_unconfirmed_limits(header.container_size.is_some(), allow_expensive_kdf)?;
     }
     let outer_err = match unlock_dek_with_policy(&header, auth, allow_expensive_kdf) {
         Ok(dek) => {
@@ -1217,12 +1203,12 @@ pub fn inspect_header_seekable_with_kdf_threads_and_cancel<R: Read + Seek>(
     inspect_header_seekable_with_options(reader, auth, stealth_kdf, threads, false, cancel)
 }
 
-pub fn inspect_header_seekable_with_options<R: Read + Seek>(
+pub fn inspect_header_seekable_with_options<'a, R: Read + Seek>(
     reader: &mut R,
     auth: Auth<'_>,
     stealth_kdf: &KdfParams,
     threads: usize,
-    allow_expensive_kdf: bool,
+    allow_expensive_kdf: impl Into<crate::header::KdfPolicy<'a>>,
     cancel: Option<&AtomicBool>,
 ) -> Result<VaultInfo, CryptoError> {
     Ok(unlock_seekable_with_options(

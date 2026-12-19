@@ -1,5 +1,5 @@
 //! Compare authenticated file manifests in memory, from A to B.
-use std::collections::BTreeMap;
+use std::cmp::Ordering;
 
 use crate::{CryptoError, FileManifestEntry, VaultMetadata};
 use serde::Serialize;
@@ -18,14 +18,19 @@ pub struct VaultDiff {
     pub unchanged: Vec<FileManifestEntry>,
 }
 
-fn index(metadata: &VaultMetadata) -> Result<BTreeMap<&str, &FileManifestEntry>, CryptoError> {
-    let mut entries = BTreeMap::new();
-    for entry in &metadata.files {
-        if entries.insert(entry.path.as_str(), entry).is_some() {
-            return Err(CryptoError::InvalidFormat(format!(
-                "duplicate manifest path: {}",
-                entry.path
-            )));
+fn index(metadata: &VaultMetadata) -> Result<Vec<&FileManifestEntry>, CryptoError> {
+    let mut entries: Vec<_> = metadata.files.iter().collect();
+    entries.sort_unstable_by(|a, b| a.path.cmp(&b.path));
+    if entries.windows(2).any(|w| w[0].path == w[1].path) {
+        // Retain the original first-duplicate diagnostic even for multiple collisions.
+        let mut seen = std::collections::HashSet::new();
+        for entry in &metadata.files {
+            if !seen.insert(&entry.path) {
+                return Err(CryptoError::InvalidFormat(format!(
+                    "duplicate manifest path: {}",
+                    entry.path
+                )));
+            }
         }
     }
     Ok(entries)
@@ -33,10 +38,19 @@ fn index(metadata: &VaultMetadata) -> Result<BTreeMap<&str, &FileManifestEntry>,
 
 /// Match exact archive paths. Each category is ordered lexicographically by path.
 pub fn diff_metadata(a: &VaultMetadata, b: &VaultMetadata) -> Result<VaultDiff, CryptoError> {
-    let mut remaining = index(b)?;
+    let mut right = index(b)?.into_iter().peekable();
     let mut diff = VaultDiff::default();
-    for (path, before) in index(a)? {
-        match remaining.remove(path) {
+    for before in index(a)? {
+        while let Some(&after) = right.peek() {
+            match after.path.cmp(&before.path) {
+                Ordering::Less => {
+                    diff.added.push(after.clone());
+                    right.next();
+                }
+                _ => break,
+            }
+        }
+        match right.next_if(|after| after.path == before.path) {
             None => diff.removed.push(before.clone()),
             Some(after) if before == after => diff.unchanged.push(after.clone()),
             Some(after) => diff.changed.push(ChangedEntry {
@@ -45,7 +59,7 @@ pub fn diff_metadata(a: &VaultMetadata, b: &VaultMetadata) -> Result<VaultDiff, 
             }),
         }
     }
-    diff.added.extend(remaining.into_values().cloned());
+    diff.added.extend(right.cloned());
     Ok(diff)
 }
 

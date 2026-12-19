@@ -14,7 +14,7 @@ use zeroize::Zeroizing;
 use crate::constants::*;
 use crate::header::encrypt_metadata;
 use crate::hidden::{try_unlock_hidden, HiddenContainer, UnlockedVault};
-use crate::kdf::{derive_stealth_frame_mask, derive_stealth_kek, derive_stealth_recovery_kek};
+use crate::kdf::{derive_stealth_kek, derive_stealth_recovery_kek};
 use crate::{Auth, CryptoError, EncryptOptions, KdfParams, SecretKey, VaultInfo, VaultMetadata};
 
 const SLOT_SIZE: usize = AES_NONCE_SIZE + 80 + AES_TAG_SIZE;
@@ -32,7 +32,13 @@ pub(crate) fn map_eof(err: io::Error) -> CryptoError {
 }
 
 pub(crate) fn id_string(bytes: &[u8]) -> String {
-    bytes.iter().map(|b| format!("{b:02x}")).collect()
+    const HEX: &[u8] = b"0123456789abcdef";
+    let mut out = String::with_capacity(bytes.len() * 2);
+    for &b in bytes {
+        out.push(HEX[(b >> 4) as usize] as char);
+        out.push(HEX[(b & 15) as usize] as char);
+    }
+    out
 }
 
 fn context(salt: &[u8; 32], id: &[u8], chunk: u32, flags: u8, size: u64) -> [u8; 32] {
@@ -45,21 +51,6 @@ fn context(salt: &[u8; 32], id: &[u8], chunk: u32, flags: u8, size: u64) -> [u8;
         .chain_update(size.to_be_bytes())
         .finalize()
         .into()
-}
-
-pub(crate) fn mask_frame(
-    frame: &mut [u8; 5],
-    dek: &SecretKey,
-    ctx: &[u8; 32],
-    idx: u32,
-) -> Result<(), CryptoError> {
-    for (byte, mask) in frame
-        .iter_mut()
-        .zip(derive_stealth_frame_mask(dek, ctx, idx)?)
-    {
-        *byte ^= mask;
-    }
-    Ok(())
 }
 
 fn write_slot(

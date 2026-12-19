@@ -313,12 +313,7 @@ fn encode_linear_block_in_place(block: &mut [u8]) {
     debug_assert_eq!(block.len(), RS_BLOCK_WIRE_SIZE);
     let mut linear = [0u8; DATA * LANES];
     linear.copy_from_slice(&block[..DATA * LANES]);
-    for lane in 0..LANES {
-        let src = &linear[lane * DATA..(lane + 1) * DATA];
-        for (row, &byte) in src.iter().enumerate() {
-            block[row * LANES + lane] = byte;
-        }
-    }
+    transpose::<DATA, LANES>(&linear, block, DATA);
     encode_block_slice(block);
 }
 
@@ -331,88 +326,169 @@ fn linearize_decoded_block_in_place(block: &mut [u8], len: usize) {
     }
     let mut linear = [0u8; DATA * LANES];
     let needed_lanes = (4 + len).div_ceil(DATA);
-    for (row, wire_row) in block[..DATA * LANES]
-        .as_chunks::<LANES>()
-        .0
-        .iter()
-        .enumerate()
-    {
-        for (lane, &byte) in wire_row[..needed_lanes].iter().enumerate() {
-            linear[lane * DATA + row] = byte;
-        }
-    }
+    transpose::<LANES, DATA>(block, &mut linear, needed_lanes.next_multiple_of(8));
     block[..len].copy_from_slice(&linear[4..4 + len]);
 }
 
-/// Row-interleaved 64-lane systematic RS(255,239) encoder operating directly on
-/// one `RS_BLOCK_WIRE_SIZE` wire block. Produces bit-identical parity to per-lane
-/// [`encode_codeword`] while keeping all 64 lanes contiguous and branchless.
-fn encode_block_slice(block: &mut [u8]) {
-    debug_assert_eq!(block.len(), RS_BLOCK_WIRE_SIZE);
-    let mut parity = [[0u8; LANES]; NSYM];
-    let mut lead = [0u8; LANES];
-
-    for r in 0..DATA {
-        let row = &block[r * LANES..(r + 1) * LANES];
-        for l in 0..LANES {
-            lead[l] = row[l] ^ parity[0][l];
-        }
-        for i in 0..NSYM - 1 {
-            let tbl = &GEN_MUL[i];
-            let (left, right) = parity.split_at_mut(i + 1);
-            let dst = &mut left[i];
-            let src = &right[0];
-            for l in 0..LANES {
-                dst[l] = src[l] ^ tbl[lead[l] as usize];
+// Transpose in tiles so each group of eight source rows stays hot.
+fn transpose<const SRC: usize, const DST: usize>(src: &[u8], dst: &mut [u8], cols: usize) {
+    let full_rows = DST / 8 * 8;
+    let full_cols = cols / 8 * 8;
+    for i in (0..full_rows).step_by(8) {
+        for j in (0..full_cols).step_by(8) {
+            // Load and store one contiguous word per row. Swap 1-, 2-, then
+            // 4-byte groups; little-endian conversions fix the lane order.
+            let mut tile: [u64; 8] = std::array::from_fn(|r| {
+                let at = (i + r) * SRC + j;
+                u64::from_le_bytes(src[at..at + 8].try_into().unwrap())
+            });
+            tile = butterfly::<8>(tile);
+            for (c, word) in tile.iter().enumerate() {
+                let at = (j + c) * DST + i;
+                dst[at..at + 8].copy_from_slice(&word.to_le_bytes());
             }
         }
-        let tbl = &GEN_MUL[NSYM - 1];
-        for l in 0..LANES {
-            parity[NSYM - 1][l] = tbl[lead[l] as usize];
-        }
     }
-
-    for (i, p_row) in parity.iter().enumerate() {
-        let off = (DATA + i) * LANES;
-        block[off..off + LANES].copy_from_slice(p_row);
+    // RS(255,239) leaves seven columns or rows outside complete tiles.
+    for y in 0..DST {
+        let start = if y < full_rows { full_cols } else { 0 };
+        for x in start..cols {
+            dst[x * DST + y] = src[y * SRC + x];
+        }
     }
 }
 
-/// Row-interleaved 64-lane syndrome evaluation + selective lane correction on
-/// one `RS_BLOCK_WIRE_SIZE` wire block. Zero-error blocks avoid all strided
-/// de-interleaving and Berlekamp-Massey work.
-fn decode_block_words(block: &mut [u8]) -> io::Result<u64> {
-    debug_assert_eq!(block.len(), RS_BLOCK_WIRE_SIZE);
-    let mut syn = [[0u8; LANES]; NSYM];
+type Planes = [u64; 8];
 
-    // Root 0 is GF.0[0] == 1, so syndrome 0 is pure row-wise XOR across all 64 lanes.
-    for r in 0..WORD {
-        let row = &block[r * LANES..(r + 1) * LANES];
-        for l in 0..LANES {
-            syn[0][l] ^= row[l];
-        }
+// Swap the word-index bits with the bit index within each byte. The resulting
+// lane permutation is immaterial as long as every row uses the same involution.
+#[inline(always)]
+fn butterfly<const WIDTH: usize>(mut p: Planes) -> Planes {
+    // Constant shifts and masks for all three stages (bits or whole bytes).
+    macro_rules! stage {
+        ($step:literal) => {{
+            let shift = $step * WIDTH;
+            let mask = u64::MAX / ((1u64 << shift) + 1);
+            for i in 0..8 {
+                if i & $step == 0 {
+                    let t = ((p[i] >> shift) ^ p[i + $step]) & mask;
+                    p[i] ^= t << shift;
+                    p[i + $step] ^= t;
+                }
+            }
+        }};
     }
-    for i in 1..NSYM {
-        let tbl = &ROOT_MUL[i];
-        let s_row = &mut syn[i];
-        for r in 0..WORD {
-            let row = &block[r * LANES..(r + 1) * LANES];
-            for l in 0..LANES {
-                s_row[l] = tbl[s_row[l] as usize] ^ row[l];
+    stage!(1);
+    stage!(2);
+    stage!(4);
+    p
+}
+#[inline(always)]
+fn slice_row(row: &[u8; LANES]) -> Planes {
+    butterfly::<1>(
+        row.as_chunks::<8>()
+            .0
+            .try_into()
+            .map(|words: [[u8; 8]; 8]| words.map(u64::from_le_bytes))
+            .unwrap(),
+    )
+}
+fn unslice(p: Planes) -> [u8; LANES] {
+    let mut row = [0; LANES];
+    for (dst, w) in row.as_chunks_mut::<8>().0.iter_mut().zip(butterfly::<1>(p)) {
+        *dst = w.to_le_bytes();
+    }
+    row
+}
+
+// Row masks of the GF(2) linear map for multiplication by c.
+const fn matrix(c: u8) -> [u8; 8] {
+    let mut masks = [0; 8];
+    let mut i = 0;
+    while i < 8 {
+        let col = mul(1 << i, c);
+        let mut j = 0;
+        while j < 8 {
+            masks[j] |= ((col >> j) & 1) << i;
+            j += 1;
+        }
+        i += 1;
+    }
+    masks
+}
+#[inline(always)]
+fn sums(x: &[u64]) -> [u64; 16] {
+    let mut t = [0; 16];
+    for i in 1usize..16 {
+        t[i] = t[i & (i - 1)] ^ x[i.trailing_zeros() as usize];
+    }
+    t
+}
+
+fn encode_block_slice(block: &mut [u8]) {
+    debug_assert_eq!(block.len(), RS_BLOCK_WIRE_SIZE);
+    const MASKS: [[u8; 8]; NSYM] = {
+        let mut m = [[0; 8]; NSYM];
+        let mut i = 0;
+        while i < NSYM {
+            m[i] = matrix(GENERATOR[i + 1]);
+            i += 1;
+        }
+        m
+    };
+    let rows = block.as_chunks_mut::<LANES>().0;
+    let mut parity = [[0u64; 8]; NSYM + 1];
+    for row in &rows[..DATA] {
+        let p = slice_row(row);
+        let lead: Planes = std::array::from_fn(|k| p[k] ^ parity[0][k]);
+        let lo = sums(&lead[..4]);
+        let hi = sums(&lead[4..]);
+        for (i, masks) in MASKS.iter().enumerate() {
+            for (k, &m) in masks.iter().enumerate() {
+                parity[i][k] = parity[i + 1][k] ^ lo[(m & 15) as usize] ^ hi[(m >> 4) as usize];
             }
         }
     }
-
-    let mut any_err = [0u8; LANES];
-    for s_row in &syn {
-        for l in 0..LANES {
-            any_err[l] |= s_row[l];
-        }
+    for (dst, p) in rows[DATA..].iter_mut().zip(parity) {
+        *dst = unslice(p);
     }
-    if any_err == [0u8; LANES] {
+}
+
+#[inline(always)]
+fn advance<const ROOT: usize>(s: Planes, input: Planes) -> Planes {
+    let masks = const { matrix(GF.0[ROOT]) };
+    std::array::from_fn(|k| {
+        let mut v = input[k];
+        for (i, &plane) in s.iter().enumerate() {
+            if masks[k] & (1 << i) != 0 {
+                v ^= plane;
+            }
+        }
+        v
+    })
+}
+
+fn block_syndromes(block: &[u8]) -> [Planes; NSYM] {
+    let mut syn = [[0; 8]; NSYM];
+    for row in block.as_chunks::<LANES>().0 {
+        let input = slice_row(row);
+        // Specialize all 16 constant matrices into straight-line XORs.
+        macro_rules! roots {
+            ($($i:literal),*) => { $(syn[$i] = advance::<$i>(syn[$i], input);)* };
+        }
+        roots!(0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15);
+    }
+    syn
+}
+
+fn decode_block_words(block: &mut [u8]) -> io::Result<u64> {
+    debug_assert_eq!(block.len(), RS_BLOCK_WIRE_SIZE);
+    let syn = block_syndromes(block);
+    if syn.iter().flatten().fold(0, |a, b| a | b) == 0 {
         return Ok(0);
     }
-
+    let syn = syn.map(unslice);
+    let any_err: [u8; LANES] = std::array::from_fn(|lane| syn.iter().fold(0, |a, s| a | s[lane]));
     let mut repaired = 0u64;
     for (lane, &err_mask) in any_err.iter().enumerate() {
         if err_mask == 0 {
@@ -462,6 +538,40 @@ impl Block {
         r.read_exact(&mut self.0)?;
         decode_and_validate_block(&mut self.0, last, false)
     }
+}
+
+fn read_slab(
+    reader: &mut impl Read,
+    mut dst: &mut [u8],
+    cancel: Option<&AtomicBool>,
+) -> (usize, Option<io::Error>) {
+    let mut bytes = 0;
+    while !dst.is_empty() {
+        if crate::vault::is_cancelled(cancel) {
+            return (
+                bytes / RS_BLOCK_WIRE_SIZE,
+                Some(io::Error::other("operation cancelled")),
+            );
+        }
+        match reader.read(dst) {
+            Ok(0) => {
+                return (
+                    bytes / RS_BLOCK_WIRE_SIZE,
+                    Some(io::Error::new(
+                        io::ErrorKind::UnexpectedEof,
+                        "failed to fill whole buffer",
+                    )),
+                )
+            }
+            Ok(n) => {
+                bytes += n;
+                dst = &mut dst[n..];
+            }
+            Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+            Err(e) => return (bytes / RS_BLOCK_WIRE_SIZE, Some(e)),
+        }
+    }
+    (bytes / RS_BLOCK_WIRE_SIZE, None)
 }
 
 fn rs_batch_cap(threads: usize) -> usize {
@@ -1022,7 +1132,10 @@ impl<W: Write> RsEncoderWriter<W> {
     fn current_block_mut(&mut self) -> &mut [u8] {
         let (slab_idx, in_slab) = self.locate_block(self.filled_blocks);
         while self.slabs.len() <= slab_idx {
-            self.slabs.push(Vec::new());
+            self.slabs.push(Vec::with_capacity(
+                balanced_slab_size(self.batch_cap, self.slab_count, self.slabs.len())
+                    * RS_BLOCK_WIRE_SIZE,
+            ));
         }
         let needed_len = (in_slab + 1) * RS_BLOCK_WIRE_SIZE;
         let slab = &mut self.slabs[slab_idx];
@@ -1076,9 +1189,6 @@ impl<W: Write> RsEncoderWriter<W> {
                 self.poison_and_clear();
                 return Err(err);
             }
-        }
-        for slab in self.slabs.iter_mut().take(active_slabs) {
-            slab.clear();
         }
         self.filled_blocks = 0;
         self.wrote = true;
@@ -1279,24 +1389,10 @@ impl<R: Read + Seek> RsSeekableInner<R> {
             let want_here = balanced_slab_size(count, worker_count, s_idx);
             let slab = &mut self.slabs[s_idx];
             slab.resize(want_here * RS_BLOCK_WIRE_SIZE, 0);
-            let mut got_here = 0usize;
-            for b in 0..want_here {
-                if crate::vault::is_cancelled(cancel) {
-                    return Err(io::Error::other("operation cancelled"));
-                }
-                let off = b * RS_BLOCK_WIRE_SIZE;
-                match self
-                    .inner
-                    .read_exact(&mut slab[off..off + RS_BLOCK_WIRE_SIZE])
-                {
-                    Ok(()) => {
-                        got_here += 1;
-                    }
-                    Err(e) => {
-                        io_failure = Some(e);
-                        break;
-                    }
-                }
+            let (got_here, failure) = read_slab(&mut self.inner, slab, cancel);
+            io_failure = failure;
+            if crate::vault::is_cancelled(cancel) {
+                return Err(io::Error::other("operation cancelled"));
             }
             slab.truncate(got_here * RS_BLOCK_WIRE_SIZE);
             if got_here > 0 {
@@ -1665,23 +1761,11 @@ impl<'c, R: Read> Scan<'c, R> {
             let want_here = balanced_slab_size(want, worker_count, s_idx);
             let slab = &mut self.slabs[s_idx];
             slab.resize(want_here * RS_BLOCK_WIRE_SIZE, 0);
-            let mut got_here = 0usize;
-            for b in 0..want_here {
-                if crate::vault::is_cancelled(self.cancel) {
-                    self.io_failed = true;
-                    return Err(io::Error::other("operation cancelled"));
-                }
-                let off = b * RS_BLOCK_WIRE_SIZE;
-                match self
-                    .inner
-                    .read_exact(&mut slab[off..off + RS_BLOCK_WIRE_SIZE])
-                {
-                    Ok(()) => got_here += 1,
-                    Err(e) => {
-                        io_failure = Some(e);
-                        break;
-                    }
-                }
+            let (got_here, failure) = read_slab(&mut self.inner, slab, self.cancel);
+            io_failure = failure;
+            if crate::vault::is_cancelled(self.cancel) {
+                self.io_failed = true;
+                return Err(io::Error::other("operation cancelled"));
             }
             slab.truncate(got_here * RS_BLOCK_WIRE_SIZE);
             if got_here > 0 {
@@ -1819,6 +1903,21 @@ impl<'c, R: Read> Scan<'c, R> {
     }
 }
 
+impl<R: Read> Scan<'_, R> {
+    fn discard(&mut self, n: usize) -> io::Result<usize> {
+        if self.offset == self.len && !self.next_block()? {
+            return Ok(0);
+        }
+        let take = n.min(self.len - self.offset);
+        self.offset += take;
+        Ok(take)
+    }
+}
+impl<R: Read> crate::vault::SkipRead for Scan<'_, R> {
+    fn skip(&mut self, remaining: u64, cancel: Option<&AtomicBool>) -> Result<(), CryptoError> {
+        crate::vault::skip_with(|n| self.discard(n), remaining, cancel)
+    }
+}
 impl<R: Read> Read for Scan<'_, R> {
     fn read(&mut self, out: &mut [u8]) -> io::Result<usize> {
         if out.is_empty() || self.offset == self.len && !self.next_block()? {
@@ -1849,11 +1948,24 @@ struct RepairScan<'a, R, W> {
 
 impl<R: Read, W: Write> Read for RepairScan<'_, R, W> {
     fn read(&mut self, out: &mut [u8]) -> io::Result<usize> {
+        self.advance(|scan| scan.read(out))
+    }
+}
+impl<R: Read, W: Write> crate::vault::SkipRead for RepairScan<'_, R, W> {
+    fn skip(&mut self, remaining: u64, cancel: Option<&AtomicBool>) -> Result<(), CryptoError> {
+        crate::vault::skip_with(|n| self.advance(|scan| scan.discard(n)), remaining, cancel)
+    }
+}
+impl<'a, R: Read, W: Write> RepairScan<'a, R, W> {
+    fn advance(
+        &mut self,
+        read: impl FnOnce(&mut Scan<'a, R>) -> io::Result<usize>,
+    ) -> io::Result<usize> {
         if crate::vault::is_cancelled(self.cancel) {
             return Err(io::Error::other("repair cancelled"));
         }
         let before = self.scan.report.blocks_checked;
-        let n = match self.scan.read(out) {
+        let n = match read(&mut self.scan) {
             Ok(n) => n,
             Err(e) if e.kind() != io::ErrorKind::InvalidData => {
                 self.read_error = Some(e);
@@ -1938,6 +2050,92 @@ mod tests {
     use super::*;
     use std::io::Cursor;
     use std::sync::atomic::Ordering;
+
+    #[test]
+    fn every_symbol_and_lane_matches_scalar_field_products() {
+        for value in 0..=u8::MAX {
+            let row = std::array::from_fn(|lane| value.wrapping_add(lane as u8));
+            let p = slice_row(&row);
+            assert_eq!(unslice(p), row);
+            let lo = sums(&p[..4]);
+            let hi = sums(&p[4..]);
+            for c in 0..=u8::MAX {
+                let product = matrix(c).map(|m| lo[(m & 15) as usize] ^ hi[(m >> 4) as usize]);
+                assert_eq!(unslice(product), row.map(|b| mul(c, b)));
+            }
+        }
+    }
+
+    #[test]
+    fn every_symbol_position_is_corrected_including_edge_lanes() {
+        for pos in 0..WORD {
+            let mut block = [0; RS_BLOCK_WIRE_SIZE];
+            for lane in 0..LANES {
+                block[pos * LANES + lane] = ((pos + lane) % 255 + 1) as u8;
+            }
+            assert_eq!(decode_block_words(&mut block).unwrap(), LANES as u64);
+            assert_eq!(block, [0; RS_BLOCK_WIRE_SIZE]);
+        }
+    }
+
+    #[test]
+    fn bitslice_matches_scalar_codec() {
+        for len in [
+            0,
+            1,
+            234,
+            235,
+            236,
+            RS_BLOCK_DATA_CAP - 1,
+            RS_BLOCK_DATA_CAP,
+        ] {
+            let mut block = vec![0; RS_BLOCK_WIRE_SIZE];
+            block[..4].copy_from_slice(&(len as u32).to_be_bytes());
+            for (i, b) in block[4..4 + len].iter_mut().enumerate() {
+                *b = (i * 157 + i / 131) as u8;
+            }
+            let linear = block.clone();
+            encode_linear_block_in_place(&mut block);
+            for lane in 0..LANES {
+                let mut word = [0; WORD];
+                word[..DATA].copy_from_slice(&linear[lane * DATA..(lane + 1) * DATA]);
+                encode_codeword(&mut word).unwrap();
+                for (i, b) in word.into_iter().enumerate() {
+                    assert_eq!(block[i * LANES + lane], b);
+                }
+            }
+            for errors in 0..=9 {
+                let mut bad = block.clone();
+                for lane in 0..LANES {
+                    for i in 0..errors {
+                        bad[((lane * 13 + i * 31) % WORD) * LANES + lane] ^=
+                            ((lane + i * 64) % 255 + 1) as u8;
+                    }
+                }
+                let syn = block_syndromes(&bad).map(unslice);
+                let mut scalar = bad.clone();
+                let mut failed = false;
+                for lane in 0..LANES {
+                    let mut word: [u8; WORD] = std::array::from_fn(|i| bad[i * LANES + lane]);
+                    assert_eq!(syndromes(&word), std::array::from_fn(|i| syn[i][lane]));
+                    failed |= correct_codeword(&mut word).is_err();
+                    for (i, b) in word.into_iter().enumerate() {
+                        scalar[i * LANES + lane] = b;
+                    }
+                }
+                assert_eq!(failed, errors > 8);
+                let result = decode_block_words(&mut bad);
+                assert_eq!(result.is_err(), failed);
+                if !failed {
+                    assert_eq!(result.unwrap(), (errors * LANES) as u64);
+                    assert_eq!(bad, scalar);
+                    assert_eq!(bad, block);
+                }
+            }
+            linearize_decoded_block_in_place(&mut block, len);
+            assert_eq!(&block[..len], &linear[4..4 + len]);
+        }
+    }
 
     #[test]
     fn worker_pool_recovers_from_panicked_helper_without_deadlock_or_lost_slabs() {

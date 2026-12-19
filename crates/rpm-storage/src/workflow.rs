@@ -35,6 +35,88 @@ use crate::split::{
 };
 use crate::wiper::{long_fs_path, PackedWipePlan, SecureWiper};
 
+/// Stream the inspection report without materializing a second, JSON-valued
+/// manifest. Preserve the sorted fields of the historical JSON output.
+pub fn write_inspection_json(
+    writer: impl Write,
+    path: &Path,
+    split_parts: usize,
+    info: &rpm_core::VaultInfo,
+) -> Result<(), StorageError> {
+    use serde::{Serialize, Serializer};
+    #[derive(Serialize)]
+    struct Report<'a> {
+        chunk_size: u32,
+        cipher: &'a str,
+        container_size: Option<u64>,
+        has_keyfile: bool,
+        has_recovery: bool,
+        has_reed_solomon: bool,
+        is_hidden_compartment: bool,
+        is_stealth: bool,
+        metadata: Metadata<'a>,
+        path: &'a Path,
+        rs_repaired_bytes: u64,
+        split_parts: usize,
+        version: u8,
+    }
+    #[derive(Serialize)]
+    struct Metadata<'a> {
+        compressed: bool,
+        created_at: &'a str,
+        file_count: u64,
+        filename: &'a str,
+        files: Files<'a>,
+        original_size: u64,
+        source_type: &'a str,
+    }
+    struct Files<'a>(&'a [rpm_core::FileManifestEntry]);
+    impl Serialize for Files<'_> {
+        fn serialize<S: Serializer>(&self, s: S) -> Result<S::Ok, S::Error> {
+            #[derive(Serialize)]
+            struct Entry<'a> {
+                modified_unix: u64,
+                path: &'a str,
+                size: u64,
+            }
+            s.collect_seq(self.0.iter().map(|e| Entry {
+                modified_unix: e.modified_unix,
+                path: &e.path,
+                size: e.size,
+            }))
+        }
+    }
+    let m = &info.metadata;
+    let metadata = Metadata {
+        compressed: m.compressed,
+        created_at: &m.created_at,
+        file_count: m.file_count,
+        filename: &m.filename,
+        files: Files(&m.files),
+        original_size: m.original_size,
+        source_type: &m.source_type,
+    };
+    serde_json::to_writer_pretty(
+        writer,
+        &Report {
+            chunk_size: info.chunk_size,
+            cipher: &info.cipher,
+            container_size: info.container_size,
+            has_keyfile: info.has_keyfile,
+            has_recovery: info.has_recovery,
+            has_reed_solomon: info.has_reed_solomon,
+            is_hidden_compartment: info.is_hidden_compartment,
+            is_stealth: info.is_stealth,
+            metadata,
+            path,
+            rs_repaired_bytes: info.rs_repaired_bytes,
+            split_parts,
+            version: info.version,
+        },
+    )?;
+    Ok(())
+}
+
 #[derive(Clone, Debug)]
 pub struct DecryptSummary {
     pub metadata: VaultMetadata,
@@ -263,7 +345,7 @@ where
         validate_split_bounds(part_size, opts.container_size_bytes, opts.reed_solomon)?;
     }
 
-    let metadata = collect_manifest(sources, opts.compressed, Some(&cancel))?;
+    let metadata = Arc::new(collect_manifest(sources, opts.compressed, Some(&cancel))?);
     if let Some(part_size) = split_part_bytes {
         if !opts.compressed {
             let min_inner = metadata
@@ -294,7 +376,7 @@ where
         let mut on_skip = on_skip_opt
             .take()
             .ok_or_else(|| StorageError::Io(io::Error::other("encrypt sink invoked twice")))?;
-        let expected_files = metadata.files.clone();
+        let expected_files = Arc::clone(&metadata);
         let packer_handle = thread::spawn(move || -> Result<PackedWipePlan, StorageError> {
             pack_sources_with_options(
                 &sources_owned,
@@ -303,7 +385,7 @@ where
                 UnpackLimits::default(),
                 Some(&cancel_pack),
                 Some(&exclusion_pack),
-                Some(&expected_files),
+                Some(&expected_files.files),
                 capture_wipe_plan,
                 |msg| {
                     on_skip(msg);
@@ -377,7 +459,12 @@ where
             "encryption completed without verification material",
         ))
     })?;
-    Ok((summary, metadata, wipe_plan_out, verify))
+    Ok((
+        summary,
+        Arc::unwrap_or_clone(metadata),
+        wipe_plan_out,
+        verify,
+    ))
 }
 
 /// Stream-pack `sources` directly into a Vault v5 archive via an in-memory bounded
@@ -752,8 +839,16 @@ where
         )?;
     }
 
-    let decoy_meta = collect_manifest(decoy_sources, opts.decoy_compressed, Some(&cancel))?;
-    let hidden_meta = collect_manifest(hidden_sources, opts.hidden_compressed, Some(&cancel))?;
+    let decoy_meta = Arc::new(collect_manifest(
+        decoy_sources,
+        opts.decoy_compressed,
+        Some(&cancel),
+    )?);
+    let hidden_meta = Arc::new(collect_manifest(
+        hidden_sources,
+        opts.hidden_compressed,
+        Some(&cancel),
+    )?);
     let total_expected = decoy_meta
         .original_size
         .saturating_add(hidden_meta.original_size);
@@ -779,7 +874,7 @@ where
         let exclusion_decoy = Arc::clone(&exclusion_for_packers);
         let read_decoy = Arc::clone(&source_bytes_read);
         let progress_decoy = Arc::clone(&progress_for_packers);
-        let expected_decoy = decoy_meta.files.clone();
+        let expected_decoy = Arc::clone(&decoy_meta);
         let decoy_handle = thread::spawn(move || -> Result<PackedWipePlan, StorageError> {
             pack_sources_with_options(
                 &decoy_owned,
@@ -788,7 +883,7 @@ where
                 UnpackLimits::default(),
                 Some(&cancel_decoy),
                 Some(&exclusion_decoy),
-                Some(&expected_decoy),
+                Some(&expected_decoy.files),
                 capture_wipe_plan,
                 |msg| {
                     if let Ok(mut cb) = skip_decoy.lock() {
@@ -813,7 +908,7 @@ where
         let exclusion_hidden = Arc::clone(&exclusion_for_packers);
         let read_hidden = Arc::clone(&source_bytes_read);
         let progress_hidden = Arc::clone(&progress_for_packers);
-        let expected_hidden = hidden_meta.files.clone();
+        let expected_hidden = Arc::clone(&hidden_meta);
         let hidden_handle = thread::spawn(move || -> Result<PackedWipePlan, StorageError> {
             pack_sources_with_options(
                 &hidden_owned,
@@ -822,7 +917,7 @@ where
                 UnpackLimits::default(),
                 Some(&cancel_hidden),
                 Some(&exclusion_hidden),
-                Some(&expected_hidden),
+                Some(&expected_hidden.files),
                 capture_wipe_plan,
                 |msg| {
                     if let Ok(mut cb) = skip_hidden.lock() {
@@ -915,7 +1010,13 @@ where
             "hidden encryption completed without verification material",
         ))
     })?;
-    Ok((summary, decoy_meta, hidden_meta, wipe_plan_out, verify))
+    Ok((
+        summary,
+        Arc::unwrap_or_clone(decoy_meta),
+        Arc::unwrap_or_clone(hidden_meta),
+        wipe_plan_out,
+        verify,
+    ))
 }
 
 /// Stream-pack decoy and hidden sources directly into a single fixed-size padded

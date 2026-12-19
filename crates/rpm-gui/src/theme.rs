@@ -672,7 +672,9 @@ pub fn form_secret_edit(
     mask: bool,
 ) -> egui::Response {
     let resp = form_text_edit(ui, group, text, field_w, row_h, mask);
-    clear_text_edit_undoer(ui.ctx(), resp.id);
+    if !mask {
+        clear_text_edit_undoer(ui.ctx(), resp.id);
+    }
     resp
 }
 

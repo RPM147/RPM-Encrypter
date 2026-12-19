@@ -11,9 +11,7 @@ use rpm_storage::DEFAULT_PREVIEW_MAX_BYTES;
 use zeroize::{Zeroize, Zeroizing};
 
 use crate::explorer::{
-    build_manifest_tree, category_badge, classify_file_category, file_basename,
-    folder_selection_state, set_folder_selection, FileCategory, FileCategoryFilter,
-    FolderSelectionState, ManifestTreeNode, ManifestViewMode, SizeFilter,
+    category_badge, file_basename, FileCategory, FileCategoryFilter, ManifestViewMode, SizeFilter,
 };
 use crate::i18n::Strings;
 use crate::progress::format_bytes;
@@ -72,7 +70,7 @@ fn render_manifest_file_row(
     ui: &mut egui::Ui,
     entry: &FileManifestEntry,
     display_name: &str,
-    full_path_tooltip: Option<&str>,
+    cat: FileCategory,
     selected_paths: &mut std::collections::HashSet<String>,
     busy: bool,
     requested: &mut Option<String>,
@@ -85,8 +83,8 @@ fn render_manifest_file_row(
             if ui.checkbox(&mut checked, "").changed() {
                 if checked {
                     selected_paths.insert(entry.path.clone());
-                } else {
-                    selected_paths.remove(&entry.path);
+                } else if let Some(mut path) = selected_paths.take(&entry.path) {
+                    path.zeroize();
                 }
             }
             let too_large = entry.size > DEFAULT_PREVIEW_MAX_BYTES as u64;
@@ -102,95 +100,16 @@ fn render_manifest_file_row(
             if preview_btn.clicked() {
                 *requested = Some(entry.path.clone());
             }
-            let cat = classify_file_category(&entry.path);
+
             ui.colored_label(
                 badge_color(cat, ui.visuals()),
                 egui::RichText::new(category_badge(cat)).monospace().small(),
             );
-            let tip = full_path_tooltip.unwrap_or(entry.path.as_str());
+            let tip = entry.path.as_str();
             ui.add(egui::Label::new(display_name).truncate())
                 .on_hover_text(tip);
         });
     });
-}
-
-#[allow(clippy::too_many_arguments)]
-fn render_manifest_tree_dirs(
-    ui: &mut egui::Ui,
-    node: &ManifestTreeNode,
-    manifest: &[FileManifestEntry],
-    selected_paths: &mut std::collections::HashSet<String>,
-    busy: bool,
-    tree_default_open: bool,
-    tree_epoch: u64,
-    active_filters: bool,
-    requested: &mut Option<String>,
-    s: &'static Strings,
-) {
-    for dir_node in node.dirs.values() {
-        let sel_state = folder_selection_state(dir_node, manifest, selected_paths);
-        let mut all_checked = sel_state == FolderSelectionState::All;
-        let is_partial = sel_state == FolderSelectionState::Partial;
-
-        let id = if active_filters {
-            ui.make_persistent_id(("inspect_tree_filtered", &dir_node.full_path))
-        } else {
-            ui.make_persistent_id(("inspect_tree", tree_epoch, &dir_node.full_path))
-        };
-        let state = egui::collapsing_header::CollapsingState::load_with_default_open(
-            ui.ctx(),
-            id,
-            active_filters || tree_default_open,
-        );
-        let header_res = state.show_header(ui, |ui| {
-            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                ui.weak(format!(
-                    "({}, {})",
-                    dir_node.total_files,
-                    format_bytes(dir_node.total_bytes)
-                ));
-                ui.with_layout(egui::Layout::left_to_right(egui::Align::Center), |ui| {
-                    let chk =
-                        ui.add(egui::Checkbox::new(&mut all_checked, "").indeterminate(is_partial));
-                    if chk.changed() {
-                        set_folder_selection(dir_node, manifest, selected_paths, all_checked);
-                    }
-                    ui.add(
-                        egui::Label::new(egui::RichText::new(&dir_node.name).strong()).truncate(),
-                    )
-                    .on_hover_text(&dir_node.full_path);
-                });
-            });
-        });
-        header_res.body(|ui| {
-            render_manifest_tree_dirs(
-                ui,
-                dir_node,
-                manifest,
-                selected_paths,
-                busy,
-                tree_default_open,
-                tree_epoch,
-                active_filters,
-                requested,
-                s,
-            );
-            for &idx in &dir_node.files {
-                if let Some(entry) = manifest.get(idx) {
-                    render_manifest_file_row(
-                        ui,
-                        entry,
-                        file_basename(&entry.path),
-                        Some(entry.path.as_str()),
-                        selected_paths,
-                        busy,
-                        requested,
-                        s,
-                    );
-                }
-            }
-        });
-    }
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -577,11 +496,11 @@ pub fn ui(
                 );
             });
 
-            let indices = state.inspect.filtered_indices();
-            let shown_count = indices.len();
+            state.inspect.refresh_explorer();
+            let shown_count = state.inspect.explorer.indices.len();
             let total_count = state.inspect.manifest.len();
             let selected_count = state.inspect.selected_paths.len();
-            let selected_bytes = state.inspect.selected_total_bytes();
+            let selected_bytes = state.inspect.explorer.selected_bytes;
             let has_filters = state.inspect.has_active_filters();
 
             ui.horizontal_wrapped(|ui| {
@@ -620,64 +539,111 @@ pub fn ui(
                 let inner = ui.available_width().floor().max(0.0);
                 ui.set_min_width(inner);
                 ui.set_max_width(inner);
+                let inspect = &mut state.inspect;
+                inspect.refresh_explorer();
+                if inspect.explorer.rows.is_empty() {
+                    ui.weak(s.ins_no_matching_files);
+                    return;
+                }
+                let h = ui
+                    .spacing()
+                    .interact_size
+                    .y
+                    .max(ui.text_style_height(&egui::TextStyle::Body));
                 egui::ScrollArea::vertical()
                     .id_salt("inspect_manifest_list")
                     .auto_shrink([false, true])
                     .max_height(260.0)
-                    .show(ui, |ui| {
-                        if indices.is_empty() {
-                            ui.weak(s.ins_no_matching_files);
-                            return;
-                        }
-                        match state.inspect.view_mode {
-                            ManifestViewMode::Flat => {
-                                for idx in indices {
-                                    if let Some(entry) = state.inspect.manifest.get(idx) {
-                                        render_manifest_file_row(
-                                            ui,
-                                            entry,
-                                            &entry.path,
-                                            None,
-                                            &mut state.inspect.selected_paths,
-                                            state.busy,
-                                            &mut requested,
-                                            s,
-                                        );
-                                    }
-                                }
-                            }
-                            ManifestViewMode::Tree => {
-                                let tree = build_manifest_tree(&state.inspect.manifest, &indices);
-                                let busy = state.busy;
-                                let tree_default_open = state.inspect.tree_default_open;
-                                let tree_epoch = state.inspect.tree_id_epoch;
-                                render_manifest_tree_dirs(
-                                    ui,
-                                    &tree,
-                                    &state.inspect.manifest,
-                                    &mut state.inspect.selected_paths,
-                                    busy,
-                                    tree_default_open,
-                                    tree_epoch,
-                                    has_filters,
-                                    &mut requested,
-                                    s,
+                    .show_rows(ui, h, inspect.explorer.rows.len(), |ui, range| {
+                        let width = ui.available_width();
+                        for pos in range {
+                            let row = inspect.explorer.rows[pos];
+                            ui.push_id((row.folder, row.index), |ui| {
+                                let i = row.index;
+                                ui.allocate_ui_with_layout(
+                                    egui::vec2(width, h),
+                                    egui::Layout::left_to_right(egui::Align::Center),
+                                    |ui| {
+                                        ui.set_height(h);
+                                        ui.add_space((row.depth as f32 * 12.).min(width * 0.25));
+                                        if row.folder {
+                                            let (path, count, selected, bytes, open) =
+                                                inspect.explorer.folder(i, &inspect.manifest);
+                                            if ui
+                                                .small_button(if open { "▼" } else { "▶" })
+                                                .clicked()
+                                            {
+                                                inspect.explorer.toggle(i);
+                                            }
+                                            let mut all = selected == count;
+                                            if ui
+                                                .add(
+                                                    egui::Checkbox::new(&mut all, "")
+                                                        .indeterminate(
+                                                            selected > 0 && selected < count,
+                                                        ),
+                                                )
+                                                .changed()
+                                            {
+                                                inspect.explorer.select(
+                                                    i,
+                                                    &inspect.manifest,
+                                                    &mut inspect.selected_paths,
+                                                    all,
+                                                );
+                                            }
+                                            ui.with_layout(
+                                                egui::Layout::right_to_left(egui::Align::Center),
+                                                |ui| {
+                                                    ui.weak(format!(
+                                                        "({}, {})",
+                                                        count,
+                                                        format_bytes(bytes)
+                                                    ));
+                                                    ui.with_layout(
+                                                        egui::Layout::left_to_right(
+                                                            egui::Align::Center,
+                                                        ),
+                                                        |ui| {
+                                                            ui.add(
+                                                                egui::Label::new(
+                                                                    egui::RichText::new(
+                                                                        file_basename(path),
+                                                                    )
+                                                                    .strong(),
+                                                                )
+                                                                .truncate(),
+                                                            )
+                                                            .on_hover_text(path);
+                                                        },
+                                                    );
+                                                },
+                                            );
+                                        } else {
+                                            let e = &inspect.manifest[i];
+                                            let name =
+                                                if inspect.view_mode == ManifestViewMode::Flat {
+                                                    &e.path
+                                                } else {
+                                                    file_basename(&e.path)
+                                                };
+                                            let before = inspect.selected_paths.len();
+                                            render_manifest_file_row(
+                                                ui,
+                                                e,
+                                                name,
+                                                inspect.explorer.category(i),
+                                                &mut inspect.selected_paths,
+                                                state.busy,
+                                                &mut requested,
+                                                s,
+                                            );
+                                            inspect.explorer.selection_dirty |=
+                                                before != inspect.selected_paths.len();
+                                        }
+                                    },
                                 );
-                                for &idx in &tree.files {
-                                    if let Some(entry) = state.inspect.manifest.get(idx) {
-                                        render_manifest_file_row(
-                                            ui,
-                                            entry,
-                                            file_basename(&entry.path),
-                                            Some(entry.path.as_str()),
-                                            &mut state.inspect.selected_paths,
-                                            busy,
-                                            &mut requested,
-                                            s,
-                                        );
-                                    }
-                                }
-                            }
+                            });
                         }
                     });
             });

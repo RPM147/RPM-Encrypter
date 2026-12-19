@@ -102,33 +102,45 @@ pub fn ui(
             let inner = ui.available_width().floor().max(0.0);
             ui.set_min_width(inner);
             ui.set_max_width(inner);
+            let h = ui
+                .spacing()
+                .interact_size
+                .y
+                .max(ui.text_style_height(&egui::TextStyle::Body));
             egui::ScrollArea::vertical()
                 .id_salt("dec_sources")
                 .auto_shrink([false, true])
                 .max_height(130.0)
-                .show(ui, |ui| {
+                .show_rows(ui, h, state.decrypt.vaults.len().max(1), |ui, range| {
                     if state.decrypt.vaults.is_empty() {
                         ui.add_space(10.0);
                         ui.weak(s.dec_no_vaults);
                         ui.add_space(10.0);
                     } else {
-                        for (i, path) in state.decrypt.vaults.iter().enumerate() {
-                            let display = path.display().to_string();
-                            ui.with_layout(
-                                egui::Layout::right_to_left(egui::Align::Center),
-                                |ui| {
-                                    if ui.small_button(s.btn_remove).clicked() {
-                                        remove_idx = Some(i);
-                                    }
-                                    ui.with_layout(
-                                        egui::Layout::left_to_right(egui::Align::Center),
-                                        |ui| {
-                                            ui.add(egui::Label::new(&display).truncate())
-                                                .on_hover_text(&display);
-                                        },
-                                    );
-                                },
-                            );
+                        for i in range {
+                            ui.push_id(i, |ui| {
+                                let path = &state.decrypt.vaults[i];
+                                let display = path.to_string_lossy();
+                                ui.allocate_ui_with_layout(
+                                    egui::vec2(ui.available_width(), h),
+                                    egui::Layout::right_to_left(egui::Align::Center),
+                                    |ui| {
+                                        ui.set_height(h);
+                                        if ui.small_button(s.btn_remove).clicked() {
+                                            remove_idx = Some(i);
+                                        }
+                                        ui.with_layout(
+                                            egui::Layout::left_to_right(egui::Align::Center),
+                                            |ui| {
+                                                ui.add(
+                                                    egui::Label::new(display.as_ref()).truncate(),
+                                                )
+                                                .on_hover_text(display.as_ref());
+                                            },
+                                        );
+                                    },
+                                );
+                            });
                         }
                     }
                 });

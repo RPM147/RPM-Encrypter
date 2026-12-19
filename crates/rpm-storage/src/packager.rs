@@ -8,12 +8,14 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Mutex;
 use std::time::{SystemTime, UNIX_EPOCH};
 
-use flate2::read::GzDecoder;
+use crate::pipe::PIPE_MAX_CHUNK_BYTES;
+use flate2::bufread::GzDecoder;
 use flate2::write::GzEncoder;
 use flate2::Compression;
 use rpm_core::{FileManifestEntry, VaultMetadata};
 use sha2::{Digest, Sha256};
 use tar::{Archive, Builder, EntryType, Header};
+use zeroize::Zeroizing;
 
 use crate::error::StorageError;
 use crate::split::{os_name_key, path_dedup_key, OsNameKey, PathDedupKey};
@@ -30,6 +32,7 @@ use crate::wiper::{
 /// user files.
 #[derive(Default)]
 pub(crate) struct OutputExclusion {
+    revision: std::sync::atomic::AtomicUsize,
     entries: Mutex<HashMap<PathDedupKey, HashSet<OsNameKey>>>,
 }
 
@@ -52,17 +55,32 @@ impl OutputExclusion {
                 .entry(parent_key)
                 .or_default()
                 .insert(os_name_key(name));
+            self.revision.fetch_add(1, Ordering::Release);
         }
     }
 
-    pub(crate) fn is_excluded(
+    // A negative lookup is valid only until the next output registration.
+    fn directory(&self, path: &Path) -> (PathDedupKey, Option<usize>) {
+        let key = path_dedup_key(path);
+        let version = self.entries.lock().ok().and_then(|entries| {
+            (!entries.contains_key(&key)).then(|| self.revision.load(Ordering::Acquire))
+        });
+        (key, version)
+    }
+
+    fn is_excluded(
         &self,
         fs_path: &Path,
-        cached_parent_key: Option<&PathDedupKey>,
+        cached_parent_key: Option<&(PathDedupKey, Option<usize>)>,
     ) -> bool {
         let Some(name) = fs_path.file_name() else {
             return false;
         };
+        if let Some((_, Some(version))) = cached_parent_key {
+            if *version == self.revision.load(Ordering::Acquire) {
+                return false;
+            }
+        }
         let Ok(guard) = self.entries.lock() else {
             return false;
         };
@@ -71,7 +89,7 @@ impl OutputExclusion {
         }
         let owned_key;
         let parent_key = match cached_parent_key {
-            Some(k) => k,
+            Some((k, _)) => k,
             None => {
                 let parent = fs_path
                     .parent()
@@ -221,9 +239,9 @@ fn sorted_children(
     entries: impl Iterator<Item = io::Result<fs::DirEntry>>,
 ) -> io::Result<Vec<PathBuf>> {
     let mut children = entries
-        .map(|entry| Ok(dir.join(entry?.file_name())))
+        .map(|entry| entry.map(|e| dir.join(e.file_name())))
         .collect::<io::Result<Vec<_>>>()?;
-    children.sort();
+    children.sort_unstable();
     Ok(children)
 }
 
@@ -238,12 +256,15 @@ fn collect_recursive(
 ) -> Result<(), StorageError> {
     check_cancelled(cancel)?;
     let fs_access = long_fs_path(fs_path);
+    // Query type and size together. NTFS directory entries can have stale sizes
+    // after a write via another hard link. On Unix, probing file_type() first
+    // can cost a second lstat when d_type is DT_UNKNOWN.
     let meta = fs::symlink_metadata(&fs_access)?;
     if meta.file_type().is_symlink() {
         return Ok(());
     }
     if meta.is_file() {
-        sanitize_archive_path(Path::new(arc_path), limits.max_path_depth)?;
+        validate_archive_path(Path::new(arc_path), limits.max_path_depth)?;
         *entries_seen = entries_seen.saturating_add(1);
         if *entries_seen > limits.max_file_count {
             return Err(StorageError::LimitExceeded(format!(
@@ -274,7 +295,7 @@ fn collect_recursive(
         return Ok(());
     }
     if meta.is_dir() {
-        sanitize_archive_path(Path::new(arc_path), limits.max_path_depth)?;
+        validate_archive_path(Path::new(arc_path), limits.max_path_depth)?;
         *entries_seen = entries_seen.saturating_add(1);
         if *entries_seen > limits.max_file_count {
             return Err(StorageError::LimitExceeded(format!(
@@ -283,10 +304,16 @@ fn collect_recursive(
             )));
         }
         let children = sorted_children(fs_path, fs::read_dir(&fs_access)?)?;
-        let mut seen_names: HashSet<String> = HashSet::with_capacity(children.len());
+        let mut seen_names = children
+            .iter()
+            .any(|p| p.file_name().is_some_and(|n| n.to_str().is_none()))
+            .then(|| HashSet::with_capacity(children.len()));
         for child in children {
             let name = child.file_name().unwrap_or_default().to_string_lossy();
-            if !seen_names.insert(name.as_ref().to_owned()) {
+            if seen_names
+                .as_mut()
+                .is_some_and(|set| !set.insert(name.as_ref().to_owned()))
+            {
                 return Err(StorageError::InvalidPath(format!(
                     "ambiguous non-UTF-8 filename collision in {}: '{}' maps to the same archive path as another entry",
                     fs_path.display(),
@@ -378,8 +405,77 @@ pub fn collect_manifest(
 
 const SOURCE_PROGRESS_STRIDE: u64 = 64 * 1024;
 
+// Borrow scrubbed buffers: std BufReader/BufWriter may leave plaintext in
+// their private, inaccessible capacity after a refill, flush or error.
+struct BufferedInput<'a, R> {
+    inner: R,
+    buf: &'a mut [u8],
+    pos: usize,
+    end: usize,
+}
+impl<'a, R> BufferedInput<'a, R> {
+    fn new(inner: R, buf: &'a mut [u8]) -> Self {
+        Self {
+            inner,
+            buf,
+            pos: 0,
+            end: 0,
+        }
+    }
+}
+impl<R: Read> io::BufRead for BufferedInput<'_, R> {
+    fn fill_buf(&mut self) -> io::Result<&[u8]> {
+        if self.pos == self.end {
+            self.end = self.inner.read(self.buf)?;
+            self.pos = 0;
+        }
+        Ok(&self.buf[self.pos..self.end])
+    }
+    fn consume(&mut self, n: usize) {
+        self.pos = (self.pos + n).min(self.end);
+    }
+}
+impl<R: Read> Read for BufferedInput<'_, R> {
+    fn read(&mut self, out: &mut [u8]) -> io::Result<usize> {
+        if out.is_empty() {
+            return Ok(0);
+        }
+        if self.pos == self.end && out.len() >= self.buf.len() {
+            return self.inner.read(out);
+        }
+        let src = io::BufRead::fill_buf(self)?;
+        let n = src.len().min(out.len());
+        out[..n].copy_from_slice(&src[..n]);
+        self.pos += n;
+        Ok(n)
+    }
+}
+
+struct BufferedOutput<W> {
+    inner: W,
+    buf: Zeroizing<Vec<u8>>,
+}
+impl<W: Write> Write for BufferedOutput<W> {
+    fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+        if self.buf.len() + bytes.len() > PIPE_MAX_CHUNK_BYTES {
+            self.inner.write_all(&self.buf)?;
+            self.buf.clear();
+        }
+        if bytes.len() >= PIPE_MAX_CHUNK_BYTES {
+            return self.inner.write(bytes);
+        }
+        self.buf.extend_from_slice(bytes);
+        Ok(bytes.len())
+    }
+    fn flush(&mut self) -> io::Result<()> {
+        self.inner.write_all(&self.buf)?;
+        self.buf.clear();
+        self.inner.flush()
+    }
+}
+
 struct PackFileReader<'a> {
-    inner: io::Take<File>,
+    inner: BufferedInput<'a, io::Take<File>>,
     hasher: Option<Sha256>,
     bytes_read: u64,
     pending_report: u64,
@@ -390,13 +486,14 @@ struct PackFileReader<'a> {
 impl<'a> PackFileReader<'a> {
     fn new(
         file: File,
+        buf: &'a mut [u8],
         expected_len: u64,
         hash_contents: bool,
         cancel: Option<&'a AtomicBool>,
         on_bytes: &'a mut dyn FnMut(u64),
     ) -> Self {
         Self {
-            inner: file.take(expected_len),
+            inner: BufferedInput::new(file.take(expected_len), buf),
             hasher: hash_contents.then(Sha256::new),
             bytes_read: 0,
             pending_report: 0,
@@ -418,7 +515,7 @@ impl<'a> PackFileReader<'a> {
         (
             self.bytes_read,
             self.hasher.map(|h| h.finalize().into()),
-            self.inner.into_inner(),
+            self.inner.inner.into_inner(),
         )
     }
 }
@@ -444,13 +541,14 @@ impl Read for PackFileReader<'_> {
     }
 }
 
-struct PackState<'a> {
+struct PackState<'a, 'm> {
+    read_buf: Zeroizing<Vec<u8>>,
     limits: UnpackLimits,
     entries_seen: u64,
     total_bytes: u64,
     cancel: Option<&'a AtomicBool>,
     excluded: Option<&'a OutputExclusion>,
-    expected_files: Option<&'a mut HashMap<String, u64>>,
+    expected_files: Option<&'a mut HashMap<&'m str, u64>>,
     wipe_plan: Option<&'a mut PackedWipePlan>,
     on_skip: &'a mut dyn FnMut(&str),
     on_source_bytes: &'a mut dyn FnMut(u64),
@@ -460,8 +558,8 @@ fn append_recursive<W: Write>(
     builder: &mut Builder<W>,
     fs_path: &Path,
     arc_path: &str,
-    parent_key: Option<&PathDedupKey>,
-    state: &mut PackState<'_>,
+    parent_key: Option<&(PathDedupKey, Option<usize>)>,
+    state: &mut PackState<'_, '_>,
 ) -> Result<(), StorageError> {
     check_cancelled(state.cancel)?;
     let fs_access = long_fs_path(fs_path);
@@ -486,8 +584,8 @@ fn append_recursive<W: Write>(
         {
             return Ok(());
         }
-        sanitize_archive_path(Path::new(arc_path), state.limits.max_path_depth)?;
-        let f = match open_regular_nofollow_readonly(fs_path) {
+        validate_archive_path(Path::new(arc_path), state.limits.max_path_depth)?;
+        let (f, fmeta) = match open_regular_nofollow_readonly(fs_path) {
             Ok(f) => f,
             Err(OpenRegularError::Symlink) => {
                 (state.on_skip)(&format!("symlink skipped: {arc_path}"));
@@ -495,7 +593,7 @@ fn append_recursive<W: Write>(
             }
             Err(OpenRegularError::Io(err)) => return Err(StorageError::Io(err)),
         };
-        let fmeta = f.metadata()?;
+
         if !fmeta.is_file() {
             (state.on_skip)(&format!("non-regular file skipped: {arc_path}"));
             return Ok(());
@@ -555,6 +653,7 @@ fn append_recursive<W: Write>(
 
         let mut pack_reader = PackFileReader::new(
             f,
+            &mut state.read_buf,
             file_len,
             capture_wipe,
             state.cancel,
@@ -610,7 +709,7 @@ fn append_recursive<W: Write>(
         {
             return Ok(());
         }
-        sanitize_archive_path(Path::new(arc_path), state.limits.max_path_depth)?;
+        validate_archive_path(Path::new(arc_path), state.limits.max_path_depth)?;
         state.entries_seen = state.entries_seen.saturating_add(1);
         if state.entries_seen > state.limits.max_file_count {
             return Err(StorageError::LimitExceeded(format!(
@@ -622,12 +721,18 @@ fn append_recursive<W: Write>(
         if let Some(plan) = state.wipe_plan.as_deref_mut() {
             plan.dirs.push(fs_path.to_path_buf());
         }
-        let dir_key = state.excluded.map(|_| path_dedup_key(fs_path));
+        let dir_key = state.excluded.map(|ex| ex.directory(fs_path));
         let children = sorted_children(fs_path, fs::read_dir(&fs_access)?)?;
-        let mut seen_names: HashSet<String> = HashSet::with_capacity(children.len());
+        let mut seen_names = children
+            .iter()
+            .any(|p| p.file_name().is_some_and(|n| n.to_str().is_none()))
+            .then(|| HashSet::with_capacity(children.len()));
         for child in children {
             let name = child.file_name().unwrap_or_default().to_string_lossy();
-            if !seen_names.insert(name.as_ref().to_owned()) {
+            if seen_names
+                .as_mut()
+                .is_some_and(|set| !set.insert(name.as_ref().to_owned()))
+            {
                 return Err(StorageError::InvalidPath(format!(
                     "ambiguous non-UTF-8 filename collision in {}: '{}' maps to the same archive path as another entry",
                     fs_path.display(),
@@ -694,13 +799,14 @@ pub(crate) fn pack_sources_with_options<W: Write>(
 ) -> Result<PackedWipePlan, StorageError> {
     let roots = assign_unique_roots(sources);
     let mut plan = PackedWipePlan::default();
-    let mut expected_map: Option<HashMap<String, u64>> = expected_manifest.map(|entries| {
+    let mut expected_map: Option<HashMap<&str, u64>> = expected_manifest.map(|entries| {
         entries
             .iter()
-            .map(|e| (e.path.clone(), e.size))
+            .map(|e| (e.path.as_str(), e.size))
             .collect::<HashMap<_, _>>()
     });
     let mut state = PackState {
+        read_buf: Zeroizing::new(vec![0; 256 * 1024]),
         limits,
         entries_seen: 0,
         total_bytes: 0,
@@ -722,12 +828,14 @@ pub(crate) fn pack_sources_with_options<W: Write>(
         let inner = enc.finish()?;
         drop(inner);
     } else {
-        let mut builder = Builder::new(writer);
+        let mut builder = Builder::new(BufferedOutput {
+            inner: writer,
+            buf: Zeroizing::new(Vec::with_capacity(PIPE_MAX_CHUNK_BYTES)),
+        });
         for (fs_path, arc_root) in roots {
             append_recursive(&mut builder, &fs_path, &arc_root, None, &mut state)?;
         }
-        let inner = builder.into_inner()?;
-        drop(inner);
+        builder.into_inner()?.flush()?;
     }
     if let Some(remaining) = expected_map {
         if let Some((missing_path, _)) = remaining.into_iter().next() {
@@ -747,6 +855,19 @@ pub(crate) fn sanitize_archive_path(
     entry_path: &Path,
     max_depth: usize,
 ) -> Result<PathBuf, StorageError> {
+    validate_archive_path(entry_path, max_depth)?;
+    Ok(entry_path
+        .components()
+        .filter_map(|c| {
+            if let Component::Normal(part) = c {
+                Some(part)
+            } else {
+                None
+            }
+        })
+        .collect())
+}
+fn validate_archive_path(entry_path: &Path, max_depth: usize) -> Result<(), StorageError> {
     let raw = entry_path.to_string_lossy();
     // Apply portable archive path rules even when host Path::components
     // would treat a Windows prefix or backslash as ordinary filename bytes.
@@ -765,18 +886,16 @@ pub(crate) fn sanitize_archive_path(
         ));
     }
 
-    let mut clean = PathBuf::new();
     let mut depth = 0usize;
     for comp in entry_path.components() {
         match comp {
-            Component::Normal(part) => {
+            Component::Normal(_) => {
                 depth += 1;
                 if depth > max_depth {
                     return Err(StorageError::LimitExceeded(format!(
                         "archive entry exceeds maximum path depth {max_depth}"
                     )));
                 }
-                clean.push(part);
             }
             Component::CurDir => {}
             Component::ParentDir | Component::RootDir | Component::Prefix(_) => {
@@ -787,10 +906,10 @@ pub(crate) fn sanitize_archive_path(
             }
         }
     }
-    if clean.as_os_str().is_empty() {
+    if depth == 0 {
         return Err(StorageError::InvalidPath("empty archive entry path".into()));
     }
-    Ok(clean)
+    Ok(())
 }
 
 /// Returns `true` if a single path component is unsafe on Windows filesystems:
@@ -808,39 +927,20 @@ pub(crate) fn is_windows_unsafe_component(part: &str) -> bool {
     {
         return true;
     }
-    let stem = part
-        .split('.')
-        .next()
-        .unwrap_or("")
-        .trim_end()
-        .to_ascii_uppercase();
-    matches!(
-        stem.as_str(),
-        "CON"
-            | "PRN"
-            | "AUX"
-            | "NUL"
-            | "CONIN$"
-            | "CONOUT$"
-            | "COM1"
-            | "COM2"
-            | "COM3"
-            | "COM4"
-            | "COM5"
-            | "COM6"
-            | "COM7"
-            | "COM8"
-            | "COM9"
-            | "LPT1"
-            | "LPT2"
-            | "LPT3"
-            | "LPT4"
-            | "LPT5"
-            | "LPT6"
-            | "LPT7"
-            | "LPT8"
-            | "LPT9"
-    )
+    let stem = part.split('.').next().unwrap_or("").trim_end();
+    match stem.len() {
+        3 => ["CON", "PRN", "AUX", "NUL"]
+            .iter()
+            .any(|name| stem.eq_ignore_ascii_case(name)),
+        4 => {
+            matches!(stem.as_bytes()[3], b'1'..=b'9')
+                && (stem.as_bytes()[..3].eq_ignore_ascii_case(b"COM")
+                    || stem.as_bytes()[..3].eq_ignore_ascii_case(b"LPT"))
+        }
+        6 => stem.eq_ignore_ascii_case("CONIN$"),
+        7 => stem.eq_ignore_ascii_case("CONOUT$"),
+        _ => false,
+    }
 }
 
 /// Validate that every component of `rel` is safe to materialize on Windows filesystems.
@@ -907,11 +1007,9 @@ fn matches_selector(rel_unix: &str, selected: &HashSet<String>) -> bool {
     if selected.contains(rel_unix) {
         return true;
     }
-    selected.iter().any(|sel| {
-        rel_unix
-            .strip_prefix(sel.as_str())
-            .is_some_and(|rest| rest.starts_with('/'))
-    })
+    rel_unix
+        .match_indices('/')
+        .any(|(end, _)| selected.contains(&rel_unix[..end]))
 }
 
 fn create_unpack_dirs(path: &Path) -> io::Result<()> {
@@ -934,7 +1032,23 @@ fn unpack_tar_stream<R: Read>(
 ) -> Result<u64, StorageError> {
     create_unpack_dirs(dest_dir)?;
     let mut file_count = 0u64;
-    let mut buf = [0u8; 64 * 1024];
+    let mut buf = Zeroizing::new(vec![0; 64 * 1024]);
+    let mut created = HashSet::<PathBuf>::new();
+    let mut last = PathBuf::new();
+    let mut ensure_dir = |path: &Path| -> io::Result<()> {
+        if last == path {
+            return Ok(());
+        }
+        if !created.contains(path) {
+            create_unpack_dirs(path)?;
+            if created.len() < 4095 {
+                created.insert(path.to_owned());
+            }
+        }
+        last.clear();
+        last.push(path);
+        Ok(())
+    };
     visit_tar_entries(reader, limits, cancel, |rel, entry| {
         let is_dir = entry.header().entry_type() == EntryType::Directory;
         if let Some(selected) = filter {
@@ -953,10 +1067,10 @@ fn unpack_tar_stream<R: Read>(
         validate_windows_extract_path(rel)?;
 
         if is_dir {
-            create_unpack_dirs(&out_path)?;
+            ensure_dir(&out_path)?;
         } else {
             if let Some(parent) = out_path.parent() {
-                create_unpack_dirs(parent)?;
+                ensure_dir(parent)?;
             }
             let mut opts = fs::OpenOptions::new();
             #[cfg(unix)]
@@ -978,15 +1092,21 @@ fn unpack_tar_stream<R: Read>(
                         StorageError::Io(e)
                     }
                 })?;
+            // Accumulate short tar reads directly in the reusable write buffer.
+            let mut used = 0;
             loop {
                 check_cancelled(cancel)?;
-                let n = entry.read(&mut buf)?;
+                let n = entry.read(&mut buf[used..])?;
+                used += n;
+                if used > 0 && (n == 0 || used == buf.len()) {
+                    out_file.write_all(&buf[..used])?;
+                    if let Some(cb) = on_bytes.as_mut() {
+                        cb(used as u64);
+                    }
+                    used = 0;
+                }
                 if n == 0 {
                     break;
-                }
-                out_file.write_all(&buf[..n])?;
-                if let Some(ref mut cb) = on_bytes {
-                    cb(n as u64);
                 }
             }
             out_file.flush()?;
@@ -1120,9 +1240,10 @@ pub(crate) fn with_tar_reader<R: Read, T>(
     if !compressed {
         return parse(&mut input);
     }
-    let mut gzip = GzDecoder::new(input);
+    let mut input_buf = Zeroizing::new(vec![0; 64 * 1024]);
+    let mut gzip = GzDecoder::new(BufferedInput::new(input, &mut input_buf));
     let result = parse(&mut gzip)?;
-    let mut buf = zeroize::Zeroizing::new([0; 8192]);
+    let mut buf = Zeroizing::new(vec![0; 64 * 1024]);
     // Permit tar record padding even with tiny caller-supplied file limits.
     let mut remaining = limits.max_total_bytes.max(10 * 1024);
     loop {
@@ -1388,6 +1509,39 @@ mod tests {
 
         let err = super::collect_manifest(std::slice::from_ref(&folder), false, None).unwrap_err();
         assert!(matches!(err, crate::StorageError::InvalidPath(_)));
+    }
+
+    #[test]
+    fn manifest_matches_packed_size_after_write_via_another_hard_link() {
+        use std::{fs, io};
+        let dir = tempfile::tempdir().unwrap();
+        let folder = dir.path().join("src");
+        fs::create_dir(&folder).unwrap();
+        let source = folder.join("data.bin");
+        let alias = dir.path().join("alias.bin");
+        fs::write(&source, b"short").unwrap();
+        fs::hard_link(&source, &alias).unwrap();
+        let data = b"longer content written through the other name";
+        fs::write(&alias, data).unwrap();
+
+        let sources = [folder];
+        let meta = super::collect_manifest(&sources, false, None).unwrap();
+        assert_eq!(meta.original_size, data.len() as u64);
+        assert_eq!(meta.files.len(), 1);
+        assert_eq!(meta.files[0].size, data.len() as u64);
+        super::pack_sources_with_options(
+            &sources,
+            io::sink(),
+            false,
+            super::UnpackLimits::default(),
+            None,
+            None,
+            Some(&meta.files),
+            false,
+            |_| {},
+            |_| {},
+        )
+        .unwrap();
     }
 
     #[test]

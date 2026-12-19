@@ -125,7 +125,7 @@ fn make_progress_cb(
         let Ok(mut guard) = shared.lock() else {
             return;
         };
-        let snap: TransferSnapshot = guard.0.update_at(now, done, total);
+
         let is_final = done >= total;
         let should_send = is_final
             || match guard.1 {
@@ -133,6 +133,7 @@ fn make_progress_cb(
                 Some(last) => now.saturating_duration_since(last) >= PROGRESS_INTERVAL,
             };
         if should_send {
+            let snap: TransferSnapshot = guard.0.update_at(now, done, total);
             guard.1 = Some(now);
             drop(guard);
             send_scoped(&tx, &ctx, scope, WorkerUpdate::Progress(snap));

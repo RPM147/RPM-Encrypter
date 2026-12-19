@@ -9,7 +9,7 @@ use std::sync::atomic::{compiler_fence, Ordering};
 
 use eframe::egui;
 use image::{ImageFormat, ImageReader, Limits};
-use zeroize::Zeroizing;
+use zeroize::{Zeroize, Zeroizing};
 
 use crate::i18n::Strings;
 
@@ -316,7 +316,10 @@ pub fn format_hex_page(bytes: &[u8], page: usize, page_size: usize) -> String {
                 out.push(' ');
             }
             if let Some(&b) = chunk.get(i) {
-                let _ = write!(out, "{b:02x} ");
+                const HEX: &[u8; 16] = b"0123456789abcdef";
+                out.push(HEX[(b >> 4) as usize] as char);
+                out.push(HEX[(b & 15) as usize] as char);
+                out.push(' ');
             } else {
                 out.push_str("   ");
             }
@@ -338,7 +341,36 @@ pub fn format_hex_page(bytes: &[u8], page: usize, page_size: usize) -> String {
     out
 }
 
+#[derive(PartialEq)]
+struct LayoutKey {
+    page: usize,
+    active: usize,
+    epoch: u64,
+    numbers: bool,
+    font: egui::FontId,
+    normal: egui::Color32,
+    gutter: egui::Color32,
+}
+struct PageLayout {
+    key: LayoutKey,
+    job: egui::text::LayoutJob,
+}
+impl Drop for PageLayout {
+    fn drop(&mut self) {
+        self.job.text.zeroize();
+        self.job.sections.clear();
+    }
+}
+impl Drop for TextPreview {
+    fn drop(&mut self) {
+        self.search_query.zeroize();
+        self.last_searched_query.zeroize();
+    }
+}
+
 struct TextPreview {
+    layout: Option<Box<PageLayout>>,
+    search_epoch: u64,
     text: Zeroizing<String>,
     pages: Vec<(usize, usize)>,
     page_first_line: Vec<usize>,
@@ -359,6 +391,8 @@ impl TextPreview {
             text,
             pages,
             page_first_line,
+            layout: None,
+            search_epoch: 0,
             page: 0,
             show_line_numbers: true,
             search_query: String::new(),
@@ -373,7 +407,9 @@ impl TextPreview {
         if self.search_query == self.last_searched_query {
             return;
         }
-        self.last_searched_query = self.search_query.clone();
+        self.search_epoch = self.search_epoch.wrapping_add(1);
+        self.last_searched_query.zeroize();
+        self.last_searched_query.clone_from(&self.search_query);
         let (matches, truncated) = find_text_matches(
             &self.text,
             &self.search_query,
@@ -389,7 +425,8 @@ impl TextPreview {
     }
 
     fn set_search_query(&mut self, query: &str) {
-        self.search_query = query.to_owned();
+        self.search_query.zeroize();
+        self.search_query.push_str(query);
         self.sync_search();
     }
 
@@ -413,6 +450,26 @@ impl TextPreview {
         self.page = self.matches[self.active_match].page;
     }
 
+    fn cached_layout(&mut self, style: &egui::Style) -> egui::text::LayoutJob {
+        let key = LayoutKey {
+            page: self.page,
+            active: self.active_match,
+            epoch: self.search_epoch,
+            numbers: self.show_line_numbers,
+            font: egui::TextStyle::Monospace.resolve(style),
+            normal: style.visuals.text_color(),
+            gutter: style.visuals.weak_text_color(),
+        };
+        if self.layout.as_ref().is_none_or(|l| l.key != key) {
+            self.layout = Some(Box::new(PageLayout {
+                key,
+                job: self.build_page_layout(style),
+            }));
+        }
+        // egui takes ownership of its layout job.
+        self.layout.as_ref().unwrap().job.clone()
+    }
+
     fn build_page_layout(&self, style: &egui::Style) -> egui::text::LayoutJob {
         let mut job = egui::text::LayoutJob::default();
         let mono = egui::TextStyle::Monospace.resolve(style);
@@ -427,6 +484,12 @@ impl TextPreview {
 
         let (page_start, page_end) = self.pages[self.page];
         let slice = &self.text[page_start..page_end];
+        let extra = if self.show_line_numbers {
+            slice.lines().count().max(1) * 12
+        } else {
+            0
+        };
+        job.text.reserve(slice.len() + extra);
         if slice.is_empty() {
             if self.show_line_numbers {
                 job.append("    1 | ", 0.0, gutter_fmt);
@@ -545,6 +608,7 @@ impl Drop for ImagePreview {
 }
 
 struct HexPreview {
+    cached: Option<(usize, Zeroizing<String>)>,
     bytes: Zeroizing<Vec<u8>>,
     page: usize,
 }
@@ -568,6 +632,11 @@ pub struct PreviewState {
     content: Content,
 }
 
+impl Drop for PreviewState {
+    fn drop(&mut self) {
+        self.path.zeroize();
+    }
+}
 impl PreviewState {
     pub fn new(ctx: &egui::Context, path: String, bytes: Zeroizing<Vec<u8>>) -> Self {
         let size = bytes.len();
@@ -589,7 +658,11 @@ impl PreviewState {
                 drop(bytes);
                 Content::Image(ImagePreview::new(ctx, image))
             }
-            ClassifiedPreview::Binary => Content::Binary(HexPreview { bytes, page: 0 }),
+            ClassifiedPreview::Binary => Content::Binary(HexPreview {
+                bytes,
+                page: 0,
+                cached: None,
+            }),
             ClassifiedPreview::InvalidImage => {
                 drop(bytes);
                 Content::InvalidImage
@@ -771,7 +844,7 @@ impl PreviewState {
                         });
 
                         ui.add_space(4.0);
-                        let job = tp.build_page_layout(ui.style());
+                        let job = tp.cached_layout(ui.style());
                         egui::ScrollArea::both().max_height(380.).show(ui, |ui| {
                             ui.add(egui::Label::new(job).selectable(true));
                         });
@@ -866,7 +939,17 @@ impl PreviewState {
                         if hp.bytes.is_empty() {
                             ui.weak(s.preview_empty_binary);
                         } else {
-                            let hex_text = format_hex_page(&hp.bytes, hp.page, HEX_PAGE_BYTES);
+                            if hp.cached.as_ref().is_none_or(|(page, _)| *page != hp.page) {
+                                hp.cached = Some((
+                                    hp.page,
+                                    Zeroizing::new(format_hex_page(
+                                        &hp.bytes,
+                                        hp.page,
+                                        HEX_PAGE_BYTES,
+                                    )),
+                                ));
+                            }
+                            let hex_text = hp.cached.as_ref().unwrap().1.as_str();
                             egui::ScrollArea::both().max_height(380.).show(ui, |ui| {
                                 ui.add(
                                     egui::Label::new(egui::RichText::new(hex_text).monospace())
@@ -930,6 +1013,25 @@ mod tests {
         });
         // No renderer consumes texture uploads in this headless frame.
         output.textures_delta.clear();
+    }
+
+    #[test]
+    fn cached_text_layout_tracks_search_navigation_and_visuals() {
+        let mut tp = TextPreview::new(Zeroizing::new("one one two".to_string()));
+        let mut style = egui::Style::default();
+        for query in ["one", "two", ""] {
+            tp.set_search_query(query);
+            for numbers in [true, false] {
+                tp.show_line_numbers = numbers;
+                for visuals in [egui::Visuals::light(), egui::Visuals::dark()] {
+                    style.visuals = visuals;
+                    for _ in 0..2 {
+                        assert_eq!(tp.cached_layout(&style), tp.build_page_layout(&style));
+                        tp.next_match();
+                    }
+                }
+            }
+        }
     }
 
     #[test]

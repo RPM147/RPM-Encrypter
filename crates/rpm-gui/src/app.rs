@@ -498,7 +498,12 @@ impl RpmApp {
                     self.state.set_status(msg, false);
                 }
             } else {
-                ctx.request_repaint_after(Duration::from_millis(500));
+                let remaining = deadline.saturating_duration_since(now);
+                ctx.request_repaint_after(if self.state.active_tab == Tab::Password {
+                    remaining.min(Duration::from_millis(500))
+                } else {
+                    remaining
+                });
             }
         }
 
@@ -509,7 +514,10 @@ impl RpmApp {
             && self.state.has_sensitive_session_data()
             && !(self.state.busy && self.state.inspect.preview_pending.is_none())
         {
-            ctx.request_repaint_after(Duration::from_secs(1));
+            let limit = Duration::from_secs(u64::from(self.state.config.idle_clear_minutes) * 60);
+            ctx.request_repaint_after(
+                limit.saturating_sub(now.saturating_duration_since(self.state.last_activity)),
+            );
         }
 
         self.maybe_start_next_queued_job(ctx);
@@ -822,13 +830,13 @@ impl RpmApp {
                     .inner_margin(egui::Margin::symmetric(16, 8)),
             )
             .show(ui, |ui| {
-                if let Some(last) = self.state.last_action.clone() {
+                if let Some(last) = self.state.last_action.take() {
                     let mut dismiss = false;
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                         if ui.small_button("×").clicked() {
                             dismiss = true;
                         }
-                        if let Some(vault_path) = last.verify_vault {
+                        if let Some(vault_path) = &last.verify_vault {
                             let verify_btn = ui.add_enabled(
                                 !self.state.busy,
                                 egui::Button::new(s.btn_verify_now).small(),
@@ -846,7 +854,7 @@ impl RpmApp {
                                     self.tx.clone(),
                                     job_cancel,
                                     Some(scope),
-                                    vault_path,
+                                    vault_path.clone(),
                                     usize::from(self.state.config.pipeline_threads),
                                     self.state.config.language,
                                 );
@@ -865,8 +873,8 @@ impl RpmApp {
                             .on_hover_text(&last.summary);
                         });
                     });
-                    if dismiss {
-                        self.state.last_action = None;
+                    if !dismiss {
+                        self.state.last_action = Some(last);
                     }
                     ui.separator();
                 }

@@ -5,6 +5,7 @@ use std::path::Path;
 
 use rpm_core::FileManifestEntry;
 use rpm_storage::DEFAULT_PREVIEW_MAX_BYTES;
+use zeroize::{Zeroize, Zeroizing};
 
 use crate::i18n::Strings;
 
@@ -111,27 +112,42 @@ impl SizeFilter {
 }
 
 pub fn classify_file_category(path: &str) -> FileCategory {
-    let ext = Path::new(path)
-        .extension()
-        .and_then(|e| e.to_str())
-        .map(|e| e.to_ascii_lowercase());
-    match ext.as_deref() {
-        Some(
-            "txt" | "md" | "json" | "toml" | "yaml" | "yml" | "xml" | "csv" | "log" | "rs" | "py"
-            | "js" | "ts" | "tsx" | "jsx" | "c" | "h" | "cpp" | "hpp" | "java" | "go" | "html"
-            | "css" | "sql" | "sh" | "ps1" | "bat" | "ini" | "cfg" | "conf" | "env",
-        ) => FileCategory::Text,
-        Some("png" | "jpg" | "jpeg" | "webp" | "gif" | "bmp" | "svg" | "ico" | "tif" | "tiff") => {
-            FileCategory::Image
-        }
-        Some("zip" | "tar" | "gz" | "tgz" | "bz2" | "xz" | "7z" | "rar" | "vault") => {
-            FileCategory::Archive
-        }
-        Some(
-            "mp3" | "wav" | "flac" | "ogg" | "m4a" | "mp4" | "mkv" | "mov" | "avi" | "webm" | "pdf",
-        ) => FileCategory::Media,
-        _ => FileCategory::Other,
+    let Some(ext) = Path::new(path).extension().and_then(|e| e.to_str()) else {
+        return FileCategory::Other;
+    };
+    if [
+        "txt", "md", "json", "toml", "yaml", "yml", "xml", "csv", "log", "rs", "py", "js", "ts",
+        "tsx", "jsx", "c", "h", "cpp", "hpp", "java", "go", "html", "css", "sql", "sh", "ps1",
+        "bat", "ini", "cfg", "conf", "env",
+    ]
+    .iter()
+    .any(|s| ext.eq_ignore_ascii_case(s))
+    {
+        return FileCategory::Text;
     }
+    if [
+        "png", "jpg", "jpeg", "webp", "gif", "bmp", "svg", "ico", "tif", "tiff",
+    ]
+    .iter()
+    .any(|s| ext.eq_ignore_ascii_case(s))
+    {
+        return FileCategory::Image;
+    }
+    if ["zip", "tar", "gz", "tgz", "bz2", "xz", "7z", "rar", "vault"]
+        .iter()
+        .any(|s| ext.eq_ignore_ascii_case(s))
+    {
+        return FileCategory::Archive;
+    }
+    if [
+        "mp3", "wav", "flac", "ogg", "m4a", "mp4", "mkv", "mov", "avi", "webm", "pdf",
+    ]
+    .iter()
+    .any(|s| ext.eq_ignore_ascii_case(s))
+    {
+        return FileCategory::Media;
+    }
+    FileCategory::Other
 }
 
 pub fn category_badge(cat: FileCategory) -> &'static str {
@@ -326,5 +342,374 @@ pub fn set_folder_selection(
     }
     for child in node.dirs.values() {
         set_folder_selection(child, manifest, selected, select);
+    }
+}
+
+// Stable indices avoid copying full paths into the tree. Each folder refers to
+// a prefix of one manifest entry, even when that file is currently filtered out.
+
+struct EntryKey {
+    folded: Zeroizing<String>,
+    basename: Zeroizing<String>,
+    category: FileCategory,
+    parent: usize,
+    shown: bool,
+}
+
+#[derive(Default)]
+struct Folder {
+    path_entry: usize,
+    end: usize,
+    parent: usize,
+    children: Vec<usize>,
+    files: Vec<usize>,
+    count: usize,
+    selected: usize,
+    bytes: u64,
+    expanded: [bool; 2],
+}
+
+#[derive(Clone, Copy, Zeroize)]
+pub(crate) struct Row {
+    pub index: usize,
+    pub depth: usize,
+    pub folder: bool,
+}
+
+#[derive(Default)]
+pub(crate) struct ExplorerCache {
+    keys: Vec<EntryKey>,
+    dirs: Vec<Folder>,
+    pub indices: Vec<usize>,
+    pub rows: Vec<Row>,
+    pub selected_bytes: u64,
+    selection_len: usize,
+    query: Zeroizing<String>,
+    filters: Option<(FileCategoryFilter, SizeFilter)>,
+    mode: Option<ManifestViewMode>,
+    filtered: bool,
+    pub selection_dirty: bool,
+    rows_dirty: bool,
+}
+
+impl Drop for ExplorerCache {
+    fn drop(&mut self) {
+        self.indices.zeroize();
+        self.rows.zeroize();
+        self.selected_bytes.zeroize();
+        self.selection_len.zeroize();
+        for dir in &mut self.dirs {
+            dir.children.zeroize();
+            dir.files.zeroize();
+            dir.count.zeroize();
+            dir.selected.zeroize();
+            dir.bytes.zeroize();
+            dir.parent.zeroize();
+            dir.end.zeroize();
+            dir.path_entry.zeroize();
+            dir.expanded.zeroize();
+        }
+        for key in &mut self.keys {
+            key.shown.zeroize();
+            key.parent.zeroize();
+            key.category = FileCategory::Other;
+        }
+    }
+}
+
+impl ExplorerCache {
+    pub fn new(manifest: &[FileManifestEntry], open: bool) -> Self {
+        let mut cache = Self::default();
+        cache.dirs.push(Folder::default());
+        cache.keys.reserve_exact(manifest.len());
+        let mut lookup = BTreeMap::new();
+        for (i, e) in manifest.iter().enumerate() {
+            let mut parent = 0;
+            let mut parts = e
+                .path
+                .split(['/', '\\'])
+                .filter(|s| !s.is_empty())
+                .peekable();
+            while let Some(name) = parts.next() {
+                if parts.peek().is_none() {
+                    break;
+                }
+                parent = *lookup.entry((parent, name)).or_insert_with(|| {
+                    let idx = cache.dirs.len();
+                    let end = name.as_ptr() as usize - e.path.as_ptr() as usize + name.len();
+                    cache.dirs.push(Folder {
+                        parent,
+                        path_entry: i,
+                        end,
+                        expanded: [open, true],
+                        ..Default::default()
+                    });
+                    idx
+                });
+            }
+            cache.dirs[parent].files.push(i);
+            cache.keys.push(EntryKey {
+                folded: Zeroizing::new(fold_case_for_filter(&e.path)),
+                basename: Zeroizing::new(fold_case_for_filter(file_basename(&e.path))),
+                category: classify_file_category(&e.path),
+                parent,
+                shown: false,
+            });
+        }
+        for ((parent, _), idx) in lookup {
+            cache.dirs[parent].children.push(idx);
+        }
+        for dir in &mut cache.dirs {
+            dir.files.sort_unstable_by(|&a, &b| {
+                cache.keys[a]
+                    .basename
+                    .cmp(&cache.keys[b].basename)
+                    .then_with(|| manifest[a].path.cmp(&manifest[b].path))
+                    .then(a.cmp(&b))
+            });
+        }
+        cache
+    }
+    pub fn expand_all(&mut self, open: bool) {
+        for dir in &mut self.dirs {
+            dir.expanded[0] = open;
+        }
+        self.rows_dirty = true;
+    }
+    pub fn toggle(&mut self, i: usize) {
+        let open = &mut self.dirs[i].expanded[self.filtered as usize];
+        *open = !*open;
+        self.rows_dirty = true;
+    }
+    pub fn category(&self, i: usize) -> FileCategory {
+        self.keys[i].category
+    }
+    pub fn folder<'a>(
+        &self,
+        i: usize,
+        manifest: &'a [FileManifestEntry],
+    ) -> (&'a str, usize, usize, u64, bool) {
+        let d = &self.dirs[i];
+        (
+            &manifest[d.path_entry].path[..d.end],
+            d.count,
+            d.selected,
+            d.bytes,
+            d.expanded[self.filtered as usize],
+        )
+    }
+    pub fn select(
+        &mut self,
+        i: usize,
+        manifest: &[FileManifestEntry],
+        selected: &mut HashSet<String>,
+        check: bool,
+    ) {
+        let mut stack = vec![i];
+        while let Some(id) = stack.pop() {
+            let dir = &self.dirs[id];
+            stack.extend_from_slice(&dir.children);
+            for &idx in &dir.files {
+                if self.keys[idx].shown {
+                    let path = &manifest[idx].path;
+                    if check {
+                        selected.insert(path.clone());
+                    } else if let Some(mut old) = selected.take(path) {
+                        old.zeroize();
+                    }
+                }
+            }
+        }
+        self.selection_dirty = true;
+    }
+    pub fn refresh(
+        &mut self,
+        manifest: &[FileManifestEntry],
+        selected: &HashSet<String>,
+        query: &str,
+        filters: (FileCategoryFilter, SizeFilter),
+        mode: ManifestViewMode,
+    ) {
+        if self.keys.len() != manifest.len() || self.dirs.is_empty() {
+            *self = Self::new(manifest, manifest.len() <= 200);
+        }
+        let query = query.trim();
+        if self.filters != Some(filters) || self.query.as_str() != query {
+            self.query = Zeroizing::new(query.to_owned());
+            self.filters = Some(filters);
+            self.filtered = !query.is_empty() || filters != Default::default();
+            let folded = Zeroizing::new(fold_case_for_filter(query));
+            self.indices.zeroize();
+            for (i, k) in self.keys.iter_mut().enumerate() {
+                k.shown = filters.0.matches(k.category)
+                    && filters.1.matches(manifest[i].size)
+                    && (folded.is_empty() || k.folded.contains(folded.as_str()));
+                if k.shown {
+                    self.indices.push(i);
+                }
+            }
+            self.rows_dirty = true;
+            self.selection_dirty = true;
+        }
+        if self.selection_dirty || selected.len() != self.selection_len {
+            self.selection_len = selected.len();
+            self.selected_bytes = 0;
+            for d in &mut self.dirs {
+                d.count = 0;
+                d.selected = 0;
+                d.bytes = 0;
+            }
+            for (k, e) in self.keys.iter().zip(manifest) {
+                let checked = selected.contains(&e.path);
+                if checked {
+                    self.selected_bytes = self.selected_bytes.saturating_add(e.size);
+                }
+                if k.shown {
+                    let d = &mut self.dirs[k.parent];
+                    d.count += 1;
+                    d.selected += usize::from(checked);
+                    d.bytes = d.bytes.saturating_add(e.size);
+                }
+            }
+            for i in (1..self.dirs.len()).rev() {
+                let (before, after) = self.dirs.split_at_mut(i);
+                let d = &after[0];
+                let parent = &mut before[d.parent];
+                parent.count += d.count;
+                parent.selected += d.selected;
+                parent.bytes = parent.bytes.saturating_add(d.bytes);
+            }
+            self.selection_dirty = false;
+        }
+        if !self.rows_dirty && self.mode == Some(mode) {
+            return;
+        }
+        self.mode = Some(mode);
+        self.rows_dirty = false;
+        self.rows.zeroize();
+        if mode == ManifestViewMode::Flat {
+            self.rows.extend(self.indices.iter().map(|&index| Row {
+                index,
+                depth: 0,
+                folder: false,
+            }));
+            return;
+        }
+        if self.dirs.is_empty() || self.indices.is_empty() {
+            return;
+        }
+        // Explicit stack keeps hostile deeply nested metadata off the call stack.
+        let mut stack = vec![Row {
+            index: 0,
+            depth: 0,
+            folder: true,
+        }];
+        while let Some(row) = stack.pop() {
+            if !row.folder {
+                self.rows.push(row);
+                continue;
+            }
+            let dir = &self.dirs[row.index];
+            if dir.count == 0 {
+                continue;
+            }
+            let mut depth = row.depth;
+            if row.index != 0 {
+                self.rows.push(row);
+                if !dir.expanded[self.filtered as usize] {
+                    continue;
+                }
+                depth += 1;
+            }
+            stack.extend(
+                dir.files
+                    .iter()
+                    .rev()
+                    .filter(|&&i| self.keys[i].shown)
+                    .map(|&index| Row {
+                        index,
+                        depth,
+                        folder: false,
+                    }),
+            );
+            stack.extend(dir.children.iter().rev().map(|&index| Row {
+                index,
+                depth,
+                folder: true,
+            }));
+        }
+    }
+}
+
+#[cfg(test)]
+mod cache_tests {
+    use super::*;
+
+    #[test]
+    fn select_all_filtered_handles_fresh_and_reset_empty_trees() {
+        let mut inspect = crate::state::InspectFields::default();
+        assert_eq!(inspect.view_mode, ManifestViewMode::Tree);
+        inspect.select_all_filtered();
+        assert!(inspect.selected_paths.is_empty());
+        assert!(inspect.explorer.rows.is_empty());
+
+        inspect.set_manifest(
+            "sample.vault".into(),
+            vec![FileManifestEntry {
+                path: "docs/file".into(),
+                size: 42,
+                modified_unix: 0,
+            }],
+        );
+        inspect.select_all_filtered();
+        assert!(inspect.selected_paths.contains("docs/file"));
+        inspect.refresh_explorer();
+        assert_eq!(inspect.explorer.selected_bytes, 42);
+
+        inspect.reset_manifest();
+        inspect.select_all_filtered();
+        assert!(inspect.selected_paths.is_empty());
+        assert!(inspect.explorer.rows.is_empty());
+        assert!(inspect.explorer.indices.is_empty());
+        assert_eq!(inspect.explorer.selected_bytes, 0);
+    }
+
+    #[test]
+    fn filtered_tree_selection_expansion_and_sort_are_consistent() {
+        let manifest: Vec<_> = ["docs/İz.TXT", "docs/A.txt", "docs/sub/a.png", "other.bin"]
+            .iter()
+            .enumerate()
+            .map(|(i, path)| FileManifestEntry {
+                path: path.to_string(),
+                size: 1 << i,
+                modified_unix: 0,
+            })
+            .collect();
+        let mut cache = ExplorerCache::new(&manifest, false);
+        let mut selected = HashSet::new();
+        let tree = ManifestViewMode::Tree;
+        cache.refresh(&manifest, &selected, "", Default::default(), tree);
+        assert_eq!(cache.rows.len(), 2);
+        let docs = cache.rows[0].index;
+        cache.toggle(docs);
+        cache.refresh(&manifest, &selected, "", Default::default(), tree);
+        assert_eq!(cache.rows.len(), 5);
+        assert_eq!(cache.rows[2].index, 1);
+        let filters = (FileCategoryFilter::Text, SizeFilter::All);
+        cache.refresh(&manifest, &selected, "iz", filters, tree);
+        assert_eq!(cache.indices, [0]);
+        cache.select(docs, &manifest, &mut selected, true);
+        cache.refresh(&manifest, &selected, "", Default::default(), tree);
+        assert_eq!(cache.folder(docs, &manifest), ("docs", 3, 1, 7, true));
+        assert_eq!(cache.selected_bytes, 1);
+        cache.expand_all(true);
+        cache.refresh(&manifest, &selected, "", Default::default(), tree);
+        assert_eq!(cache.rows.len(), 6);
+        cache.refresh(&manifest, &selected, "", filters, ManifestViewMode::Flat);
+        assert_eq!(cache.indices, [0, 1]);
+        assert_eq!(cache.rows.len(), 2);
+        cache.select(docs, &manifest, &mut selected, false);
+        cache.refresh(&manifest, &selected, "", filters, ManifestViewMode::Flat);
+        assert_eq!(cache.selected_bytes, 0);
     }
 }

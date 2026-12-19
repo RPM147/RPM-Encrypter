@@ -869,7 +869,12 @@ impl SplitVolumeReader {
                 .active_file
                 .as_mut()
                 .ok_or_else(|| io::Error::other("split volume reader missing active part file"))?;
-            reader.seek(SeekFrom::Start(offset_in_part))?;
+            let delta = i128::from(offset_in_part) - i128::from(self.active_file_pos);
+            if let Ok(delta) = i64::try_from(delta) {
+                reader.seek_relative(delta)?;
+            } else {
+                reader.seek(SeekFrom::Start(offset_in_part))?;
+            }
             self.active_file_pos = offset_in_part;
         }
         self.active_file
@@ -883,7 +888,12 @@ impl Read for SplitVolumeReader {
         if buf.is_empty() || self.pos >= self.set.total_len {
             return Ok(0);
         }
-        let idx = self.cum_ends.partition_point(|&end| end <= self.pos);
+        let idx = self
+            .active_idx
+            .filter(|&i| {
+                self.pos < self.cum_ends[i] && (i == 0 || self.pos >= self.cum_ends[i - 1])
+            })
+            .unwrap_or_else(|| self.cum_ends.partition_point(|&end| end <= self.pos));
         if idx >= self.set.parts.len() {
             return Ok(0);
         }

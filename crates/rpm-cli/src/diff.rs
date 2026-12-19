@@ -109,6 +109,8 @@ impl DiffArgs {
             stdin,
         )?;
         let diff = diff_metadata(&a, &b)?;
+        let mut buf = crate::ReportBuffer::new(stdout);
+        let stdout = buf.writer();
         if self.json {
             serde_json::to_writer_pretty(&mut *stdout, &diff)?;
             writeln!(stdout)?;
@@ -136,6 +138,7 @@ impl DiffArgs {
                 )?;
             }
         }
+        stdout.flush()?;
         Ok(())
     }
 }

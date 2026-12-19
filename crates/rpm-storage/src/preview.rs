@@ -16,13 +16,19 @@ use crate::{pipe::bounded_pipe, StorageError, UnpackLimits};
 pub const DEFAULT_PREVIEW_MAX_BYTES: usize = 16 * 1024 * 1024;
 
 fn relative_path(raw: &str, depth: usize) -> Result<PathBuf, StorageError> {
-    let normalized = raw.replace('\\', "/");
+    let owned;
+    let normalized = if raw.contains('\\') {
+        owned = raw.replace('\\', "/");
+        owned.as_str()
+    } else {
+        raw
+    };
     if normalized.as_bytes().get(1) == Some(&b':') {
         return Err(StorageError::InvalidPath(
             "drive-qualified archive path".into(),
         ));
     }
-    sanitize_archive_path(Path::new(&normalized), depth)
+    sanitize_archive_path(Path::new(normalized), depth)
 }
 
 fn read_member(
@@ -52,6 +58,7 @@ fn read_member(
             let total_len = entry.size() as usize;
             let mut bytes = Zeroizing::new(vec![0; total_len]);
             let mut filled = 0usize;
+            let mut reported = 0;
             while filled < total_len {
                 if cancel.load(Ordering::Relaxed) {
                     return Err(StorageError::Cancelled);
@@ -66,7 +73,10 @@ fn read_member(
                     }
                     Ok(n) => {
                         filled += n;
-                        on_bytes(n as u64);
+                        if filled - reported >= 64 * 1024 || filled == total_len {
+                            on_bytes((filled - reported) as u64);
+                            reported = filled;
+                        }
                     }
                     Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
                     Err(e) => return Err(StorageError::Io(e)),
@@ -179,7 +189,7 @@ pub fn extract_entry_to_memory_v5_with_options<'a>(
     }
     let compressed = unlocked.is_compressed();
     let total = unlocked.metadata().original_size;
-    let (mut writer, mut reader) = bounded_pipe(2);
+    let (mut writer, mut reader) = bounded_pipe(8);
     let stop = Arc::clone(&cancel);
     let progress_worker = Arc::clone(&progress);
     let worker = std::thread::spawn(move || {
@@ -199,12 +209,12 @@ pub fn extract_entry_to_memory_v5_with_options<'a>(
             },
         )?;
         // A tar end marker can precede the final authenticated frame.
-        let mut scratch = Zeroizing::new([0u8; 8192]);
+        let mut scratch = Zeroizing::new(vec![0u8; 64 * 1024]);
         loop {
             if stop.load(Ordering::Relaxed) {
                 return Err(StorageError::Cancelled);
             }
-            if reader.read(&mut *scratch)? == 0 {
+            if reader.read(&mut scratch)? == 0 {
                 break;
             }
         }

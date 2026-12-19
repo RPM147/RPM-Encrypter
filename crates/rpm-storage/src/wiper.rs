@@ -9,14 +9,15 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 
 use rand::rngs::OsRng;
-use rand::RngCore;
+use rand::{rngs::StdRng, RngCore, SeedableRng};
 use sha2::{Digest, Sha256};
+use zeroize::Zeroizing;
 
 use crate::error::StorageError;
 use crate::split::{path_dedup_key, PathDedupKey};
 
-const WIPE_CHUNK: usize = 256 * 1024;
-const HASH_CHUNK: usize = 64 * 1024;
+const WIPE_CHUNK: usize = 1024 * 1024;
+const HASH_CHUNK: usize = 256 * 1024;
 
 fn is_cancelled(cancel: Option<&AtomicBool>) -> bool {
     cancel.is_some_and(|c| c.load(Ordering::Relaxed))
@@ -29,6 +30,9 @@ fn is_cancelled(cancel: Option<&AtomicBool>) -> bool {
 pub(crate) fn long_fs_path(path: &Path) -> Cow<'_, Path> {
     use std::os::windows::ffi::OsStrExt;
 
+    if path.is_absolute() && path.as_os_str().len() < 240 {
+        return Cow::Borrowed(path);
+    }
     let s = path.as_os_str().to_string_lossy();
     if s.starts_with(r"\\?\") || s.starts_with(r"\\.\") {
         return Cow::Borrowed(path);
@@ -74,6 +78,7 @@ pub struct FileIdentity {
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct FileHandleInfo {
+    pub is_file: bool,
     pub identity: FileIdentity,
     pub nlink: u64,
     pub len: u64,
@@ -128,6 +133,9 @@ pub(crate) fn file_handle_info(file: &File) -> io::Result<FileHandleInfo> {
 
     Ok(FileHandleInfo {
         identity,
+        is_file: info.dwFileAttributes
+            & windows_sys::Win32::Storage::FileSystem::FILE_ATTRIBUTE_DIRECTORY
+            == 0,
         nlink: u64::from(info.nNumberOfLinks),
         len: (u64::from(info.nFileSizeHigh) << 32) | u64::from(info.nFileSizeLow),
     })
@@ -139,6 +147,7 @@ pub(crate) fn file_handle_info(file: &File) -> io::Result<FileHandleInfo> {
 
     let meta = file.metadata()?;
     Ok(FileHandleInfo {
+        is_file: meta.is_file(),
         identity: FileIdentity {
             volume_id: meta.dev(),
             file_id: meta.ino(),
@@ -199,13 +208,13 @@ fn windows_is_symlink_reparse(file: &File, fs_path: &Path) -> bool {
     }
 }
 
-fn open_regular_file_opts(
+fn open_regular_with_metadata(
     path: &Path,
     writable: bool,
     share_write: bool,
     request_delete: bool,
     allow_share_delete: bool,
-) -> Result<File, OpenRegularError> {
+) -> Result<(File, Option<fs::Metadata>), OpenRegularError> {
     #[cfg(windows)]
     {
         use std::os::windows::fs::{MetadataExt, OpenOptionsExt};
@@ -243,12 +252,9 @@ fn open_regular_file_opts(
 
         let file = open_once(true).map_err(OpenRegularError::Io)?;
 
-        let is_reparse = file
-            .metadata()
-            .map(|m| (m.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT) != 0)
-            .unwrap_or(false);
-        if !is_reparse {
-            return Ok(file);
+        let meta = file.metadata().map_err(OpenRegularError::Io)?;
+        if meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT == 0 {
+            return Ok((file, Some(meta)));
         }
         if windows_is_symlink_reparse(&file, &fs_path) {
             return Err(OpenRegularError::Symlink);
@@ -259,7 +265,7 @@ fn open_regular_file_opts(
         if windows_is_symlink_reparse(&reopened, &fs_path) {
             return Err(OpenRegularError::Symlink);
         }
-        Ok(reopened)
+        Ok((reopened, None))
     }
     #[cfg(unix)]
     {
@@ -272,7 +278,7 @@ fn open_regular_file_opts(
             .custom_flags(libc::O_NOFOLLOW)
             .open(path)
         {
-            Ok(f) => Ok(f),
+            Ok(f) => Ok((f, None)),
             Err(err) if err.raw_os_error() == Some(libc::ELOOP) => Err(OpenRegularError::Symlink),
             Err(err) => Err(OpenRegularError::Io(err)),
         }
@@ -284,16 +290,26 @@ fn open_regular_file_opts(
             .read(true)
             .write(writable)
             .open(path)
+            .map(|f| (f, None))
             .map_err(OpenRegularError::Io)
     }
 }
 
-fn open_regular_file(
+fn open_regular_file_opts(
     path: &Path,
     writable: bool,
     share_write: bool,
+    request_delete: bool,
+    allow_share_delete: bool,
 ) -> Result<File, OpenRegularError> {
-    open_regular_file_opts(path, writable, share_write, false, true)
+    open_regular_with_metadata(
+        path,
+        writable,
+        share_write,
+        request_delete,
+        allow_share_delete,
+    )
+    .map(|(file, _)| file)
 }
 
 /// Delete an already-verified open file handle atomically on Windows via
@@ -353,8 +369,15 @@ fn delete_open_file(file: File, fs_path: &Path) -> io::Result<()> {
 
 /// Open a regular file read-only without following symlinks (used by packager to close
 /// symlink-swap TOCTOU windows between `symlink_metadata` and `File::open`).
-pub(crate) fn open_regular_nofollow_readonly(path: &Path) -> Result<File, OpenRegularError> {
-    open_regular_file(path, false, true)
+pub(crate) fn open_regular_nofollow_readonly(
+    path: &Path,
+) -> Result<(File, fs::Metadata), OpenRegularError> {
+    let (file, metadata) = open_regular_with_metadata(path, false, true, false, true)?;
+    let metadata = match metadata {
+        Some(m) => m,
+        None => file.metadata().map_err(OpenRegularError::Io)?,
+    };
+    Ok((file, metadata))
 }
 
 #[cfg(unix)]
@@ -374,28 +397,26 @@ fn unix_path_identity_changed(_fs_path: &Path, _expected: FileIdentity) -> bool 
 }
 
 fn inspect_unwritable_change(
+    hash_buf: &mut [u8],
     path: &Path,
     rec: &PackedFileRecord,
     cancel: Option<&AtomicBool>,
 ) -> Result<Option<WipePreservedReason>, StorageError> {
-    let mut ro = match open_regular_file(path, false, true) {
+    let mut ro = match open_regular_file_opts(path, false, true, false, true) {
         Ok(f) => f,
         Err(OpenRegularError::Symlink) => return Ok(Some(WipePreservedReason::IdentityChanged)),
         Err(OpenRegularError::Io(_)) => return Ok(None),
     };
-    if !ro.metadata().map(|m| m.is_file()).unwrap_or(false) {
-        return Ok(Some(WipePreservedReason::IdentityChanged));
-    }
     let Ok(info) = file_handle_info(&ro) else {
         return Ok(None);
     };
-    if info.identity != rec.identity {
+    if !info.is_file || info.identity != rec.identity {
         return Ok(Some(WipePreservedReason::IdentityChanged));
     }
     if info.len != rec.size {
         return Ok(Some(WipePreservedReason::ContentChanged));
     }
-    match hash_open_file(&mut ro, cancel) {
+    match hash_open_file(hash_buf, &mut ro, cancel) {
         Ok((actual_len, actual_sha)) => {
             if actual_len != rec.size || actual_sha != rec.sha256 {
                 Ok(Some(WipePreservedReason::ContentChanged))
@@ -409,18 +430,19 @@ fn inspect_unwritable_change(
 }
 
 fn hash_open_file(
+    buf: &mut [u8],
     file: &mut File,
     cancel: Option<&AtomicBool>,
 ) -> Result<(u64, [u8; 32]), StorageError> {
     file.seek(SeekFrom::Start(0))?;
     let mut hasher = Sha256::new();
-    let mut buf = [0u8; HASH_CHUNK];
+
     let mut total = 0u64;
     loop {
         if is_cancelled(cancel) {
             return Err(StorageError::Cancelled);
         }
-        let n = file.read(&mut buf)?;
+        let n = file.read(buf)?;
         if n == 0 {
             break;
         }
@@ -431,6 +453,7 @@ fn hash_open_file(
 }
 
 fn overwrite_open_file(
+    buf: &mut Zeroizing<Vec<u8>>,
     file: &mut File,
     len: u64,
     passes: u8,
@@ -439,19 +462,27 @@ fn overwrite_open_file(
     if len == 0 {
         return Ok(());
     }
-    let mut buf = vec![0u8; WIPE_CHUNK.min(len as usize)];
+    let needed = len.min(WIPE_CHUNK as u64) as usize;
+    if buf.len() < needed {
+        *buf = Zeroizing::new(vec![0; needed]);
+    }
     for _pass in 0..passes {
         if is_cancelled(cancel) {
             return Err(StorageError::Cancelled);
         }
         file.seek(SeekFrom::Start(0))?;
+        let mut rng = {
+            let mut seed = Zeroizing::new([0u8; 32]);
+            OsRng.try_fill_bytes(&mut *seed).map_err(io::Error::other)?;
+            StdRng::from_seed(*seed)
+        };
         let mut remaining = len;
         while remaining > 0 {
             if is_cancelled(cancel) {
                 return Err(StorageError::Cancelled);
             }
-            let step = buf.len().min(remaining as usize);
-            OsRng.fill_bytes(&mut buf[..step]);
+            let step = remaining.min(buf.len() as u64) as usize;
+            rng.fill_bytes(&mut buf[..step]);
             file.write_all(&buf[..step])?;
             remaining -= step as u64;
         }
@@ -590,6 +621,14 @@ impl SecureWiper {
         path: &Path,
         cancel: Option<&AtomicBool>,
     ) -> Result<FileWipeOutcome, StorageError> {
+        self.wipe_file_detailed_buffered(path, cancel, &mut Zeroizing::new(Vec::new()))
+    }
+    fn wipe_file_detailed_buffered(
+        &self,
+        path: &Path,
+        cancel: Option<&AtomicBool>,
+        overwrite_buf: &mut Zeroizing<Vec<u8>>,
+    ) -> Result<FileWipeOutcome, StorageError> {
         if is_cancelled(cancel) {
             return Err(StorageError::Cancelled);
         }
@@ -613,10 +652,10 @@ impl SecureWiper {
             }
             Err(OpenRegularError::Io(err)) => return Err(StorageError::Io(err)),
         };
-        if !ro.metadata()?.is_file() {
+        let info = file_handle_info(&ro)?;
+        if !info.is_file {
             return Ok(FileWipeOutcome::SkippedNonFile);
         }
-        let info = file_handle_info(&ro)?;
 
         if info.nlink > 1 {
             if is_cancelled(cancel) {
@@ -650,10 +689,10 @@ impl SecureWiper {
             }
             Err(OpenRegularError::Io(err)) => return Err(StorageError::Io(err)),
         };
-        if !wf.metadata()?.is_file() {
+        let winfo = file_handle_info(&wf)?;
+        if !winfo.is_file {
             return Ok(FileWipeOutcome::SkippedNonFile);
         }
-        let winfo = file_handle_info(&wf)?;
         if winfo.nlink > 1 {
             if is_cancelled(cancel) {
                 return Err(StorageError::Cancelled);
@@ -669,7 +708,7 @@ impl SecureWiper {
         }
 
         if winfo.len > 0 {
-            overwrite_open_file(&mut wf, winfo.len, self.passes, cancel)?;
+            overwrite_open_file(overwrite_buf, &mut wf, winfo.len, self.passes, cancel)?;
         }
 
         if is_cancelled(cancel) {
@@ -696,8 +735,10 @@ impl SecureWiper {
             return Err(StorageError::Cancelled);
         }
 
+        let hash_buf = &mut Zeroizing::new(vec![0; HASH_CHUNK])[..];
+        let overwrite_buf = &mut Zeroizing::new(Vec::new());
         let mut report = WipeReport::default();
-        let mut handled_file_keys: HashSet<PathDedupKey> = HashSet::new();
+        let mut handled_file_keys: HashSet<PathDedupKey> = HashSet::with_capacity(plan.files.len());
         let mut reported_preserved_keys: HashSet<PathDedupKey> = HashSet::new();
 
         for rec in &plan.files {
@@ -743,7 +784,9 @@ impl SecureWiper {
                 }
                 Err(OpenRegularError::Io(err)) if err.kind() == io::ErrorKind::NotFound => continue,
                 Err(OpenRegularError::Io(err)) => {
-                    if let Some(reason) = inspect_unwritable_change(&rec.path, rec, cancel)? {
+                    if let Some(reason) =
+                        inspect_unwritable_change(hash_buf, &rec.path, rec, cancel)?
+                    {
                         report.preserved.push(WipePreservedEntry {
                             path: rec.path.clone(),
                             reason,
@@ -756,15 +799,6 @@ impl SecureWiper {
                 }
             };
 
-            if !ro.metadata().map(|m| m.is_file()).unwrap_or(false) {
-                report.preserved.push(WipePreservedEntry {
-                    path: rec.path.clone(),
-                    reason: WipePreservedReason::IdentityChanged,
-                });
-                reported_preserved_keys.insert(key);
-                continue;
-            }
-
             let info = match file_handle_info(&ro) {
                 Ok(info) => info,
                 Err(err) => {
@@ -774,7 +808,7 @@ impl SecureWiper {
                 }
             };
 
-            if info.identity != rec.identity {
+            if !info.is_file || info.identity != rec.identity {
                 report.preserved.push(WipePreservedEntry {
                     path: rec.path.clone(),
                     reason: WipePreservedReason::IdentityChanged,
@@ -800,7 +834,7 @@ impl SecureWiper {
             // Hard-linked or zero-byte files never need write access: verify digest read-only,
             // then unlink only the selected path.
             if info.nlink > 1 || info.len == 0 {
-                let (actual_len, actual_sha) = match hash_open_file(&mut ro, cancel) {
+                let (actual_len, actual_sha) = match hash_open_file(hash_buf, &mut ro, cancel) {
                     Ok(res) => res,
                     Err(StorageError::Cancelled) => return Err(StorageError::Cancelled),
                     Err(err) => {
@@ -868,7 +902,9 @@ impl SecureWiper {
                 }
                 Err(OpenRegularError::Io(err)) if err.kind() == io::ErrorKind::NotFound => continue,
                 Err(OpenRegularError::Io(err)) => {
-                    if let Some(reason) = inspect_unwritable_change(&rec.path, rec, cancel)? {
+                    if let Some(reason) =
+                        inspect_unwritable_change(hash_buf, &rec.path, rec, cancel)?
+                    {
                         report.preserved.push(WipePreservedEntry {
                             path: rec.path.clone(),
                             reason,
@@ -881,15 +917,6 @@ impl SecureWiper {
                 }
             };
 
-            if !wf.metadata().map(|m| m.is_file()).unwrap_or(false) {
-                report.preserved.push(WipePreservedEntry {
-                    path: rec.path.clone(),
-                    reason: WipePreservedReason::IdentityChanged,
-                });
-                reported_preserved_keys.insert(key);
-                continue;
-            }
-
             let winfo = match file_handle_info(&wf) {
                 Ok(info) => info,
                 Err(err) => {
@@ -899,7 +926,7 @@ impl SecureWiper {
                 }
             };
 
-            if winfo.identity != rec.identity {
+            if !winfo.is_file || winfo.identity != rec.identity {
                 report.preserved.push(WipePreservedEntry {
                     path: rec.path.clone(),
                     reason: WipePreservedReason::IdentityChanged,
@@ -922,7 +949,7 @@ impl SecureWiper {
                 continue;
             }
 
-            let (actual_len, actual_sha) = match hash_open_file(&mut wf, cancel) {
+            let (actual_len, actual_sha) = match hash_open_file(hash_buf, &mut wf, cancel) {
                 Ok(res) => res,
                 Err(StorageError::Cancelled) => return Err(StorageError::Cancelled),
                 Err(err) => {
@@ -985,7 +1012,13 @@ impl SecureWiper {
             }
 
             if pre_overwrite_info.len > 0 {
-                match overwrite_open_file(&mut wf, pre_overwrite_info.len, self.passes, cancel) {
+                match overwrite_open_file(
+                    overwrite_buf,
+                    &mut wf,
+                    pre_overwrite_info.len,
+                    self.passes,
+                    cancel,
+                ) {
                     Ok(()) => {}
                     Err(StorageError::Cancelled) => return Err(StorageError::Cancelled),
                     Err(err) => {
@@ -1019,7 +1052,7 @@ impl SecureWiper {
             }
         }
 
-        let mut handled_dir_keys: HashSet<PathDedupKey> = HashSet::new();
+        let mut handled_dir_keys: HashSet<PathDedupKey> = HashSet::with_capacity(plan.dirs.len());
         for dir in plan.dirs.iter().rev() {
             if is_cancelled(cancel) {
                 return Err(StorageError::Cancelled);
@@ -1152,6 +1185,14 @@ impl SecureWiper {
         dir: &Path,
         cancel: Option<&AtomicBool>,
     ) -> Result<(), StorageError> {
+        self.wipe_folder_cancellable_buffered(dir, cancel, &mut Zeroizing::new(Vec::new()))
+    }
+    fn wipe_folder_cancellable_buffered(
+        &self,
+        dir: &Path,
+        cancel: Option<&AtomicBool>,
+        overwrite_buf: &mut Zeroizing<Vec<u8>>,
+    ) -> Result<(), StorageError> {
         if is_cancelled(cancel) {
             return Err(StorageError::Cancelled);
         }
@@ -1175,9 +1216,9 @@ impl SecureWiper {
             if cmeta.file_type().is_symlink() {
                 let _ = fs::remove_file(long_fs_path(&p));
             } else if cmeta.is_dir() {
-                self.wipe_folder_cancellable(&p, cancel)?;
+                self.wipe_folder_cancellable_buffered(&p, cancel, overwrite_buf)?;
             } else if cmeta.is_file() {
-                self.wipe_file_cancellable(&p, cancel)?;
+                self.wipe_file_detailed_buffered(&p, cancel, overwrite_buf)?;
             }
         }
         if is_cancelled(cancel) {

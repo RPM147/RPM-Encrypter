@@ -2,7 +2,7 @@
 
 use std::io::{Read, Write};
 
-use aes_gcm::aead::{Aead, KeyInit, Payload};
+use aes_gcm::aead::{Aead, AeadInPlace, KeyInit, Payload};
 use aes_gcm::{Aes256Gcm, Nonce};
 use base64::engine::general_purpose::STANDARD as B64;
 use base64::Engine;
@@ -304,13 +304,21 @@ pub(crate) fn metadata_len(len: usize) -> Result<u32, CryptoError> {
     u32::try_from(len).map_err(|_| metadata_limit())
 }
 
-// Limit JSON while serializing, before allocating a second copy for AEAD.
+// Bound every write and scrub the old allocation on growth, leaving room for the tag.
 pub(crate) fn metadata_json(metadata: &VaultMetadata) -> Result<Zeroizing<Vec<u8>>, CryptoError> {
     struct Bounded(Zeroizing<Vec<u8>>);
     impl Write for Bounded {
         fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
             if bytes.len() > MAX_HEADER_SIZE - AES_TAG_SIZE - self.0.len() {
                 return Err(std::io::ErrorKind::FileTooLarge.into());
+            }
+            let needed = self.0.len() + bytes.len() + AES_TAG_SIZE;
+            if needed > self.0.capacity() {
+                let mut larger = Zeroizing::new(Vec::with_capacity(
+                    needed.max(self.0.capacity() * 2).min(MAX_HEADER_SIZE),
+                ));
+                larger.extend_from_slice(&self.0);
+                self.0 = larger;
             }
             self.0.extend_from_slice(bytes);
             Ok(bytes.len())
@@ -319,7 +327,9 @@ pub(crate) fn metadata_json(metadata: &VaultMetadata) -> Result<Zeroizing<Vec<u8
             Ok(())
         }
     }
-    let mut out = Bounded(Zeroizing::new(Vec::new()));
+    let mut out = Bounded(Zeroizing::new(Vec::with_capacity(
+        (256 + metadata.files.len().saturating_mul(96).min(MAX_HEADER_SIZE)).min(MAX_HEADER_SIZE),
+    )));
     serde_json::to_writer(&mut out, metadata).map_err(|_| metadata_limit())?;
     Ok(out.0)
 }
@@ -329,21 +339,15 @@ pub fn encrypt_metadata(
     metadata: &VaultMetadata,
     payload_ctx: &[u8; 32],
 ) -> Result<([u8; AES_NONCE_SIZE], Vec<u8>), CryptoError> {
-    let meta_json = metadata_json(metadata)?;
+    let mut meta_json = metadata_json(metadata)?;
     let mut nonce = [0u8; AES_NONCE_SIZE];
     OsRng.fill_bytes(&mut nonce);
     let cipher =
         Aes256Gcm::new_from_slice(dek.as_bytes()).map_err(|_| CryptoError::CryptoFailure)?;
-    let enc = cipher
-        .encrypt(
-            Nonce::from_slice(&nonce),
-            Payload {
-                msg: &meta_json,
-                aad: payload_ctx,
-            },
-        )
+    cipher
+        .encrypt_in_place(Nonce::from_slice(&nonce), payload_ctx, &mut *meta_json)
         .map_err(|_| CryptoError::CryptoFailure)?;
-    Ok((nonce, enc))
+    Ok((nonce, std::mem::take(&mut *meta_json)))
 }
 
 pub fn decrypt_metadata(
@@ -509,11 +513,7 @@ pub fn random_dek() -> SecretKey {
 pub fn random_vault_id() -> String {
     let mut raw = [0u8; 16];
     OsRng.fill_bytes(&mut raw);
-    let mut s = String::with_capacity(32);
-    for b in raw {
-        s.push_str(&format!("{b:02x}"));
-    }
-    s
+    crate::stealth::id_string(&raw)
 }
 
 #[derive(Clone, Copy)]

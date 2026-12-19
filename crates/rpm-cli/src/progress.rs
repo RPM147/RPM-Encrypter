@@ -218,7 +218,7 @@ fn emit_line(target: &Target, pad: usize, line: &str) {
         Target::Silent => {}
         Target::LiveStderr => {
             let mut err = io::stderr();
-            let _ = write!(err, "\r{line}{}", " ".repeat(pad));
+            let _ = write!(err, "\r{line}{:pad$}", "");
             let _ = err.flush();
         }
         Target::Buffered(buf) => {
@@ -268,7 +268,7 @@ impl CliProgressReporter {
             let Ok(mut st) = state.lock() else {
                 return;
             };
-            let snap = st.meter.update_at(now, done, total);
+
             let is_final = done >= total;
             if st.final_written && is_final {
                 return;
@@ -281,6 +281,7 @@ impl CliProgressReporter {
             if !due {
                 return;
             }
+            let snap = st.meter.update_at(now, done, total);
             let line = format_progress_line(&st.label, &snap);
             let pad = st.max_len.saturating_sub(line.len());
             st.max_len = st.max_len.max(line.len());

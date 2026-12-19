@@ -40,10 +40,30 @@ use rpm_storage::{
     RecoverySheetInfo, SecureWiper, SplitDiscoveryCache, StorageError, WipePreservedReason,
     WipeReport,
 };
-use zeroize::Zeroizing;
+use zeroize::{Zeroize, Zeroizing};
 
 use progress::CliProgressReporter;
 pub use progress::ProgressMode;
+
+// BufWriter::flush clears the logical length but may retain plaintext
+// manifest paths in spare capacity. Recover and scrub it even on early exit.
+struct ReportBuffer<W: Write>(Option<std::io::BufWriter<W>>);
+impl<W: Write> ReportBuffer<W> {
+    fn new(writer: W) -> Self {
+        Self(Some(std::io::BufWriter::with_capacity(64 * 1024, writer)))
+    }
+    fn writer(&mut self) -> &mut std::io::BufWriter<W> {
+        self.0.as_mut().expect("buffer exists until drop")
+    }
+}
+impl<W: Write> Drop for ReportBuffer<W> {
+    fn drop(&mut self) {
+        if let Some(writer) = self.0.take() {
+            let (_, buf) = writer.into_parts();
+            buf.unwrap_or_else(|err| err.into_inner()).zeroize();
+        }
+    }
+}
 
 #[derive(Parser, Debug)]
 #[command(
@@ -1634,22 +1654,19 @@ where
             ) {
                 Ok(info) => {
                     if json {
-                        let val = serde_json::json!({
-                            "path": vault,
-                            "version": info.version,
-                            "cipher": info.cipher,
-                            "chunk_size": info.chunk_size,
-                            "container_size": info.container_size,
-                            "is_hidden_compartment": info.is_hidden_compartment,
-                            "is_stealth": info.is_stealth,
-                            "has_reed_solomon": info.has_reed_solomon,
-                            "rs_repaired_bytes": info.rs_repaired_bytes,
-                            "has_keyfile": info.has_keyfile,
-                            "has_recovery": info.has_recovery,
-                            "split_parts": split_parts.unwrap_or(1),
-                            "metadata": info.metadata,
-                        });
-                        let _ = writeln!(stdout, "{}", serde_json::to_string_pretty(&val).unwrap());
+                        let mut buf = ReportBuffer::new(stdout);
+                        let out = buf.writer();
+                        if let Err(err) = rpm_storage::workflow::write_inspection_json(
+                            &mut *out,
+                            &vault,
+                            split_parts.unwrap_or(1),
+                            &info,
+                        )
+                        .and_then(|()| writeln!(out).and_then(|()| out.flush()).map_err(Into::into))
+                        {
+                            let _ = writeln!(stderr, "Error: {err}");
+                            return exit_code_for_storage_error(&err);
+                        }
                     } else {
                         let rs_line = if info.has_reed_solomon {
                             format!(

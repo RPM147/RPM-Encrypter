@@ -214,27 +214,40 @@ fn render_source_list(
         let inner = ui.available_width().floor().max(0.0);
         ui.set_min_width(inner);
         ui.set_max_width(inner);
+        let h = ui
+            .spacing()
+            .interact_size
+            .y
+            .max(ui.text_style_height(&egui::TextStyle::Body));
         egui::ScrollArea::vertical()
             .id_salt(id_salt)
             .auto_shrink([false, true])
             .max_height(max_height)
-            .show(ui, |ui| {
+            .show_rows(ui, h, paths.len().max(1), |ui, range| {
                 if paths.is_empty() {
                     ui.add_space(10.0);
                     ui.weak(empty_label);
                     ui.add_space(10.0);
                 } else {
-                    for (i, path) in paths.iter().enumerate() {
-                        let display = path.display().to_string();
-                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                            if ui.small_button(remove_label).clicked() {
-                                remove_idx = Some(i);
-                            }
-                            ui.with_layout(
-                                egui::Layout::left_to_right(egui::Align::Center),
+                    for i in range {
+                        ui.push_id(i, |ui| {
+                            let path = &paths[i];
+                            let display = path.to_string_lossy();
+                            ui.allocate_ui_with_layout(
+                                egui::vec2(ui.available_width(), h),
+                                egui::Layout::right_to_left(egui::Align::Center),
                                 |ui| {
-                                    ui.add(egui::Label::new(&display).truncate())
-                                        .on_hover_text(&display);
+                                    ui.set_height(h);
+                                    if ui.small_button(remove_label).clicked() {
+                                        remove_idx = Some(i);
+                                    }
+                                    ui.with_layout(
+                                        egui::Layout::left_to_right(egui::Align::Center),
+                                        |ui| {
+                                            ui.add(egui::Label::new(display.as_ref()).truncate())
+                                                .on_hover_text(display.as_ref());
+                                        },
+                                    );
                                 },
                             );
                         });
@@ -567,7 +580,12 @@ fn render_preflight_summary(ui: &mut egui::Ui, state: &AppState, s: &'static Str
     ui.add_space(8.0);
 }
 
-fn render_sources_and_credentials(ui: &mut egui::Ui, state: &mut AppState, s: &'static Strings) {
+fn render_sources_and_credentials(
+    ui: &mut egui::Ui,
+    state: &mut AppState,
+    s: &'static Strings,
+) -> bool {
+    let mut weak = false;
     theme::section_card(ui, |ui| {
         ui.label(s.enc_sources_hint);
         ui.add_space(4.0);
@@ -612,12 +630,6 @@ fn render_sources_and_credentials(ui: &mut egui::Ui, state: &mut AppState, s: &'
             theme::FORM_MAX_FIELD_WIDTH,
         );
 
-        let pw_score = state
-            .encrypt
-            .pw_strength_cache
-            .score(&state.encrypt.password);
-        let (label, frac, color) =
-            strength_label_and_color_from_score(pw_score, state.config.language);
         form.row(ui, s.lbl_password, |ui| {
             let pw_resp = theme::form_secret_edit(
                 ui,
@@ -640,6 +652,13 @@ fn render_sources_and_credentials(ui: &mut egui::Ui, state: &mut AppState, s: &'
             }
         });
 
+        let pw_score = state
+            .encrypt
+            .pw_strength_cache
+            .score(&state.encrypt.password);
+        let (label, frac, color) =
+            strength_label_and_color_from_score(pw_score, state.config.language);
+        weak = pw_score.is_some_and(|v| v < zxcvbn::Score::Two);
         form.row_with_height(ui, s.lbl_strength, 18.0, |ui| {
             theme::strength_meter(ui, frac, color, label);
         });
@@ -694,9 +713,16 @@ fn render_sources_and_credentials(ui: &mut egui::Ui, state: &mut AppState, s: &'
             });
         }
     });
+    weak
 }
 
-fn render_protection_and_actions(ui: &mut egui::Ui, state: &mut AppState, s: &'static Strings) {
+fn render_protection_and_actions(
+    ui: &mut egui::Ui,
+    state: &mut AppState,
+    s: &'static Strings,
+    outer_weak: bool,
+) {
+    let mut hidden_weak = None;
     theme::section_card(ui, |ui| {
         ui.horizontal_wrapped(|ui| {
             ui.checkbox(&mut state.encrypt.compress, s.chk_compress);
@@ -874,12 +900,6 @@ fn render_protection_and_actions(ui: &mut egui::Ui, state: &mut AppState, s: &'s
                         105.0,
                         theme::FORM_MAX_FIELD_WIDTH,
                     );
-                    let h_score = state
-                        .encrypt
-                        .hidden_pw_strength_cache
-                        .score(&state.encrypt.hidden_password);
-                    let (h_label, h_frac, h_color) =
-                        strength_label_and_color_from_score(h_score, state.config.language);
                     h_form.row(ui, s.lbl_hidden_password, |ui| {
                         let hpw_resp = theme::form_secret_edit(
                             ui,
@@ -910,6 +930,13 @@ fn render_protection_and_actions(ui: &mut egui::Ui, state: &mut AppState, s: &'s
                         }
                     });
 
+                    let h_score = state
+                        .encrypt
+                        .hidden_pw_strength_cache
+                        .score(&state.encrypt.hidden_password);
+                    let (h_label, h_frac, h_color) =
+                        strength_label_and_color_from_score(h_score, state.config.language);
+                    hidden_weak = Some(h_score.is_some_and(|v| v < zxcvbn::Score::Two));
                     h_form.row_with_height(ui, s.lbl_strength, 18.0, |ui| {
                         theme::strength_meter(ui, h_frac, h_color, h_label);
                     });
@@ -946,15 +973,14 @@ fn render_protection_and_actions(ui: &mut egui::Ui, state: &mut AppState, s: &'s
     ui.add_space(12.0);
     theme::section_card(ui, |ui| {
         render_preflight_summary(ui, state, s);
-        let any_weak_pw = state
-            .encrypt
-            .pw_strength_cache
-            .is_weak(&state.encrypt.password)
+        let any_weak_pw = outer_weak
             || (state.encrypt.enable_hidden
-                && state
-                    .encrypt
-                    .hidden_pw_strength_cache
-                    .is_weak(&state.encrypt.hidden_password));
+                && hidden_weak.unwrap_or_else(|| {
+                    state
+                        .encrypt
+                        .hidden_pw_strength_cache
+                        .is_weak(&state.encrypt.hidden_password)
+                }));
         if any_weak_pw {
             ui.colored_label(theme::semantic_warn(ui.visuals()), s.warn_weak_pw);
             ui.checkbox(&mut state.encrypt.allow_weak_password, s.chk_allow_weak_pw);
@@ -995,6 +1021,7 @@ pub fn ui(
     ui.add_space(12.0);
 
     let avail_w = ui.available_width().floor();
+    let mut outer_weak = false;
     if avail_w >= 780.0 {
         let gap = 12.0_f32;
         let left_w = ((avail_w - gap) * 0.51).floor();
@@ -1009,7 +1036,7 @@ pub fn ui(
                     ui.spacing_mut().item_spacing.x = orig_spacing_x;
                     ui.set_width(left_w);
                     ui.set_max_width(left_w);
-                    render_sources_and_credentials(ui, state, s);
+                    outer_weak = render_sources_and_credentials(ui, state, s);
                 },
             );
             ui.allocate_ui_with_layout(
@@ -1019,14 +1046,14 @@ pub fn ui(
                     ui.spacing_mut().item_spacing.x = orig_spacing_x;
                     ui.set_width(right_w);
                     ui.set_max_width(right_w);
-                    render_protection_and_actions(ui, state, s);
+                    render_protection_and_actions(ui, state, s, outer_weak);
                 },
             );
         });
     } else {
-        render_sources_and_credentials(ui, state, s);
+        outer_weak = render_sources_and_credentials(ui, state, s);
         ui.add_space(12.0);
-        render_protection_and_actions(ui, state, s);
+        render_protection_and_actions(ui, state, s, outer_weak);
     }
 
     // Modal recovery phrase confirmation before launching worker thread

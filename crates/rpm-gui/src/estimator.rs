@@ -77,7 +77,20 @@ fn scan_path_recursive(
                 break;
             }
             match entry {
-                Ok(dir_entry) => scan_path_recursive(&dir_entry.path(), summary, cancel)?,
+                Ok(dir_entry) => match dir_entry.metadata() {
+                    Ok(m) if m.file_type().is_symlink() => {
+                        summary.skipped_symlinks = summary.skipped_symlinks.saturating_add(1)
+                    }
+                    Ok(m) if m.is_file() => {
+                        summary.file_count = summary.file_count.saturating_add(1);
+                        summary.raw_bytes = summary.raw_bytes.saturating_add(m.len());
+                    }
+                    Ok(m) if m.is_dir() => scan_path_recursive(&dir_entry.path(), summary, cancel)?,
+                    Ok(_) => {}
+                    Err(_) => {
+                        summary.unreadable_entries = summary.unreadable_entries.saturating_add(1)
+                    }
+                },
                 Err(_) => {
                     summary.unreadable_entries = summary.unreadable_entries.saturating_add(1);
                 }

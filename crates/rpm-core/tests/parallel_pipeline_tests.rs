@@ -1083,3 +1083,74 @@ fn decrypt_padded_rs_cancel_during_skip_exact_returns_cancelled_not_io_error() {
         "expected CryptoError::Cancelled when RS load_window aborts during skip_exact, got {res:?}"
     );
 }
+
+#[test]
+fn padded_seekable_decrypt_checks_size_without_reading_padding() {
+    struct Counter {
+        inner: Cursor<Vec<u8>>,
+        bytes: usize,
+    }
+    impl Read for Counter {
+        fn read(&mut self, out: &mut [u8]) -> std::io::Result<usize> {
+            let n = self.inner.read(out)?;
+            self.bytes += n;
+            Ok(n)
+        }
+    }
+    impl Seek for Counter {
+        fn seek(&mut self, from: SeekFrom) -> std::io::Result<u64> {
+            self.inner.seek(from)
+        }
+    }
+    let payload = [11; 4096];
+    let size = 2 * 1024 * 1024;
+    let mut wire = Vec::new();
+    encrypt_stream_with_threads(
+        &mut payload.as_slice(),
+        &mut wire,
+        &meta("small", payload.len()),
+        b"pad",
+        &EncryptOptions {
+            container_size_bytes: Some(size),
+            chunk_size: MIN_CHUNK_SIZE,
+            kdf: KdfParams::fast_test(),
+            compressed: false,
+            ..Default::default()
+        },
+        2,
+        |_| {},
+        None,
+    )
+    .unwrap();
+    let mut reader = Counter {
+        inner: Cursor::new(wire),
+        bytes: 0,
+    };
+    let unlocked = rpm_core::unlock_seekable_with_options(
+        &mut reader,
+        auth(b"pad"),
+        &KdfParams::fast_test(),
+        2,
+        false,
+        None,
+    )
+    .unwrap();
+    reader.bytes = 0;
+    let mut out = vec![];
+    rpm_core::decrypt_unlocked_stream(&mut reader, &mut out, &unlocked, |_| {}, None).unwrap();
+    assert_eq!(out, payload);
+    assert_eq!(reader.bytes, payload.len() + 5 + AES_TAG_SIZE);
+    for len in [size + 1, size - 1] {
+        reader.inner.get_mut().resize(len as usize, 0);
+        assert!(matches!(
+            rpm_core::decrypt_unlocked_stream(
+                &mut reader,
+                &mut std::io::sink(),
+                &unlocked,
+                |_| {},
+                None
+            ),
+            Err(CryptoError::AuthenticationFailed)
+        ));
+    }
+}

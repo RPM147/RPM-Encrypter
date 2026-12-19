@@ -154,7 +154,7 @@ pub(crate) fn write_random_padding(
     mut remaining: u64,
     cancel: Option<&AtomicBool>,
 ) -> Result<(), CryptoError> {
-    let mut buf = [0u8; 64 * 1024];
+    let mut buf = vec![0u8; 256 * 1024];
     while remaining > 0 {
         if is_cancelled(cancel) {
             return Err(CryptoError::Cancelled);
@@ -627,6 +627,7 @@ pub fn decrypt_stream_with_threads(
     let metadata = decrypt_metadata(&dek, &header, &enc_meta)?;
     decrypt_outer_chunks(
         reader,
+        |r, left, _, cancel| skip_exact(r, left, cancel),
         writer,
         header.chunk_size,
         header.container_size,
@@ -672,6 +673,7 @@ pub fn decrypt_chunks_with_key_at(
 ) -> Result<u64, CryptoError> {
     decrypt_outer_chunks(
         reader,
+        |r, left, _, cancel| skip_exact(r, left, cancel),
         writer,
         header.chunk_size,
         header.container_size,
@@ -687,8 +689,9 @@ pub fn decrypt_chunks_with_key_at(
 
 // Ordinary and Stealth outer compartments authenticate the same chunk AAD.
 #[allow(clippy::too_many_arguments)]
-pub(crate) fn decrypt_outer_chunks(
-    reader: &mut impl Read,
+pub(crate) fn decrypt_outer_chunks<R: Read>(
+    reader: &mut R,
+    finish_padding: impl FnOnce(&mut R, u64, u64, Option<&AtomicBool>) -> Result<(), CryptoError>,
     writer: &mut impl Write,
     chunk_size: u32,
     container_size: Option<u64>,
@@ -728,7 +731,7 @@ pub(crate) fn decrypt_outer_chunks(
         if total_consumed > target_size {
             return Err(CryptoError::AuthenticationFailed);
         }
-        skip_exact(reader, target_size - total_consumed, cancel)?;
+        finish_padding(reader, target_size - total_consumed, target_size, cancel)?;
     }
     if is_cancelled(cancel) {
         return Err(CryptoError::Cancelled);
@@ -805,12 +808,7 @@ impl<R: Read> HashingReader<R> {
             }
             self.hasher.update(&buf[..n]);
         }
-        Ok(self
-            .hasher
-            .finalize()
-            .iter()
-            .map(|b| format!("{b:02x}"))
-            .collect())
+        Ok(crate::stealth::id_string(&self.hasher.finalize()))
     }
 }
 
@@ -824,18 +822,26 @@ impl<R: Read> Read for HashingReader<R> {
     }
 }
 
-fn skip_exact(
+pub(crate) fn skip_exact(
     reader: &mut impl Read,
+    remaining: u64,
+    cancel: Option<&AtomicBool>,
+) -> Result<(), CryptoError> {
+    let mut scratch = [0; 64 * 1024];
+    skip_with(|n| reader.read(&mut scratch[..n]), remaining, cancel)
+}
+
+pub(crate) fn skip_with(
+    mut read: impl FnMut(usize) -> std::io::Result<usize>,
     mut remaining: u64,
     cancel: Option<&AtomicBool>,
 ) -> Result<(), CryptoError> {
-    let mut scratch = [0u8; 64 * 1024];
     while remaining > 0 {
         if is_cancelled(cancel) {
             return Err(CryptoError::Cancelled);
         }
-        let want = (scratch.len() as u64).min(remaining) as usize;
-        let n = match reader.read(&mut scratch[..want]) {
+        let want = (64 * 1024u64).min(remaining) as usize;
+        let n = match read(want) {
             Ok(n) => n,
             Err(_) if is_cancelled(cancel) => return Err(CryptoError::Cancelled),
             Err(e) => return Err(e.into()),
@@ -848,8 +854,15 @@ fn skip_exact(
     Ok(())
 }
 
+pub(crate) trait SkipRead: Read + Sized {
+    fn skip(&mut self, remaining: u64, cancel: Option<&AtomicBool>) -> Result<(), CryptoError> {
+        skip_exact(self, remaining, cancel)
+    }
+}
+impl<A: Read, B: Read> SkipRead for std::io::Chain<A, B> {}
+
 fn scan_chunk_frames(
-    reader: &mut impl Read,
+    reader: &mut impl SkipRead,
     max_chunk_size: u32,
     hdr_bytes_read: u64,
     container_size: Option<u64>,
@@ -861,31 +874,40 @@ fn scan_chunk_frames(
         if is_cancelled(cancel) {
             return Err(CryptoError::Cancelled.to_string());
         }
-        let mut len_buf = [0u8; 4];
-        match reader.read_exact(&mut len_buf) {
-            Ok(()) => {}
-            Err(e) if e.kind() == io::ErrorKind::UnexpectedEof => {
-                return Err("Truncated chunk payload (missing final chunk)".into());
+        let mut frame = [0u8; 5];
+        // Count partial reads to distinguish a truncated flag from a missing
+        // length while requesting the whole prefix in the common case.
+        let mut filled = 0;
+        let result = loop {
+            match reader.read(&mut frame[filled..]) {
+                Ok(0) => break Err(io::ErrorKind::UnexpectedEof.into()),
+                Ok(n) => {
+                    filled += n;
+                    if filled == frame.len() {
+                        break Ok(());
+                    }
+                }
+                Err(err) if err.kind() == io::ErrorKind::Interrupted => continue,
+                Err(err) => break Err(err),
             }
-            Err(e) => return Err(format!("I/O error reading chunk frame: {e}")),
-        }
-
-        let plain_len = u32::from_be_bytes(len_buf);
-        if plain_len > max_chunk_size {
+        };
+        let plain_len = u32::from_be_bytes(frame[..4].try_into().unwrap());
+        if filled >= 4 && plain_len > max_chunk_size {
             return Err(format!(
                 "Chunk length {plain_len} exceeds header chunk_size {max_chunk_size}"
             ));
         }
-
-        let mut flag_buf = [0u8; 1];
-        match reader.read_exact(&mut flag_buf) {
-            Ok(()) => {}
-            Err(e) if e.kind() == io::ErrorKind::UnexpectedEof => {
-                return Err("Truncated chunk header flags".into());
-            }
-            Err(e) => return Err(format!("I/O error reading chunk flags: {e}")),
+        if let Err(err) = result {
+            return Err(match (filled, err.kind()) {
+                (4, io::ErrorKind::UnexpectedEof) => "Truncated chunk header flags".into(),
+                (_, io::ErrorKind::UnexpectedEof) => {
+                    "Truncated chunk payload (missing final chunk)".into()
+                }
+                (4, _) => format!("I/O error reading chunk flags: {err}"),
+                _ => format!("I/O error reading chunk frame: {err}"),
+            });
         }
-        let final_flag = flag_buf[0];
+        let final_flag = frame[4];
         if final_flag > 1 {
             return Err(format!("Invalid chunk final flag: {final_flag}"));
         }
@@ -897,7 +919,7 @@ fn scan_chunk_frames(
         payload_bytes_read = payload_bytes_read
             .checked_add(5 + payload_len)
             .ok_or_else(|| "Payload byte offset overflow".to_string())?;
-        if let Err(err) = skip_exact(reader, payload_len, cancel) {
+        if let Err(err) = reader.skip(payload_len, cancel) {
             return Err(match err {
                 CryptoError::AuthenticationFailed => "Truncated chunk ciphertext/tag bytes".into(),
                 other => other.to_string(),
@@ -916,7 +938,7 @@ fn scan_chunk_frames(
                 if total_consumed > target_size {
                     return Err("Payload exceeds declared container_size".into());
                 }
-                if let Err(err) = skip_exact(reader, target_size - total_consumed, cancel) {
+                if let Err(err) = reader.skip(target_size - total_consumed, cancel) {
                     return Err(match err {
                         CryptoError::AuthenticationFailed => {
                             "Truncated padded container (file shorter than container_size)".into()
@@ -1009,7 +1031,7 @@ pub fn check_integrity_reader_with_threads_and_cancel(
     if rs {
         let mut repaired = 0;
         let fields =
-            match crate::rs::Scan::new_with_options(&mut hr, file_size, threads, false, cancel) {
+            match crate::rs::Scan::new_with_options(&mut hr, file_size, threads, true, cancel) {
                 Ok(mut scan) => {
                     let mut fields = scan_structure(&mut scan, cancel);
                     if is_cancelled(cancel) {
@@ -1110,7 +1132,7 @@ pub fn check_integrity_reader_with_threads_and_cancel(
 }
 
 pub(crate) fn scan_structure(
-    reader: &mut impl Read,
+    reader: &mut impl SkipRead,
     cancel: Option<&AtomicBool>,
 ) -> (bool, u8, String, bool, bool, u32) {
     if is_cancelled(cancel) {

@@ -1255,20 +1255,52 @@ pub fn decrypt_unlocked_stream_with_threads<R: Read + Seek, W: Write>(
             Err(_) if crate::vault::is_cancelled(cancel) => return Err(CryptoError::Cancelled),
             Err(e) => return Err(e.into()),
         };
-        decrypt_inner(&mut rs, writer, inner, aead_threads, progress_cb, cancel)
+        decrypt_inner(
+            &mut rs,
+            true,
+            writer,
+            inner,
+            aead_threads,
+            progress_cb,
+            cancel,
+        )
     } else {
-        decrypt_inner(reader, writer, unlocked, threads, progress_cb, cancel)
+        decrypt_inner(
+            reader,
+            false,
+            writer,
+            unlocked,
+            threads,
+            progress_cb,
+            cancel,
+        )
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn decrypt_inner<R: Read + Seek, W: Write>(
     reader: &mut R,
+    scan_padding: bool,
     writer: &mut W,
     unlocked: &UnlockedVault,
     threads: usize,
     progress_cb: impl FnMut(u64),
     cancel: Option<&AtomicBool>,
 ) -> Result<u64, CryptoError> {
+    let finish_padding = |reader: &mut R, left, target, cancel: Option<&AtomicBool>| {
+        if scan_padding {
+            return crate::vault::skip_exact(reader, left, cancel);
+        }
+        if crate::vault::is_cancelled(cancel) {
+            return Err(CryptoError::Cancelled);
+        }
+        match reader.seek(SeekFrom::End(0)) {
+            _ if crate::vault::is_cancelled(cancel) => Err(CryptoError::Cancelled),
+            Ok(size) if size == target => Ok(()),
+            Ok(_) => Err(CryptoError::AuthenticationFailed),
+            Err(e) => Err(e.into()),
+        }
+    };
     match unlocked {
         UnlockedVault::ReedSolomon { .. } => Err(CryptoError::InvalidFormat(
             "nested Reed-Solomon envelope".into(),
@@ -1282,6 +1314,7 @@ fn decrypt_inner<R: Read + Seek, W: Write>(
             reader.seek(SeekFrom::Start(*hdr_len))?;
             crate::vault::decrypt_outer_chunks(
                 reader,
+                finish_padding,
                 writer,
                 header.chunk_size,
                 header.container_size,
@@ -1303,6 +1336,7 @@ fn decrypt_inner<R: Read + Seek, W: Write>(
             reader.seek(SeekFrom::Start(*payload_offset))?;
             crate::vault::decrypt_outer_chunks(
                 reader,
+                finish_padding,
                 writer,
                 info.chunk_size,
                 info.container_size,
@@ -1569,8 +1603,10 @@ fn verify_inner<R: Read + Seek>(
         )
     };
 
+    // Post-write verification must read back all padding, even without RS.
     let outer_bytes = decrypt_inner(
         reader,
+        true,
         &mut io::sink(),
         &unlocked_outer,
         threads,
@@ -1697,6 +1733,7 @@ fn verify_inner<R: Read + Seek>(
         };
         let hidden_bytes = decrypt_inner(
             reader,
+            true,
             &mut io::sink(),
             &unlocked_hidden,
             threads,

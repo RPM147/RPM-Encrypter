@@ -271,6 +271,12 @@ pub fn derive_hidden_frame_mask(
     chunk_idx: u32,
 ) -> Result<[u8; 5], CryptoError> {
     let hk = Hkdf::<Sha256>::new(Some(hidden_ctx), dek.as_bytes());
+    expand_hidden_mask(&hk, chunk_idx)
+}
+pub(crate) fn expand_hidden_mask(
+    hk: &Hkdf<Sha256>,
+    chunk_idx: u32,
+) -> Result<[u8; 5], CryptoError> {
     let mut info = [0u8; 28];
     info[..24].copy_from_slice(b"rpm-v5-hidden-frame-mask");
     info[24..28].copy_from_slice(&chunk_idx.to_be_bytes());
@@ -319,6 +325,9 @@ pub fn derive_stealth_frame_mask(
     index: u32,
 ) -> Result<[u8; 5], CryptoError> {
     let hk = Hkdf::<Sha256>::new(Some(ctx), dek.as_bytes());
+    expand_stealth_mask(&hk, index)
+}
+pub(crate) fn expand_stealth_mask(hk: &Hkdf<Sha256>, index: u32) -> Result<[u8; 5], CryptoError> {
     let mut mask = [0; 5];
     hk.expand_multi_info(
         &[b"rpm-v5-stealth-frame-mask", &index.to_be_bytes()],

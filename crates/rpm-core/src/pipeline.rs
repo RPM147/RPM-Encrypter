@@ -25,7 +25,7 @@ use zeroize::{Zeroize, Zeroizing};
 
 use crate::constants::AES_TAG_SIZE;
 use crate::error::CryptoError;
-use crate::kdf::derive_hidden_frame_mask;
+use crate::kdf::{expand_hidden_mask, expand_stealth_mask};
 use crate::mem::SecretKey;
 use crate::vault::{chunk_aad, chunk_nonce, is_cancelled, read_chunk_with_eof};
 
@@ -87,24 +87,36 @@ pub(crate) enum FrameMaskMode {
     Hidden,
 }
 
+// Store only the extracted PRK between chunks so it can be explicitly scrubbed.
+type MaskPrk = Zeroizing<[u8; 32]>;
+fn mask_prk(mode: FrameMaskMode, dek: &SecretKey, ctx: &[u8; 32]) -> MaskPrk {
+    let mut key = Zeroizing::new([0; 32]);
+    if mode != FrameMaskMode::None {
+        let (mut prk, _) = hkdf::Hkdf::<sha2::Sha256>::extract(Some(ctx), dek.as_bytes());
+        key.copy_from_slice(&prk);
+        prk.as_mut_slice().zeroize();
+    }
+    key
+}
 fn apply_frame_mask(
     frame: &mut [u8; 5],
     mode: FrameMaskMode,
-    dek: &SecretKey,
-    ctx: &[u8; 32],
-    chunk_idx: u32,
+    prk: &MaskPrk,
+    index: u32,
 ) -> Result<(), CryptoError> {
-    match mode {
-        FrameMaskMode::None => Ok(()),
-        FrameMaskMode::Stealth => crate::stealth::mask_frame(frame, dek, ctx, chunk_idx),
-        FrameMaskMode::Hidden => {
-            let mask = derive_hidden_frame_mask(dek, ctx, chunk_idx)?;
-            for (b, m) in frame.iter_mut().zip(mask) {
-                *b ^= m;
-            }
-            Ok(())
-        }
+    if mode == FrameMaskMode::None {
+        return Ok(());
     }
+    let hk = hkdf::Hkdf::from_prk(prk.as_slice()).map_err(|_| CryptoError::CryptoFailure)?;
+    let mask = if mode == FrameMaskMode::Hidden {
+        expand_hidden_mask(&hk, index)?
+    } else {
+        expand_stealth_mask(&hk, index)?
+    };
+    for (b, m) in frame.iter_mut().zip(mask) {
+        *b ^= m;
+    }
+    Ok(())
 }
 
 /// Compute `(workers, max_slots)` within `AEAD_PIPELINE_MEMORY_BUDGET`.
@@ -125,7 +137,7 @@ fn aead_geometry(chunk_size: u32, requested_threads: usize) -> (usize, usize) {
 #[allow(clippy::too_many_arguments)]
 fn encrypt_chunk_in_place(
     cipher: &Aes256Gcm,
-    dek: &SecretKey,
+    prk: &MaskPrk,
     payload_ctx: &[u8; 32],
     prefix: &[u8; 7],
     mask_mode: FrameMaskMode,
@@ -150,7 +162,7 @@ fn encrypt_chunk_in_place(
     let mut frame = [0u8; 5];
     frame[..4].copy_from_slice(&plain_len_u32.to_be_bytes());
     frame[4] = final_flag;
-    apply_frame_mask(&mut frame, mask_mode, dek, payload_ctx, chunk_idx)?;
+    apply_frame_mask(&mut frame, mask_mode, prk, chunk_idx)?;
 
     buf[..5].copy_from_slice(&frame);
     buf[5 + plain_len..5 + plain_len + AES_TAG_SIZE].copy_from_slice(tag.as_slice());
@@ -185,6 +197,8 @@ struct SharedState<W, D> {
     ready: Vec<Option<D>>,
     shutdown: bool,
     worker_failed: bool,
+    waiting_slot: Option<usize>,
+    idle_workers: usize,
     active_workers: usize,
 }
 
@@ -197,8 +211,21 @@ impl<W, D> SharedState<W, D> {
             ready,
             shutdown: false,
             worker_failed: false,
+            waiting_slot: None,
+            idle_workers: 0,
             active_workers: workers,
         }
+    }
+}
+
+fn enqueue_work<W, D>(shared: &Mutex<SharedState<W, D>>, work_cv: &Condvar, work: W) {
+    let wake = {
+        let mut st = shared.lock().unwrap_or_else(|e| e.into_inner());
+        st.queue.push_back(work);
+        st.idle_workers > 0
+    };
+    if wake {
+        work_cv.notify_one();
     }
 }
 
@@ -286,6 +313,7 @@ fn wait_for_slot<W, D>(
         if st.worker_failed || st.active_workers == 0 {
             return Err(CryptoError::CryptoFailure);
         }
+        st.waiting_slot = Some(slot);
         st = if cancel.is_some() {
             let (guard, _) = done_cv
                 .wait_timeout(st, CANCEL_POLL_INTERVAL)
@@ -294,6 +322,71 @@ fn wait_for_slot<W, D>(
         } else {
             done_cv.wait(st).unwrap_or_else(|e| e.into_inner())
         };
+        st.waiting_slot = None;
+    }
+}
+
+struct Lookahead {
+    single: bool,
+    inflight_cap: u64,
+    byte: Option<u8>,
+    next: Option<(Zeroizing<Vec<u8>>, usize)>,
+    free: Vec<Zeroizing<Vec<u8>>>,
+}
+impl Lookahead {
+    fn new(max_slots: usize) -> Self {
+        // With two slots a full lookahead chunk would serialize both workers.
+        // Use the one-byte EOF probe until we can spare a third slot.
+        let single = max_slots <= 2;
+        let inflight_cap = if single { max_slots } else { max_slots - 1 };
+        Self {
+            single,
+            inflight_cap: inflight_cap as u64,
+            byte: None,
+            next: None,
+            free: Vec::with_capacity(max_slots),
+        }
+    }
+
+    fn take_buf(&mut self, size: usize) -> Zeroizing<Vec<u8>> {
+        self.free
+            .pop()
+            .unwrap_or_else(|| Zeroizing::new(vec![0; size]))
+    }
+    fn read(
+        &mut self,
+        reader: &mut impl Read,
+        buf: &mut Zeroizing<Vec<u8>>,
+        cap: usize,
+    ) -> io::Result<(usize, bool)> {
+        if self.single {
+            return read_chunk_with_eof(reader, &mut buf[5..5 + cap], &mut self.byte);
+        }
+        let mut filled = if let Some((mut next, n)) = self.next.take() {
+            std::mem::swap(buf, &mut next);
+            self.free.push(next);
+            n
+        } else {
+            0
+        };
+        while filled < cap {
+            let n = reader.read(&mut buf[5 + filled..5 + cap])?;
+            if n == 0 {
+                return Ok((filled, true));
+            }
+            filled += n;
+        }
+        let mut next = self.take_buf(buf.len());
+        let n = reader.read(&mut next[5..5 + cap])?;
+        if n > 0 {
+            self.next = Some((next, n));
+        }
+        Ok((filled, n == 0))
+    }
+}
+impl Drop for Lookahead {
+    fn drop(&mut self) {
+        self.byte.zeroize();
     }
 }
 
@@ -316,13 +409,13 @@ fn encrypt_chunks_sequential(
     reader: &mut impl Read,
     writer: &mut impl Write,
     cipher: &Aes256Gcm,
-    dek: &SecretKey,
+    prk: &MaskPrk,
     payload_ctx: &[u8; 32],
     prefix: &[u8; 7],
     chunk_cap: usize,
     mask_mode: FrameMaskMode,
     hidden_capacity: Option<(u64, u64)>,
-    pending: &mut Option<u8>,
+    pending: &mut Lookahead,
     mut projected_wire: u64,
     mut buf: Zeroizing<Vec<u8>>,
     mut len: usize,
@@ -336,7 +429,7 @@ fn encrypt_chunks_sequential(
     loop {
         encrypt_chunk_in_place(
             cipher,
-            dek,
+            prk,
             payload_ctx,
             prefix,
             mask_mode,
@@ -359,7 +452,7 @@ fn encrypt_chunks_sequential(
         if is_final {
             return Ok((total_bytes, chunk_idx));
         }
-        let next = match read_chunk_with_eof(reader, &mut buf[5..5 + chunk_cap], pending) {
+        let next = match pending.read(reader, &mut buf, chunk_cap) {
             Ok(pair) => pair,
             Err(_) if is_cancelled(cancel) => return Err(CryptoError::Cancelled),
             Err(e) => return Err(e.into()),
@@ -390,7 +483,7 @@ fn try_spawn_encrypt_worker<'scope, 'env>(
     done_cv: &'env Condvar,
     abort: &'env AtomicBool,
     cipher: &'env Aes256Gcm,
-    dek: &'env SecretKey,
+    prk: &'env MaskPrk,
     payload_ctx: &'env [u8; 32],
     prefix: &'env [u8; 7],
     mask_mode: FrameMaskMode,
@@ -418,7 +511,9 @@ fn try_spawn_encrypt_worker<'scope, 'env>(
                     if let Some(item) = st.queue.pop_front() {
                         break item;
                     }
+                    st.idle_workers += 1;
                     st = work_cv.wait(st).unwrap_or_else(|e| e.into_inner());
+                    st.idle_workers -= 1;
                 }
             };
 
@@ -435,7 +530,7 @@ fn try_spawn_encrypt_worker<'scope, 'env>(
             } else {
                 encrypt_chunk_in_place(
                     cipher,
-                    dek,
+                    prk,
                     payload_ctx,
                     prefix,
                     mask_mode,
@@ -456,8 +551,11 @@ fn try_spawn_encrypt_worker<'scope, 'env>(
                 is_final,
                 result,
             });
+            let wake = st.waiting_slot == Some(seq as usize % max_slots);
             drop(st);
-            done_cv.notify_one();
+            if wake {
+                done_cv.notify_one();
+            }
         }
     }) {
         Ok(handle) => {
@@ -497,11 +595,12 @@ pub(crate) fn encrypt_chunks_pipeline(
 
     let cipher =
         Aes256Gcm::new_from_slice(dek.as_bytes()).map_err(|_| CryptoError::CryptoFailure)?;
+    let prk = &mask_prk(mask_mode, dek, payload_ctx);
     let (workers, max_slots) = aead_geometry(chunk_size, threads);
     let chunk_cap = chunk_size as usize;
     let buf_cap = 5 + chunk_cap + AES_TAG_SIZE;
 
-    let mut pending: Option<u8> = None;
+    let mut pending = Lookahead::new(max_slots);
     let mut projected_wire: u64 = 0;
 
     if is_cancelled(cancel) {
@@ -510,12 +609,11 @@ pub(crate) fn encrypt_chunks_pipeline(
 
     // Read chunk 0 first: single-chunk and single-thread streams skip thread spawning entirely.
     let mut first_buf = Zeroizing::new(vec![0u8; buf_cap]);
-    let (first_len, first_final) =
-        match read_chunk_with_eof(reader, &mut first_buf[5..5 + chunk_cap], &mut pending) {
-            Ok(pair) => pair,
-            Err(_) if is_cancelled(cancel) => return Err(CryptoError::Cancelled),
-            Err(e) => return Err(e.into()),
-        };
+    let (first_len, first_final) = match pending.read(reader, &mut first_buf, chunk_cap) {
+        Ok(pair) => pair,
+        Err(_) if is_cancelled(cancel) => return Err(CryptoError::Cancelled),
+        Err(e) => return Err(e.into()),
+    };
     let first_wire_len = 5u64 + (first_len as u64) + (AES_TAG_SIZE as u64);
     if let Some((limit, container_size)) = hidden_capacity {
         if projected_wire.saturating_add(first_wire_len) > limit {
@@ -531,7 +629,7 @@ pub(crate) fn encrypt_chunks_pipeline(
             reader,
             writer,
             &cipher,
-            dek,
+            prk,
             payload_ctx,
             prefix,
             chunk_cap,
@@ -578,7 +676,7 @@ pub(crate) fn encrypt_chunks_pipeline(
             &done_cv,
             &abort,
             &cipher,
-            dek,
+            prk,
             payload_ctx,
             prefix,
             mask_mode,
@@ -589,7 +687,7 @@ pub(crate) fn encrypt_chunks_pipeline(
                 reader,
                 writer,
                 &cipher,
-                dek,
+                prk,
                 payload_ctx,
                 prefix,
                 chunk_cap,
@@ -605,27 +703,27 @@ pub(crate) fn encrypt_chunks_pipeline(
             );
         }
 
-        let mut free_bufs: Vec<Zeroizing<Vec<u8>>> = Vec::with_capacity(max_slots);
         let mut next_submit: u64 = 1;
         let mut next_write: u64 = 0;
         let mut next_chunk_idx: Option<u32> = Some(1);
         let mut read_done = false;
         let mut total_bytes: u64 = 0;
 
-        {
-            let mut st = shared.lock().unwrap_or_else(|e| e.into_inner());
-            st.queue.push_back(EncryptWork {
+        enqueue_work(
+            &shared,
+            &work_cv,
+            EncryptWork {
                 seq: 0,
                 chunk_idx: 0,
                 plain_len: first_len,
                 is_final: false,
                 buf: first_buf,
-            });
-        }
-        work_cv.notify_one();
+            },
+        );
 
         loop {
-            // 1. Drain all contiguous completed chunks starting at `next_write`.
+            // 1. Refill after each ordered write to keep workers busy. Once the
+            // final input is queued, drain all contiguous completions.
             loop {
                 if is_cancelled(cancel) {
                     return Err(CryptoError::Cancelled);
@@ -651,7 +749,12 @@ pub(crate) fn encrypt_chunks_pipeline(
                         .map_err(|_| CryptoError::InvalidFormat("chunk counter overflow".into()))?;
                     return Ok((total_bytes, chunks_written));
                 }
-                free_bufs.push(buf);
+                // After EOF, scrub and release each spare buffer while later
+                // workers finish instead of retaining the whole pool until return.
+                if !read_done {
+                    pending.free.push(buf);
+                    break;
+                }
             }
 
             if is_cancelled(cancel) {
@@ -659,18 +762,15 @@ pub(crate) fn encrypt_chunks_pipeline(
             }
 
             // 2. Keep workers saturated by reading one chunk whenever the window has room.
-            if !read_done && (next_submit - next_write) < (max_slots as u64) {
+            if !read_done && (next_submit - next_write) < pending.inflight_cap {
                 let chunk_idx = next_chunk_idx
                     .ok_or_else(|| CryptoError::InvalidFormat("chunk counter overflow".into()))?;
-                let mut buf = free_bufs
-                    .pop()
-                    .unwrap_or_else(|| Zeroizing::new(vec![0u8; buf_cap]));
-                let (len, is_final) =
-                    match read_chunk_with_eof(reader, &mut buf[5..5 + chunk_cap], &mut pending) {
-                        Ok(pair) => pair,
-                        Err(_) if is_cancelled(cancel) => return Err(CryptoError::Cancelled),
-                        Err(e) => return Err(e.into()),
-                    };
+                let mut buf = pending.take_buf(buf_cap);
+                let (len, is_final) = match pending.read(reader, &mut buf, chunk_cap) {
+                    Ok(pair) => pair,
+                    Err(_) if is_cancelled(cancel) => return Err(CryptoError::Cancelled),
+                    Err(e) => return Err(e.into()),
+                };
                 let wire_len = 5u64 + (len as u64) + (AES_TAG_SIZE as u64);
                 if let Some((limit, container_size)) = hidden_capacity {
                     if projected_wire.saturating_add(wire_len) > limit {
@@ -685,16 +785,17 @@ pub(crate) fn encrypt_chunks_pipeline(
                 } else {
                     next_chunk_idx = chunk_idx.checked_add(1);
                 }
-                {
-                    let mut st = shared.lock().unwrap_or_else(|e| e.into_inner());
-                    st.queue.push_back(EncryptWork {
+                enqueue_work(
+                    &shared,
+                    &work_cv,
+                    EncryptWork {
                         seq: next_submit,
                         chunk_idx,
                         plain_len: len,
                         is_final,
                         buf,
-                    });
-                }
+                    },
+                );
                 let in_flight = (next_submit + 1 - next_write) as usize;
                 if handles.0.len() < workers && in_flight > handles.0.len() {
                     try_spawn_encrypt_worker(
@@ -708,14 +809,14 @@ pub(crate) fn encrypt_chunks_pipeline(
                         &done_cv,
                         &abort,
                         &cipher,
-                        dek,
+                        prk,
                         payload_ctx,
                         prefix,
                         mask_mode,
                         cancel,
                     );
                 }
-                work_cv.notify_one();
+
                 next_submit += 1;
                 continue;
             }
@@ -736,7 +837,9 @@ pub(crate) fn encrypt_chunks_pipeline(
                     .map_err(|_| CryptoError::InvalidFormat("chunk counter overflow".into()))?;
                 return Ok((total_bytes, chunks_written));
             }
-            free_bufs.push(buf);
+            if !read_done {
+                pending.free.push(buf);
+            }
         }
     })
 }
@@ -750,8 +853,7 @@ struct ReadFrameResult {
 #[allow(clippy::too_many_arguments)]
 fn read_encrypted_frame(
     reader: &mut impl Read,
-    dek: &SecretKey,
-    payload_ctx: &[u8; 32],
+    prk: &MaskPrk,
     mask_mode: FrameMaskMode,
     chunk_size: u32,
     chunk_idx: u32,
@@ -769,7 +871,7 @@ fn read_encrypted_frame(
     reader
         .read_exact(&mut frame)
         .map_err(crate::stealth::map_eof)?;
-    apply_frame_mask(&mut frame, mask_mode, dek, payload_ctx, chunk_idx)?;
+    apply_frame_mask(&mut frame, mask_mode, prk, chunk_idx)?;
 
     let plain_len = u32::from_be_bytes(frame[..4].try_into().unwrap());
     let final_flag = frame[4];
@@ -847,7 +949,7 @@ fn decrypt_chunks_sequential(
     reader: &mut impl Read,
     writer: &mut impl Write,
     cipher: &Aes256Gcm,
-    dek: &SecretKey,
+    prk: &MaskPrk,
     payload_ctx: &[u8; 32],
     prefix: &[u8; 7],
     chunk_size: u32,
@@ -876,7 +978,6 @@ fn decrypt_chunks_sequential(
         if frame.final_flag == 1 {
             if let Some(expected) = exact_payload_len {
                 if payload_bytes_read != expected {
-                    buf[..frame.plain_len].zeroize();
                     return Err(CryptoError::AuthenticationFailed);
                 }
             }
@@ -884,7 +985,9 @@ fn decrypt_chunks_sequential(
 
         if frame.plain_len > 0 {
             write_all_cancellable(writer, &buf[..frame.plain_len], cancel)?;
-            buf[..frame.plain_len].zeroize();
+            if frame.final_flag == 0 {
+                buf[..frame.plain_len].zeroize();
+            }
         }
         total_bytes += frame.plain_len as u64;
         progress_cb(total_bytes);
@@ -901,8 +1004,7 @@ fn decrypt_chunks_sequential(
             .ok_or_else(|| CryptoError::InvalidFormat("chunk counter overflow".into()))?;
         frame = match read_encrypted_frame(
             reader,
-            dek,
-            payload_ctx,
+            prk,
             mask_mode,
             chunk_size,
             chunk_idx,
@@ -958,7 +1060,9 @@ fn try_spawn_decrypt_worker<'scope, 'env>(
                     if let Some(item) = st.queue.pop_front() {
                         break item;
                     }
+                    st.idle_workers += 1;
                     st = work_cv.wait(st).unwrap_or_else(|e| e.into_inner());
+                    st.idle_workers -= 1;
                 }
             };
 
@@ -994,8 +1098,11 @@ fn try_spawn_decrypt_worker<'scope, 'env>(
                 final_flag,
                 result,
             });
+            let wake = st.waiting_slot == Some(seq as usize % max_slots);
             drop(st);
-            done_cv.notify_one();
+            if wake {
+                done_cv.notify_one();
+            }
         }
     }) {
         Ok(handle) => {
@@ -1041,6 +1148,7 @@ pub(crate) fn decrypt_chunks_pipeline(
 
     let cipher =
         Aes256Gcm::new_from_slice(dek.as_bytes()).map_err(|_| CryptoError::CryptoFailure)?;
+    let prk = &mask_prk(mask_mode, dek, payload_ctx);
     let (workers, max_slots) = aead_geometry(chunk_size, threads);
     let ct_cap = (chunk_size as usize) + AES_TAG_SIZE;
 
@@ -1052,8 +1160,7 @@ pub(crate) fn decrypt_chunks_pipeline(
     let mut first_buf = Zeroizing::new(Vec::new());
     let first_frame = match read_encrypted_frame(
         reader,
-        dek,
-        payload_ctx,
+        prk,
         mask_mode,
         chunk_size,
         0,
@@ -1072,7 +1179,7 @@ pub(crate) fn decrypt_chunks_pipeline(
             reader,
             writer,
             &cipher,
-            dek,
+            prk,
             payload_ctx,
             prefix,
             chunk_size,
@@ -1126,7 +1233,7 @@ pub(crate) fn decrypt_chunks_pipeline(
                 reader,
                 writer,
                 &cipher,
-                dek,
+                prk,
                 payload_ctx,
                 prefix,
                 chunk_size,
@@ -1149,17 +1256,17 @@ pub(crate) fn decrypt_chunks_pipeline(
         let mut total_bytes: u64 = 0;
 
         // Enqueue chunk 0 immediately so Worker 0 begins decrypting while we read chunk 1.
-        {
-            let mut st = shared.lock().unwrap_or_else(|e| e.into_inner());
-            st.queue.push_back(DecryptWork {
+        enqueue_work(
+            &shared,
+            &work_cv,
+            DecryptWork {
                 seq: 0,
                 chunk_idx: 0,
                 plain_len: first_frame.plain_len,
                 final_flag: first_frame.final_flag,
                 buf: first_buf,
-            });
-        }
-        work_cv.notify_one();
+            },
+        );
 
         let emit_done = |done: DecryptDone,
                          bytes_read_so_far: u64,
@@ -1172,14 +1279,15 @@ pub(crate) fn decrypt_chunks_pipeline(
             if done.final_flag == 1 {
                 if let Some(expected) = exact_payload_len {
                     if bytes_read_so_far != expected {
-                        buf[..done.plain_len].zeroize();
                         return Err(CryptoError::AuthenticationFailed);
                     }
                 }
             }
             if done.plain_len > 0 {
                 write_all_cancellable(writer, &buf[..done.plain_len], cancel)?;
-                buf[..done.plain_len].zeroize();
+                if done.final_flag == 0 {
+                    buf[..done.plain_len].zeroize();
+                }
             }
             *total_bytes += done.plain_len as u64;
             progress_cb(*total_bytes);
@@ -1194,7 +1302,8 @@ pub(crate) fn decrypt_chunks_pipeline(
         };
 
         loop {
-            // 1. Drain all contiguous verified chunks starting at `next_write`.
+            // 1. Interleave each ordered write with a refill until EOF or a read
+            // error, then drain verified chunks up to that boundary.
             loop {
                 if is_cancelled(cancel) {
                     return Err(CryptoError::Cancelled);
@@ -1222,6 +1331,9 @@ pub(crate) fn decrypt_chunks_pipeline(
                 next_write += 1;
                 if finished {
                     return Ok((total_bytes, payload_bytes_read));
+                }
+                if !read_done {
+                    break;
                 }
             }
 
@@ -1252,8 +1364,7 @@ pub(crate) fn decrypt_chunks_pipeline(
                     .unwrap_or_else(|| Zeroizing::new(Vec::with_capacity(ct_cap)));
                 match read_encrypted_frame(
                     reader,
-                    dek,
-                    payload_ctx,
+                    prk,
                     mask_mode,
                     chunk_size,
                     chunk_idx,
@@ -1276,16 +1387,17 @@ pub(crate) fn decrypt_chunks_pipeline(
                         } else {
                             next_chunk_idx = chunk_idx.checked_add(1);
                         }
-                        {
-                            let mut st = shared.lock().unwrap_or_else(|e| e.into_inner());
-                            st.queue.push_back(DecryptWork {
+                        enqueue_work(
+                            &shared,
+                            &work_cv,
+                            DecryptWork {
                                 seq: next_submit,
                                 chunk_idx,
                                 plain_len: frame.plain_len,
                                 final_flag: frame.final_flag,
                                 buf,
-                            });
-                        }
+                            },
+                        );
                         let in_flight = (next_submit + 1 - next_write) as usize;
                         if handles.0.len() < workers && in_flight > handles.0.len() {
                             try_spawn_decrypt_worker(
@@ -1304,7 +1416,7 @@ pub(crate) fn decrypt_chunks_pipeline(
                                 cancel,
                             );
                         }
-                        work_cv.notify_one();
+
                         next_submit += 1;
                     }
                     Err(_) if is_cancelled(cancel) => {
@@ -1343,6 +1455,83 @@ mod tests {
     use super::*;
     use crate::constants::MIN_CHUNK_SIZE;
     use std::io::Cursor;
+
+    #[test]
+    fn four_mib_chunks_keep_both_worker_slots_available() {
+        let (workers, slots) = aead_geometry(4 * 1024 * 1024, 2);
+        assert_eq!((workers, slots), (2, 2));
+        let mut pending = Lookahead::new(slots);
+        assert_eq!(pending.inflight_cap, 2);
+
+        // Exercise the same EOF probe with a tiny payload and an exact boundary.
+        let mut input = &b"abcdefgh"[..];
+        let mut buf = pending.take_buf(5 + 4 + AES_TAG_SIZE);
+        assert_eq!(pending.read(&mut input, &mut buf, 4).unwrap(), (4, false));
+        assert_eq!(&buf[5..9], b"abcd");
+        assert_eq!(input, b"fgh");
+        assert!(pending.next.is_none());
+        assert_eq!(pending.read(&mut input, &mut buf, 4).unwrap(), (4, true));
+        assert_eq!(&buf[5..9], b"efgh");
+    }
+
+    #[test]
+    fn aligned_lookahead_is_wire_identical_with_fragmented_and_exact_reads() {
+        struct Fragments<'a> {
+            offset: usize,
+            data: &'a [u8],
+            limit: usize,
+        }
+        impl Read for Fragments<'_> {
+            fn read(&mut self, dst: &mut [u8]) -> io::Result<usize> {
+                // A short read can leave exactly one byte in this chunk.
+                // At the next boundary, always request a full aligned chunk.
+                let cap = MIN_CHUNK_SIZE as usize;
+                assert_eq!(dst.len(), cap - self.offset % cap);
+                let n = dst.len().min(self.limit);
+                let n = self.data.read(&mut dst[..n])?;
+                self.offset += n;
+                Ok(n)
+            }
+        }
+        let key = SecretKey::new([17; 32]);
+        let cap = MIN_CHUNK_SIZE as usize;
+        for mode in [
+            FrameMaskMode::None,
+            FrameMaskMode::Hidden,
+            FrameMaskMode::Stealth,
+        ] {
+            for n in [0, 1, cap - 1, cap, cap + 1, cap * 9, cap * 9 + 7] {
+                let input: Vec<_> = (0..n).map(|i| (i % 251) as u8).collect();
+                let encode = |mut reader: &mut dyn Read, threads| {
+                    let mut out = vec![];
+                    encrypt_chunks_pipeline(
+                        &mut reader,
+                        &mut out,
+                        &key,
+                        &[2; 32],
+                        &[3; 7],
+                        MIN_CHUNK_SIZE,
+                        mode,
+                        None,
+                        threads,
+                        |_| {},
+                        None,
+                    )
+                    .unwrap();
+                    out
+                };
+                let expected = encode(&mut input.as_slice(), 1);
+                for limit in [cap, cap / 8] {
+                    let mut reader = Fragments {
+                        offset: 0,
+                        data: &input,
+                        limit,
+                    };
+                    assert_eq!(encode(&mut reader, 4), expected);
+                }
+            }
+        }
+    }
 
     #[test]
     fn exact_payload_len_mismatch_never_writes_final_chunk_bytes() {

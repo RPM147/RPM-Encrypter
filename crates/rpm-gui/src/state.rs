@@ -787,6 +787,7 @@ impl Drop for DecryptFields {
 }
 
 pub struct InspectFields {
+    pub(crate) explorer: crate::explorer::ExplorerCache,
     pub preview: Option<crate::preview::PreviewState>,
     pub(crate) preview_gen: u64,
     pub(crate) preview_pending: Option<(u64, std::sync::Arc<std::sync::atomic::AtomicBool>)>,
@@ -809,7 +810,39 @@ pub struct InspectFields {
     pub extract_output_dir: String,
 }
 
+impl Default for InspectFields {
+    fn default() -> Self {
+        Self::new(i18n::strings(AppLanguage::default()))
+    }
+}
+
 impl InspectFields {
+    fn new(s: &Strings) -> Self {
+        Self {
+            explorer: Default::default(),
+            preview: None,
+            preview_gen: 0,
+            preview_pending: None,
+            vault_path: String::new(),
+            keyfile: None,
+            use_recovery: false,
+            password: new_secret_string(),
+            show_password: false,
+            recovery_phrase: new_secret_string(),
+            results: s.ins_default_results.into(),
+            manifest: Vec::new(),
+            manifest_vault: None,
+            selected_paths: HashSet::new(),
+            filter_query: String::new(),
+            view_mode: ManifestViewMode::default(),
+            category_filter: FileCategoryFilter::default(),
+            size_filter: SizeFilter::default(),
+            tree_default_open: true,
+            tree_id_epoch: 0,
+            extract_output_dir: String::new(),
+        }
+    }
+
     pub fn clear_preview(&mut self) {
         self.preview = None;
         if let Some((_, cancel)) = self.preview_pending.take() {
@@ -826,36 +859,42 @@ impl InspectFields {
         (gen, cancel)
     }
     pub fn set_manifest(&mut self, vault: PathBuf, entries: Vec<FileManifestEntry>) {
-        self.clear_preview();
+        self.reset_manifest();
         if self.extract_output_dir.trim().is_empty() {
             if let Some(parent) = vault.parent().filter(|p| !p.as_os_str().is_empty()) {
                 self.extract_output_dir = parent.display().to_string();
             }
         }
         self.tree_default_open = entries.len() <= 200;
-        self.tree_id_epoch = self.tree_id_epoch.wrapping_add(1);
+        self.explorer = crate::explorer::ExplorerCache::new(&entries, self.tree_default_open);
         self.manifest = entries;
         self.manifest_vault = Some(vault);
-        self.selected_paths.clear();
+        self.clear_selection();
         self.reset_filters();
     }
 
     pub fn reset_manifest(&mut self) {
         self.clear_preview();
+        self.explorer = Default::default();
+        for e in &mut self.manifest {
+            e.path.zeroize();
+        }
         self.manifest.clear();
         self.manifest_vault = None;
-        self.selected_paths.clear();
+        self.clear_selection();
         self.tree_default_open = true;
         self.tree_id_epoch = self.tree_id_epoch.wrapping_add(1);
         self.reset_filters();
     }
 
     pub fn expand_all_tree(&mut self) {
+        self.explorer.expand_all(true);
         self.tree_default_open = true;
         self.tree_id_epoch = self.tree_id_epoch.wrapping_add(1);
     }
 
     pub fn collapse_all_tree(&mut self) {
+        self.explorer.expand_all(false);
         self.tree_default_open = false;
         self.tree_id_epoch = self.tree_id_epoch.wrapping_add(1);
     }
@@ -867,7 +906,7 @@ impl InspectFields {
     }
 
     pub fn reset_filters(&mut self) {
-        self.filter_query.clear();
+        self.filter_query.zeroize();
         self.category_filter = FileCategoryFilter::All;
         self.size_filter = SizeFilter::All;
     }
@@ -896,8 +935,19 @@ impl InspectFields {
             .fold(0u64, u64::saturating_add)
     }
 
+    pub(crate) fn refresh_explorer(&mut self) {
+        self.explorer.refresh(
+            &self.manifest,
+            &self.selected_paths,
+            &self.filter_query,
+            (self.category_filter, self.size_filter),
+            self.view_mode,
+        );
+    }
     pub fn select_all_filtered(&mut self) {
-        for idx in self.filtered_indices() {
+        self.refresh_explorer();
+        self.explorer.selection_dirty = true;
+        for &idx in &self.explorer.indices {
             if let Some(entry) = self.manifest.get(idx) {
                 self.selected_paths.insert(entry.path.clone());
             }
@@ -905,13 +955,16 @@ impl InspectFields {
     }
 
     pub fn clear_selection(&mut self) {
-        self.selected_paths.clear();
+        for mut path in self.selected_paths.drain() {
+            path.zeroize();
+        }
+        self.explorer.selection_dirty = true;
     }
 }
 
 impl Drop for InspectFields {
     fn drop(&mut self) {
-        self.clear_preview();
+        self.reset_manifest();
         self.password.zeroize();
         self.recovery_phrase.zeroize();
     }
@@ -1215,28 +1268,7 @@ impl AppState {
                 recovery_phrase: new_secret_string(),
                 output_dir: String::new(),
             },
-            inspect: InspectFields {
-                preview: None,
-                preview_gen: 0,
-                preview_pending: None,
-                vault_path: String::new(),
-                keyfile: None,
-                use_recovery: false,
-                password: new_secret_string(),
-                show_password: false,
-                recovery_phrase: new_secret_string(),
-                results: s.ins_default_results.into(),
-                manifest: Vec::new(),
-                manifest_vault: None,
-                selected_paths: HashSet::new(),
-                filter_query: String::new(),
-                view_mode: ManifestViewMode::default(),
-                category_filter: FileCategoryFilter::default(),
-                size_filter: SizeFilter::default(),
-                tree_default_open: true,
-                tree_id_epoch: 0,
-                extract_output_dir: String::new(),
-            },
+            inspect: InspectFields::new(s),
             diff: DiffFields {
                 vault_a_path: String::new(),
                 keyfile_a: None,
@@ -1870,13 +1902,16 @@ impl AppState {
         ctx: &egui::Context,
         tx: &mpsc::Sender<WorkerUpdate>,
     ) {
+        if self.encrypt.sources == self.encrypt.preflight_scanned_key.0
+            && self.encrypt.hidden_sources == self.encrypt.preflight_scanned_key.1
+        {
+            return;
+        }
         let current_key = (
             self.encrypt.sources.clone(),
             self.encrypt.hidden_sources.clone(),
         );
-        if current_key == self.encrypt.preflight_scanned_key {
-            return;
-        }
+
         self.encrypt.preflight_scanned_key = current_key.clone();
         self.encrypt.cancel_preflight_scan();
         self.encrypt.preflight_scan_gen = self.encrypt.preflight_scan_gen.wrapping_add(1);

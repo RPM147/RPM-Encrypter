@@ -2394,6 +2394,10 @@ mod preview_tests {
         let (busy_scope, busy_cancel) = app3.state.begin_transfer_job("active work", &app3.cancel);
         app3.cancel.store(true, Ordering::Relaxed);
         app3.state.encrypt.recovery_prompt = Some(crate::state::RecoveryPrompt {
+            share_threshold: 2,
+            share_total: 3,
+            share_status: None,
+            share_status_error: false,
             phrase: "abandon ".repeat(24),
             entropy: rpm_core::SecretKey::new([0x33; 32]),
             confirmed: true,
@@ -3008,6 +3012,8 @@ mod preview_tests {
             (AppLanguage::Tr, ThemeMode::Dark, 1080.0, 150, 1.0, false),
             (AppLanguage::En, ThemeMode::Dark, 1080.0, 150, 1.25, true),
             (AppLanguage::Tr, ThemeMode::Dark, 860.0, 120, 1.0, false),
+            (AppLanguage::En, ThemeMode::Dark, 860.0, 150, 1.5, true),
+            (AppLanguage::Tr, ThemeMode::Light, 860.0, 150, 1.5, true),
             (AppLanguage::Tr, ThemeMode::Dark, 860.0, 150, 1.5, false),
             (AppLanguage::En, ThemeMode::Light, 860.0, 150, 2.0, true),
             (AppLanguage::Tr, ThemeMode::Dark, 860.0, 100, 1.25, false),
@@ -3059,6 +3065,12 @@ mod preview_tests {
             app.state.diff.vault_a_path = long_unbreakable_path.display().to_string();
             app.state.diff.vault_b_path = long_unbreakable_path.display().to_string();
             app.state.split_join.force_open_for_test = true;
+            app.state.shamir.force_open_for_test = true;
+            app.state.shamir.split_phrase =
+                rpm_core::entropy_to_mnemonic(&rpm_core::generate_recovery_entropy())
+                    .unwrap()
+                    .to_string();
+            app.state.shamir.generate().unwrap();
             app.state.split_join.split_preset = crate::state::SplitSizePreset::Custom;
 
             app.state.rekey.vault_path = long_unbreakable_path.display().to_string();

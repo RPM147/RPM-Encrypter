@@ -10,6 +10,9 @@ pub mod mem;
 pub mod pipeline;
 pub mod recovery;
 pub mod rs;
+pub mod shamir;
+pub use recovery::parse_recovery_secret;
+pub use shamir::*;
 mod stealth;
 pub use pipeline::{default_pipeline_threads, resolve_pipeline_threads, MAX_PIPELINE_THREADS};
 pub use rs::{

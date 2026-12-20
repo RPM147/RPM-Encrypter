@@ -12,6 +12,8 @@ pub use preview::{
     extract_entry_to_memory_v5_with_stealth_kdf,
     extract_entry_to_memory_v5_with_stealth_kdf_and_threads, DEFAULT_PREVIEW_MAX_BYTES,
 };
+pub mod qr;
+pub use qr::render_qr_svg;
 pub mod recovery_sheet;
 pub mod shell_integration;
 pub mod split;
@@ -26,12 +28,15 @@ pub use error::StorageError;
 pub use launch::{parse_gui_launch_args, GuiLaunchIntent, LaunchTab};
 pub use packager::UnpackLimits;
 pub use recovery_sheet::{
-    render_recovery_sheet_html, suggested_recovery_sheet_filename, write_recovery_sheet_html,
-    write_recovery_sheet_html_new, RecoverySheetInfo,
+    render_recovery_share_card_html, render_recovery_sheet_html, suggested_recovery_share_filename,
+    suggested_recovery_sheet_filename, write_recovery_share_card_html,
+    write_recovery_share_card_html_new, write_recovery_sheet_html, write_recovery_sheet_html_new,
+    RecoveryShareCardInfo, RecoverySheetInfo,
 };
 pub use split::{
-    check_encrypt_output_conflicts, check_recovery_targets_against_outputs, check_vault_integrity,
-    check_vault_integrity_with_parts, check_vault_integrity_with_parts_and_threads,
+    check_encrypt_output_conflicts, check_recovery_targets_against_outputs, check_share_targets,
+    check_vault_integrity, check_vault_integrity_with_parts,
+    check_vault_integrity_with_parts_and_threads,
     check_vault_integrity_with_parts_threads_and_cancel, discover_split_parts,
     is_vault_or_split_filename, join_vault_parts, open_vault_reader, parse_split_part_path,
     path_dedup_key, path_is_within_dir, recover_split_journal, split_part_path, split_vault_file,

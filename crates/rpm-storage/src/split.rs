@@ -347,6 +347,57 @@ pub fn check_encrypt_output_conflicts(
     Ok(())
 }
 
+/// Check planned share files and their directories before creating anything.
+/// Repeat with actual output paths before publishing the recovery material.
+pub fn check_share_targets<'a>(
+    targets: impl IntoIterator<Item = &'a Path>,
+    vault: &Path,
+    split: bool,
+    protected: &[&Path],
+    outputs: &[PathBuf],
+) -> Result<(), StorageError> {
+    let mut seen = HashSet::new();
+    let mut parents = HashSet::<PathDedupKey>::new();
+    let created: HashSet<_> = outputs
+        .iter()
+        .flat_map(|p| target_path_variants(p))
+        .map(|(_, k)| k)
+        .collect();
+    for target in targets {
+        check_encrypt_output_conflicts(vault, split, Some(target), None, protected)?;
+        for (path, key) in target_path_variants(target) {
+            if parents.contains(&key) || created.contains(&key) || !seen.insert(key) {
+                return Err(StorageError::InvalidPath(
+                    "overlapping share or vault targets".into(),
+                ));
+            }
+            if std::iter::once(vault)
+                .chain(protected.iter().copied())
+                .chain(outputs.iter().map(PathBuf::as_path))
+                .any(|item| path_is_within_dir(item, &path))
+            {
+                return Err(StorageError::InvalidPath(
+                    "share target contains a vault output, source or keyfile".into(),
+                ));
+            }
+            // Creating directories must not reserve a vault or future split part.
+            for parent in path.ancestors().skip(1) {
+                let parent_key = PathDedupKey(os_name_key(parent.as_os_str()));
+                if seen.contains(&parent_key) || created.contains(&parent_key) {
+                    return Err(StorageError::InvalidPath(
+                        "share folder overlaps a share or created vault output".into(),
+                    ));
+                }
+                if !parents.insert(parent_key) {
+                    break;
+                }
+                check_encrypt_output_conflicts(vault, split, Some(parent), None, protected)?;
+            }
+        }
+    }
+    Ok(())
+}
+
 /// Post-encryption guard verifying that recovery output paths do not resolve to any created
 /// vault file or split part on disk before writing recovery documents.
 pub fn check_recovery_targets_against_outputs(
@@ -1842,6 +1893,44 @@ pub fn join_vault_parts(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn share_targets_reject_nested_files_in_both_orders() {
+        let dir = tempfile::tempdir().unwrap();
+        let vault = dir.path().join("out.vault");
+        let first = dir.path().join("share");
+        let child = first.join("child.html");
+        let sibling = first.join("second.html");
+        let check = |a: &Path, b: &Path| check_share_targets([a, b], &vault, false, &[], &[]);
+        assert!(check(&first, &child).is_err());
+        assert!(check(&child, &first).is_err());
+        assert!(check(&child, &sibling).is_ok());
+        #[cfg(windows)]
+        assert!(check(&child, &dir.path().join("SHARE")).is_err());
+    }
+
+    #[test]
+    fn share_targets_reject_existing_vault_and_split_directories() {
+        let dir = tempfile::tempdir().unwrap();
+        let vault = dir.path().join("out.vault");
+        for folder in [&vault, &split_part_path(&vault, 1)] {
+            fs::create_dir(folder).unwrap();
+            let card = folder.join("share-01.html");
+            assert!(check_share_targets([card.as_path()], &vault, true, &[], &[]).is_err());
+        }
+    }
+
+    #[test]
+    fn share_targets_reject_reverse_containment() {
+        let dir = tempfile::tempdir().unwrap();
+        let vault = dir.path().join("out.vault");
+        let target = dir.path().join("share");
+        let nested = target.join("nested").join("file");
+        let paths = [target.as_path()];
+        assert!(check_share_targets(paths, &nested, false, &[], &[]).is_err());
+        assert!(check_share_targets(paths, &vault, false, &[&nested], &[]).is_err());
+        assert!(check_share_targets(paths, &vault, false, &[], &[nested]).is_err());
+    }
 
     fn has_temp_or_bak(dir: &Path) -> bool {
         fs::read_dir(dir).unwrap().any(|entry| {

@@ -159,6 +159,10 @@ fn gui_settings_theme_lang_scale_and_all_tabs_headless_render_matrix() {
             st.apply_theme_visuals(&ctx);
             st.encrypt.enable_hidden = true;
             st.encrypt.recovery_prompt = Some(RecoveryPrompt {
+                share_threshold: 2,
+                share_total: 3,
+                share_status: None,
+                share_status_error: false,
                 phrase: "abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon about".into(),
                 entropy: SecretKey::new([7u8; 32]),
                 confirmed: true,
@@ -406,6 +410,10 @@ fn gui_drag_drop_shortcuts_launch_and_manifest_filter_matrix() {
     }
     st.show_shell_install_modal = true;
     st.encrypt.recovery_prompt = Some(RecoveryPrompt {
+        share_threshold: 2,
+        share_total: 3,
+        share_status: None,
+        share_status_error: false,
         phrase: "one two".into(),
         entropy: SecretKey::new([1u8; 32]),
         confirmed: false,

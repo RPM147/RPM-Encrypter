@@ -41,3 +41,20 @@ pub fn mnemonic_to_entropy(phrase: &str) -> Result<SecretKey, CryptoError> {
     raw.zeroize();
     Ok(key)
 }
+
+/// Accept one mnemonic or one encoded share per non-empty line.
+pub fn parse_recovery_secret(input: &str) -> Result<SecretKey, CryptoError> {
+    let input = input.trim_start().trim_start_matches('\u{feff}');
+    let lines = input.lines().map(str::trim).filter(|l| !l.is_empty());
+    if !lines.clone().any(crate::looks_like_recovery_share) {
+        return mnemonic_to_entropy(input);
+    }
+    let mut shares = Vec::with_capacity(crate::SHAMIR_MAX_SHARES as usize);
+    for line in lines {
+        if shares.len() == crate::SHAMIR_MAX_SHARES as usize {
+            return Err(CryptoError::InvalidFormat("too many shares".into()));
+        }
+        shares.push(crate::decode_recovery_share(line)?);
+    }
+    crate::combine_recovery_shares(&shares)
+}

@@ -10,9 +10,9 @@ use std::time::{Duration, Instant};
 
 use eframe::egui;
 use rpm_core::{
-    diff_metadata, hash_keyfile_reader, inspect_header_seekable_with_options, mnemonic_to_entropy,
-    Auth, CryptoError, EncryptOptions, HiddenEncryptOptions, IntegrityReport, KdfParams, SecretKey,
-    VaultDiff, VaultInfo, STEALTH_KDF_PARAMS,
+    diff_metadata, hash_keyfile_reader, inspect_header_seekable_with_options,
+    parse_recovery_secret, Auth, CryptoError, EncryptOptions, HiddenEncryptOptions,
+    IntegrityReport, KdfParams, SecretKey, VaultDiff, VaultInfo, STEALTH_KDF_PARAMS,
 };
 use rpm_storage::config::AppLanguage;
 use rpm_storage::{
@@ -1997,7 +1997,7 @@ pub(crate) fn spawn_decrypt_scoped_with_options(
         };
 
         let recovery_key = if use_recovery {
-            match mnemonic_to_entropy(&secret) {
+            match parse_recovery_secret(&secret) {
                 Ok(k) => Some(k),
                 Err(e) => {
                     send_scoped(&tx, &ctx, scope, WorkerUpdate::Error(e.to_string()));
@@ -2349,7 +2349,7 @@ pub(crate) fn spawn_inspect_scoped_with_options(
             }
         };
         let recovery_key = if use_recovery {
-            match mnemonic_to_entropy(&secret) {
+            match parse_recovery_secret(&secret) {
                 Ok(k) => Some(k),
                 Err(e) => {
                     send_scoped(&tx, &ctx, scope, WorkerUpdate::Error(e.to_string()));
@@ -2508,7 +2508,7 @@ fn unlock_vault_header_for_diff(
     };
     let recovery_key = if target.use_recovery {
         Some(
-            mnemonic_to_entropy(&target.secret)
+            parse_recovery_secret(&target.secret)
                 .map_err(|e| DiffUnlockError::Message(format!("{prefix}: {e}")))?,
         )
     } else {
@@ -2905,7 +2905,7 @@ pub(crate) fn spawn_selective_extract_scoped_with_options(
             }
         };
         let recovery_key = if use_recovery {
-            match mnemonic_to_entropy(&secret) {
+            match parse_recovery_secret(&secret) {
                 Ok(k) => Some(k),
                 Err(e) => {
                     send_scoped(&tx, &ctx, scope, WorkerUpdate::Error(e.to_string()));
@@ -3358,7 +3358,7 @@ pub(crate) fn spawn_preview_scoped_with_options(
             }
             let recovery = target
                 .use_recovery
-                .then(|| mnemonic_to_entropy(&target.secret))
+                .then(|| parse_recovery_secret(&target.secret))
                 .transpose()
                 .map_err(StorageError::from)?;
             let key = if recovery.is_none() {

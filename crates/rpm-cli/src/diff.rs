@@ -1,8 +1,7 @@
 use super::{load_keyfile, read_secret_line, MAX_PIPELINE_THREADS_I64};
 use clap::Args;
 use rpm_core::{
-    diff_metadata, inspect_header_seekable_with_options, mnemonic_to_entropy, Auth, KdfParams,
-    VaultMetadata,
+    diff_metadata, inspect_header_seekable_with_options, Auth, KdfParams, VaultMetadata,
 };
 use rpm_storage::{open_vault_reader, StorageError};
 use std::io::{BufRead, Write};
@@ -16,13 +15,13 @@ pub struct DiffArgs {
     keyfile_a: Option<PathBuf>,
     #[arg(long, conflicts_with = "recovery_b")]
     keyfile_b: Option<PathBuf>,
-    /// Read one secret per line from stdin, A then B (password or selected recovery phrase).
+    /// Read one secret per line from stdin, A then B (separate shares with commas or semicolons).
     #[arg(long)]
     password_stdin: bool,
-    /// Unlock A with its 24-word recovery phrase.
+    /// Unlock A with its 24-word recovery phrase or Shamir shares.
     #[arg(long)]
     recovery_a: bool,
-    /// Unlock B with its 24-word recovery phrase.
+    /// Unlock B with its 24-word recovery phrase or Shamir shares.
     #[arg(long)]
     recovery_b: bool,
     #[arg(long)]
@@ -54,7 +53,7 @@ impl DiffArgs {
         let mut reader = open_vault_reader(path)?;
         let keyfile = load_keyfile(keyfile).map_err(StorageError::InvalidPath)?;
         let kind = if recovery {
-            "24-word recovery phrase"
+            "24-word recovery phrase or Share 1"
         } else {
             "password"
         };
@@ -67,7 +66,7 @@ impl DiffArgs {
         .map_err(|message| std::io::Error::new(std::io::ErrorKind::InvalidInput, message))?;
         let entropy;
         let auth = if recovery {
-            entropy = mnemonic_to_entropy(&secret)?;
+            entropy = super::shares::unlock(&secret, self.password_stdin, Some(label), stdin)?;
             Auth::RecoveryKey(&entropy)
         } else {
             Auth::Password {

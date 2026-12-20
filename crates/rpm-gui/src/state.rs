@@ -290,9 +290,23 @@ impl BuiltinEncryptPreset {
 pub const ARGON_ITERATIONS_RANGE: RangeInclusive<u32> = 2..=10;
 pub const ARGON_PARALLELISM_RANGE: RangeInclusive<u32> = 1..=16;
 
-/// Pre-allocated capacity for password/recovery buffers to minimize heap reallocations
+/// Pre-allocated capacity for password buffers to minimize heap reallocations
 /// that could leave transient plaintext copies in freed allocator slabs (#20.13).
 pub const SECRET_STRING_CAPACITY: usize = 256;
+
+/// Room for 16 encoded shares with CRLF separators.
+pub const RECOVERY_STRING_CAPACITY: usize = 16 * 100;
+
+fn new_recovery_string() -> String {
+    String::with_capacity(RECOVERY_STRING_CAPACITY)
+}
+
+fn scrub_recovery_string(buf: &mut String) {
+    buf.zeroize();
+    if buf.capacity() < RECOVERY_STRING_CAPACITY {
+        *buf = new_recovery_string();
+    }
+}
 
 fn new_secret_string() -> String {
     String::with_capacity(SECRET_STRING_CAPACITY)
@@ -597,7 +611,86 @@ pub struct ExpensiveKdfPrompt {
     pub retry: ExpensiveKdfRetry,
 }
 
+pub struct ShamirToolFields {
+    pub split_phrase: String,
+    pub split_shares: Vec<rpm_core::RecoveryShare>,
+    pub split_threshold: u8,
+    pub split_total: u8,
+    pub vault_label: String,
+    pub has_keyfile: bool,
+    pub combine_input: String,
+    pub combine_result: Zeroizing<String>,
+    pub status: Option<String>,
+    pub status_error: bool,
+    #[cfg(test)]
+    pub(crate) force_open_for_test: bool,
+}
+impl Default for ShamirToolFields {
+    fn default() -> Self {
+        Self {
+            split_phrase: new_secret_string(),
+            split_shares: Vec::new(),
+            split_threshold: 2,
+            split_total: 3,
+            vault_label: String::new(),
+            has_keyfile: false,
+            combine_input: new_recovery_string(),
+            combine_result: Zeroizing::new(String::new()),
+            status: None,
+            status_error: false,
+            #[cfg(test)]
+            force_open_for_test: false,
+        }
+    }
+}
+impl ShamirToolFields {
+    pub fn generate(&mut self) -> Result<(), rpm_core::CryptoError> {
+        self.split_shares.clear();
+        let key = rpm_core::mnemonic_to_entropy(&self.split_phrase)?;
+        self.split_shares =
+            rpm_core::split_recovery_entropy(&key, self.split_threshold, self.split_total)?;
+        Ok(())
+    }
+    pub fn combine(&mut self) -> Result<(), rpm_core::CryptoError> {
+        self.combine_result.zeroize();
+        if !self
+            .combine_input
+            .lines()
+            .any(rpm_core::looks_like_recovery_share)
+        {
+            return Err(rpm_core::CryptoError::InvalidFormat(
+                "expected RPM-S1 shares".into(),
+            ));
+        }
+        self.combine_result =
+            rpm_core::entropy_to_mnemonic(&rpm_core::parse_recovery_secret(&self.combine_input)?)?;
+        Ok(())
+    }
+    fn sensitive(&self) -> bool {
+        !self.split_phrase.is_empty()
+            || !self.split_shares.is_empty()
+            || !self.combine_input.is_empty()
+            || !self.combine_result.is_empty()
+            || !self.vault_label.is_empty()
+            || self.status.is_some()
+    }
+}
+impl Drop for ShamirToolFields {
+    fn drop(&mut self) {
+        self.split_phrase.zeroize();
+        self.split_shares.zeroize();
+        self.combine_input.zeroize();
+        self.combine_result.zeroize();
+        self.vault_label.zeroize();
+        self.status.zeroize();
+    }
+}
+
 pub struct RecoveryPrompt {
+    pub share_threshold: u8,
+    pub share_total: u8,
+    pub share_status: Option<String>,
+    pub share_status_error: bool,
     pub phrase: String,
     pub entropy: SecretKey,
     pub confirmed: bool,
@@ -607,6 +700,7 @@ pub struct RecoveryPrompt {
 impl Drop for RecoveryPrompt {
     fn drop(&mut self) {
         self.phrase.zeroize();
+        self.share_status.zeroize();
     }
 }
 
@@ -828,7 +922,7 @@ impl InspectFields {
             use_recovery: false,
             password: new_secret_string(),
             show_password: false,
-            recovery_phrase: new_secret_string(),
+            recovery_phrase: new_recovery_string(),
             results: s.ins_default_results.into(),
             manifest: Vec::new(),
             manifest_vault: None,
@@ -1140,6 +1234,7 @@ pub struct AppState {
     pub decrypt: DecryptFields,
     pub inspect: InspectFields,
     pub diff: DiffFields,
+    pub shamir: ShamirToolFields,
     pub split_join: SplitJoinFields,
     pub rekey: RekeyFields,
     pub pwgen: PasswordGenFields,
@@ -1265,7 +1360,7 @@ impl AppState {
                 use_recovery: false,
                 password: new_secret_string(),
                 show_password: false,
-                recovery_phrase: new_secret_string(),
+                recovery_phrase: new_recovery_string(),
                 output_dir: String::new(),
             },
             inspect: InspectFields::new(s),
@@ -1275,15 +1370,16 @@ impl AppState {
                 use_recovery_a: false,
                 password_a: new_secret_string(),
                 show_password_a: false,
-                recovery_phrase_a: new_secret_string(),
+                recovery_phrase_a: new_recovery_string(),
                 vault_b_path: String::new(),
                 keyfile_b: None,
                 use_recovery_b: false,
                 password_b: new_secret_string(),
                 show_password_b: false,
-                recovery_phrase_b: new_secret_string(),
+                recovery_phrase_b: new_recovery_string(),
                 results: s.diff_default_results.into(),
             },
+            shamir: ShamirToolFields::default(),
             split_join: SplitJoinFields::default(),
             rekey: RekeyFields {
                 vault_path: String::new(),
@@ -1522,14 +1618,14 @@ impl AppState {
 
     pub fn clear_decrypt_secrets(&mut self) {
         scrub_secret_string(&mut self.decrypt.password);
-        scrub_secret_string(&mut self.decrypt.recovery_phrase);
+        scrub_recovery_string(&mut self.decrypt.recovery_phrase);
     }
 
     pub fn clear_diff_secrets(&mut self) {
         scrub_secret_string(&mut self.diff.password_a);
-        scrub_secret_string(&mut self.diff.recovery_phrase_a);
+        scrub_recovery_string(&mut self.diff.recovery_phrase_a);
         scrub_secret_string(&mut self.diff.password_b);
-        scrub_secret_string(&mut self.diff.recovery_phrase_b);
+        scrub_recovery_string(&mut self.diff.recovery_phrase_b);
     }
 
     pub fn clear_rekey_secrets(&mut self) {
@@ -1542,7 +1638,7 @@ impl AppState {
 
     pub fn clear_inspect_secrets(&mut self) {
         scrub_secret_string(&mut self.inspect.password);
-        scrub_secret_string(&mut self.inspect.recovery_phrase);
+        scrub_recovery_string(&mut self.inspect.recovery_phrase);
     }
 
     pub fn has_sensitive_session_data(&self) -> bool {
@@ -1557,6 +1653,7 @@ impl AppState {
             || !self.encrypt.confirm_password.is_empty()
             || !self.encrypt.hidden_password.is_empty()
             || !self.encrypt.hidden_confirm_password.is_empty()
+            || self.shamir.sensitive()
             || self.encrypt.recovery_prompt.is_some()
             || self.expensive_kdf_prompt.is_some()
             || !self.decrypt.password.is_empty()
@@ -1588,6 +1685,7 @@ impl AppState {
     /// banners, and fence any in-flight workers behind a new `session_epoch`. Never alters
     /// `clipboard_deadline` or overwrites the OS clipboard.
     pub fn clear_sensitive_session(&mut self, reason: SessionClearReason) {
+        self.shamir = ShamirToolFields::default();
         if let Some(active_cancel) = self.active_job_cancel.take() {
             active_cancel.store(true, Ordering::Relaxed);
         }

@@ -1,6 +1,8 @@
 //! Headless Pure-Rust CLI for RPM Encrypter v5 (zero GUI dependencies).
 
 mod diff;
+mod shares;
+pub use shares::RecoveryShares;
 pub mod progress;
 
 use std::collections::HashSet;
@@ -81,6 +83,7 @@ pub enum Commands {
     /// Compare authenticated file lists by path, size and modification time (headers only).
     Diff(diff::DiffArgs),
     /// Encrypt files or directories into a Vault Format v5 (.vault) archive.
+    #[command(group(clap::ArgGroup::new("printable").multiple(true)))]
     Encrypt {
         #[arg(required = true)]
         sources: Vec<PathBuf>,
@@ -114,17 +117,29 @@ pub enum Commands {
         #[arg(long)]
         recovery_out: Option<PathBuf>,
         /// Write an offline printable HTML recovery sheet (24-word card) to this path.
-        #[arg(long, value_name = "PATH")]
+        #[arg(long, value_name = "PATH", group = "printable")]
         recovery_sheet: Option<PathBuf>,
-        /// Language for the printable HTML recovery sheet (requires --recovery-sheet).
+        /// Split recovery into M of N shares. Prints shares unless a directory is specified.
+        #[arg(long, value_name = "M/N", value_parser = shares::ratio)]
+        recovery_shares: Option<(u8, u8)>,
+        #[arg(long, value_name = "DIR", requires = "recovery_shares")]
+        recovery_shares_dir: Option<PathBuf>,
+        #[arg(
+            long,
+            value_name = "DIR",
+            requires = "recovery_shares",
+            group = "printable"
+        )]
+        recovery_shares_sheets_dir: Option<PathBuf>,
+        /// Language for printable recovery sheets and share cards.
         #[arg(
             long,
             value_enum,
             default_value_t = RecoverySheetLang::En,
-            requires = "recovery_sheet"
+            requires = "printable"
         )]
         recovery_sheet_lang: RecoverySheetLang,
-        /// Overwrite existing --recovery-out or --recovery-sheet files instead of refusing.
+        /// Allow replacing existing recovery files, shares and printable cards.
         #[arg(long)]
         force: bool,
         /// Abort encryption if any source entry is skipped (e.g. symlinks or special files).
@@ -156,8 +171,10 @@ pub enum Commands {
         only: Vec<String>,
         #[arg(long, conflicts_with_all = ["recovery", "recovery_stdin"])]
         password_stdin: bool,
+        /// Prompt for 24 words or individual Shamir shares.
         #[arg(long, conflicts_with_all = ["password_stdin", "recovery_stdin"])]
         recovery: bool,
+        /// Read 24 words or one Shamir share per line until EOF.
         #[arg(long, conflicts_with_all = ["password_stdin", "recovery"])]
         recovery_stdin: bool,
         /// Progress display on stderr: auto (TTY only), always, or never.
@@ -182,8 +199,10 @@ pub enum Commands {
         keyfile: Option<PathBuf>,
         #[arg(long, conflicts_with_all = ["recovery", "recovery_stdin"])]
         password_stdin: bool,
+        /// Prompt for 24 words or individual Shamir shares.
         #[arg(long, conflicts_with_all = ["password_stdin", "recovery_stdin"])]
         recovery: bool,
+        /// Read 24 words or one Shamir share per line until EOF.
         #[arg(long, conflicts_with_all = ["password_stdin", "recovery"])]
         recovery_stdin: bool,
         /// Worker threads for parallel Reed-Solomon scanning/header decoding (0 = auto-detect CPU cores, 1 = single-threaded).
@@ -250,6 +269,9 @@ pub enum Commands {
         #[arg(long, value_enum, default_value_t = ProgressMode::Auto)]
         progress: ProgressMode,
     },
+    /// Split or combine Shamir recovery shares offline.
+    #[command(subcommand)]
+    RecoveryShares(RecoveryShares),
     /// Generate an offline printable HTML recovery sheet from an existing 24-word recovery phrase.
     RecoverySheet {
         /// Output path for the self-contained HTML recovery sheet.
@@ -371,6 +393,15 @@ fn write_recovery_text_file(path: &Path, phrase: &str, force: bool) -> Result<()
 }
 
 fn validate_recovery_target(flag: &str, path: &Path, force: bool) -> Result<(), String> {
+    validate_recovery_target_once(flag, path, force, &mut HashSet::new())
+}
+
+fn validate_recovery_target_once(
+    flag: &str,
+    path: &Path,
+    force: bool,
+    probed: &mut HashSet<PathDedupKey>,
+) -> Result<(), String> {
     if path.as_os_str().is_empty() {
         return Err(format!("{flag} path cannot be empty"));
     }
@@ -394,9 +425,13 @@ fn validate_recovery_target(flag: &str, path: &Path, force: bool) -> Result<(), 
         } else {
             anc
         };
-        if fs::symlink_metadata(check).is_ok() {
-            existing_ancestor = Some(check);
-            break;
+        match fs::symlink_metadata(check) {
+            Ok(_) => {
+                existing_ancestor = Some(check);
+                break;
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
+            Err(e) => return Err(format!("{flag} cannot check {}: {e}", check.display())),
         }
     }
     if let Some(anc) = existing_ancestor {
@@ -405,6 +440,9 @@ fn validate_recovery_target(flag: &str, path: &Path, force: bool) -> Result<(), 
                 "{flag} parent path is not a directory: {}",
                 anc.display()
             ));
+        }
+        if !probed.insert(path_dedup_key(anc)) {
+            return Ok(());
         }
         let mut suffix = [0u8; 6];
         rand::RngCore::fill_bytes(&mut OsRng, &mut suffix);
@@ -420,7 +458,8 @@ fn validate_recovery_target(flag: &str, path: &Path, force: bool) -> Result<(), 
         {
             Ok(f) => {
                 drop(f);
-                let _ = fs::remove_file(&probe);
+                fs::remove_file(&probe)
+                    .map_err(|e| format!("{flag} cannot remove destination probe: {e}"))?;
             }
             Err(e) => {
                 return Err(format!(
@@ -695,6 +734,13 @@ where
     let kdf = kdf_override.unwrap_or(rpm_core::STEALTH_KDF_PARAMS);
 
     match parsed.command {
+        Commands::RecoveryShares(args) => match args.run(stdin, stdout) {
+            Ok(()) => 0,
+            Err(err) => {
+                let _ = writeln!(stderr, "Error: {err}");
+                1
+            }
+        },
         Commands::Diff(args) => match args.run(stdin, stdout, &kdf) {
             Ok(()) => 0,
             Err(err) => {
@@ -717,6 +763,9 @@ where
             wipe,
             recovery_out,
             recovery_sheet,
+            recovery_shares,
+            recovery_shares_dir,
+            recovery_shares_sheets_dir,
             recovery_sheet_lang,
             force,
             strict,
@@ -773,6 +822,13 @@ where
                 unique_path(&base_dir.join(format!("{base_name}.vault")))
             };
 
+            let share_label = out_vault.file_name().map(|s| s.to_string_lossy());
+            let plan = shares::Plan::new(
+                share_label.as_deref(),
+                recovery_shares.map_or(0, |(_, n)| n),
+                recovery_shares_dir.as_deref(),
+                recovery_shares_sheets_dir.as_deref(),
+            );
             if wipe {
                 if let Err(err) = check_wipe_targets(
                     sources.iter().chain(&hidden),
@@ -784,7 +840,10 @@ where
                 }
                 if let Err(err) = check_wipe_nonexistent_targets(
                     sources.iter().chain(&hidden),
-                    recovery_out.iter().chain(&recovery_sheet),
+                    recovery_out
+                        .iter()
+                        .chain(&recovery_sheet)
+                        .chain(plan.paths()),
                 ) {
                     let _ = writeln!(stderr, "Error: {err}");
                     return 1;
@@ -806,6 +865,32 @@ where
                 &protected_paths,
             ) {
                 let _ = writeln!(stderr, "Error: {err}");
+                return 1;
+            }
+            let check_shares = |outputs: &[PathBuf]| {
+                for other in recovery_out.iter().chain(&recovery_sheet) {
+                    if plan
+                        .paths()
+                        .any(|p| path_is_within_dir(p, other) || path_is_within_dir(other, p))
+                    {
+                        return Err(StorageError::InvalidPath(
+                            "share path overlaps another recovery output".into(),
+                        ));
+                    }
+                }
+                rpm_storage::check_share_targets(
+                    plan.paths().map(PathBuf::as_path),
+                    &out_vault,
+                    split_mb.is_some(),
+                    &protected_paths,
+                    outputs,
+                )
+            };
+            if let Err(err) = check_shares(&[])
+                .map_err(|e| e.to_string())
+                .and_then(|_| plan.prepare(force))
+            {
+                let _ = writeln!(stderr, "Error planning recovery shares: {err}");
                 return 1;
             }
             if let Some(rec_path) = recovery_out.as_deref() {
@@ -888,6 +973,16 @@ where
                 )
             });
             let rec_entropy = generate_recovery_entropy();
+            let generated = match recovery_shares
+                .map(|(m, n)| rpm_core::split_recovery_entropy(&rec_entropy, m, n))
+                .transpose()
+            {
+                Ok(s) => s,
+                Err(err) => {
+                    let _ = writeln!(stderr, "Error: {err}");
+                    return 1;
+                }
+            };
             let phrase = match entropy_to_mnemonic(&rec_entropy) {
                 Ok(p) => p,
                 Err(e) => {
@@ -1186,7 +1281,9 @@ where
                 &created_outputs,
                 recovery_out.as_deref(),
                 recovery_sheet.as_deref(),
-            ) {
+            )
+            .and_then(|_| check_shares(&created_outputs))
+            {
                 let _ = writeln!(stderr, "Error: {err}");
                 first_recovery_err = Some(err);
             } else {
@@ -1230,6 +1327,20 @@ where
                 }
             }
 
+            if first_recovery_err.is_none() {
+                if let Some(shares) = generated.as_deref() {
+                    if let Err(err) = plan.publish(
+                        shares,
+                        keyfile.is_some(),
+                        recovery_sheet_lang.into(),
+                        force,
+                        stdout,
+                    ) {
+                        let _ = writeln!(stderr, "Error writing recovery shares: {err}");
+                        first_recovery_err = Some(err);
+                    }
+                }
+            }
             if let Some(err) = first_recovery_err {
                 // Vault is already committed on disk; NEVER lose the 24-word recovery phrase
                 // and NEVER wipe sources if recovery output failed.
@@ -1312,32 +1423,56 @@ where
                 }
             }
 
+            // Keep stdout directly usable as input to recovery-shares combine.
+            let mut report: &mut dyn Write = if recovery_shares.is_some()
+                && recovery_shares_dir.is_none()
+                && recovery_shares_sheets_dir.is_none()
+            {
+                stderr
+            } else {
+                stdout
+            };
             print_created_vault_summary(
-                stdout,
+                &mut report,
                 split_part_bytes.is_some(),
                 &out_vault,
                 &created_outputs,
             );
             if let Some(rec_path) = wrote_recovery_out {
                 let _ = writeln!(
-                    stdout,
+                    report,
                     "{recovery_label} written to: {}",
                     rec_path.display()
                 );
             }
             if let Some(sheet_path) = wrote_recovery_sheet {
                 let _ = writeln!(
-                    stdout,
+                    report,
                     "Recovery sheet (HTML) written to: {} (print offline and delete the HTML file)",
                     sheet_path.display()
                 );
             }
-            if recovery_out.is_none() && recovery_sheet.is_none() {
+            if let Some((m, n)) = recovery_shares {
+                if let Some(dir) = &recovery_shares_dir {
+                    let _ = writeln!(
+                        report,
+                        "Recovery shares ({m} of {n}) written to {}",
+                        dir.display()
+                    );
+                }
+                if let Some(dir) = &recovery_shares_sheets_dir {
+                    let _=writeln!(report,"Recovery share cards ({m} of {n}) written to {} (print offline and delete the HTML files)",dir.display());
+                }
+                if recovery_shares_dir.is_none() && recovery_shares_sheets_dir.is_none() {
+                    let _ = writeln!(report, "Recovery shares ({m} of {n}) written to stdout.");
+                }
+            }
+            if recovery_out.is_none() && recovery_sheet.is_none() && recovery_shares.is_none() {
                 let _ = writeln!(
-                    stdout,
+                    report,
                     "\nIMPORTANT - {recovery_label} (save these 24 words):"
                 );
-                let _ = writeln!(stdout, "  {}", phrase.as_str());
+                let _ = writeln!(report, "  {}", phrase.as_str());
             }
             i32::from(wipe_refused)
         }
@@ -1412,19 +1547,7 @@ where
             let rec_key: Option<SecretKey>;
             let pw: Option<Zeroizing<String>>;
             if recovery || recovery_stdin {
-                let phrase = match read_secret_line(
-                    "24-word recovery phrase: ",
-                    recovery_stdin,
-                    false,
-                    stdin,
-                ) {
-                    Ok(s) => s,
-                    Err(e) => {
-                        let _ = writeln!(stderr, "Error: {e}");
-                        return 1;
-                    }
-                };
-                rec_key = Some(match mnemonic_to_entropy(&phrase) {
+                rec_key = Some(match shares::read_recovery_key(recovery_stdin, stdin) {
                     Ok(k) => k,
                     Err(e) => {
                         let _ = writeln!(stderr, "Error: {e}");
@@ -1602,19 +1725,7 @@ where
             let rec_key: Option<SecretKey>;
             let pw: Option<Zeroizing<String>>;
             if recovery || recovery_stdin {
-                let phrase = match read_secret_line(
-                    "24-word recovery phrase: ",
-                    recovery_stdin,
-                    false,
-                    stdin,
-                ) {
-                    Ok(s) => s,
-                    Err(e) => {
-                        let _ = writeln!(stderr, "Error: {e}");
-                        return 1;
-                    }
-                };
-                rec_key = Some(match mnemonic_to_entropy(&phrase) {
+                rec_key = Some(match shares::read_recovery_key(recovery_stdin, stdin) {
                     Ok(k) => k,
                     Err(e) => {
                         let _ = writeln!(stderr, "Error: {e}");

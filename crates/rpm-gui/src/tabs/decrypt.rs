@@ -158,7 +158,7 @@ pub fn ui(
         ui.add_space(6.0);
 
         if state.decrypt.use_recovery {
-            ui.label(s.lbl_rec_phrase);
+            ui.weak(s.lbl_rec_phrase);
             let rec_resp = ui.add(
                 egui::TextEdit::multiline(&mut state.decrypt.recovery_phrase)
                     .desired_width(f32::INFINITY)

@@ -157,6 +157,7 @@ fn diff_vault_side_ui(
             ui.add_space(4.0);
             ui.checkbox(use_recovery, s.chk_unlock_rec);
             if *use_recovery {
+                ui.weak(s.lbl_rec_phrase);
                 let rec_resp = ui.add(
                     egui::TextEdit::multiline(recovery_phrase)
                         .desired_width(f32::INFINITY)
@@ -263,6 +264,7 @@ pub fn ui(
         ui.checkbox(&mut state.inspect.use_recovery, s.chk_unlock_rec);
         ui.add_space(4.0);
         if state.inspect.use_recovery {
+            ui.weak(s.lbl_rec_phrase);
             let rec_resp = ui.add(
                 egui::TextEdit::multiline(&mut state.inspect.recovery_phrase)
                     .desired_width(f32::INFINITY)
@@ -328,8 +330,7 @@ pub fn ui(
                         } else {
                             std::mem::take(&mut state.inspect.password)
                         };
-                        state.inspect.password.zeroize();
-                        state.inspect.recovery_phrase.zeroize();
+                        state.clear_inspect_secrets();
                         let keyfile = (!use_recovery)
                             .then(|| state.inspect.keyfile.clone())
                             .flatten();
@@ -665,8 +666,7 @@ pub fn ui(
                     } else {
                         &mut state.inspect.password
                     }));
-                    state.inspect.password.zeroize();
-                    state.inspect.recovery_phrase.zeroize();
+                    state.clear_inspect_secrets();
                     let vault_path = state
                         .inspect
                         .manifest_vault
@@ -776,8 +776,7 @@ pub fn ui(
                                 } else {
                                     std::mem::take(&mut state.inspect.password)
                                 };
-                                state.inspect.password.zeroize();
-                                state.inspect.recovery_phrase.zeroize();
+                                state.clear_inspect_secrets();
                                 let keyfile = (!use_recovery)
                                     .then(|| state.inspect.keyfile.clone())
                                     .flatten();
@@ -984,6 +983,8 @@ pub fn ui(
             });
     });
 
+    ui.add_space(12.0);
+    super::shamir::section(ui, state);
     ui.add_space(12.0);
     theme::section_card(ui, |ui| {
         let split_header = egui::CollapsingHeader::new(s.split_tool_heading)

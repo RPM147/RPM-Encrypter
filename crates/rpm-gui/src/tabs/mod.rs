@@ -4,3 +4,4 @@ pub mod inspect;
 pub mod password;
 pub mod rekey;
 pub mod settings;
+mod shamir;

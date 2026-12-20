@@ -122,6 +122,10 @@ fn bilingual_tr_en_strings_and_keyboard_shortcuts_and_modals() {
 
     st.show_shell_install_modal = true;
     st.encrypt.recovery_prompt = Some(RecoveryPrompt {
+        share_threshold: 2,
+        share_total: 3,
+        share_status: None,
+        share_status_error: false,
         phrase: "word ".repeat(24),
         entropy: SecretKey::new([0x55u8; 32]),
         confirmed: false,
@@ -989,6 +993,10 @@ fn clear_encrypt_secrets_wipes_outer_and_hidden_passwords() {
     st.encrypt.hidden_password = "HiddenSecret!2".into();
     st.encrypt.hidden_confirm_password = "HiddenSecret!2".into();
     st.encrypt.recovery_prompt = Some(RecoveryPrompt {
+        share_threshold: 2,
+        share_total: 3,
+        share_status: None,
+        share_status_error: false,
         phrase: "alpha beta gamma".into(),
         entropy: SecretKey::new([0x33u8; 32]),
         confirmed: true,
@@ -1477,11 +1485,27 @@ fn upfront_gui_constraint_hints_parity_and_preview_limit_render() {
 }
 
 fn populate_all_sensitive_fields(st: &mut AppState) {
+    let key = SecretKey::new([0x42; 32]);
+    st.shamir.split_phrase = rpm_core::entropy_to_mnemonic(&key).unwrap().to_string();
+    st.shamir.generate().unwrap();
+    for share in &st.shamir.split_shares {
+        st.shamir
+            .combine_input
+            .push_str(&rpm_core::encode_recovery_share(share));
+        st.shamir.combine_input.push('\n');
+    }
+    st.shamir.combine().unwrap();
+    st.shamir.vault_label = "private label".into();
+    st.shamir.status = Some("private status".into());
     st.encrypt.password = "Outer!1".into();
     st.encrypt.confirm_password = "Outer!1".into();
     st.encrypt.hidden_password = "Hidden!2".into();
     st.encrypt.hidden_confirm_password = "Hidden!2".into();
     st.encrypt.recovery_prompt = Some(RecoveryPrompt {
+        share_threshold: 2,
+        share_total: 3,
+        share_status: None,
+        share_status_error: false,
         phrase: "word ".repeat(24),
         entropy: SecretKey::new([0x44u8; 32]),
         confirmed: false,
@@ -1521,6 +1545,24 @@ fn populate_all_sensitive_fields(st: &mut AppState) {
 }
 
 #[test]
+fn recovery_fields_keep_capacity_after_clear() {
+    let mut st = fresh_state();
+    for _ in 0..2 {
+        for buf in [
+            &mut st.decrypt.recovery_phrase,
+            &mut st.inspect.recovery_phrase,
+            &mut st.diff.recovery_phrase_a,
+            &mut st.diff.recovery_phrase_b,
+            &mut st.shamir.combine_input,
+        ] {
+            assert!(buf.capacity() >= rpm_gui::state::RECOVERY_STRING_CAPACITY);
+            *buf = String::from("short");
+        }
+        st.clear_sensitive_session(SessionClearReason::ManualPanic);
+    }
+}
+
+#[test]
 fn panic_and_idle_clear_reset_all_in_app_secrets_without_touching_clipboard() {
     let mut st = fresh_state();
     assert!(!st.has_sensitive_session_data());
@@ -1534,6 +1576,11 @@ fn panic_and_idle_clear_reset_all_in_app_secrets_without_touching_clipboard() {
     st.clear_sensitive_session(SessionClearReason::ManualPanic);
     assert!(!st.has_sensitive_session_data());
     assert!(!st.show_shell_install_modal);
+    assert!(
+        st.shamir.status.is_none()
+            && st.shamir.split_shares.is_empty()
+            && st.shamir.combine_result.is_empty()
+    );
     assert!(st.encrypt.password.is_empty());
     assert!(st.encrypt.hidden_password.is_empty());
     assert!(st.encrypt.recovery_prompt.is_none());
@@ -2867,6 +2914,10 @@ fn printable_recovery_sheet_modal_and_i18n_render_cleanly_in_tr_and_en() {
         st.config.language = lang;
         st.encrypt.enable_hidden = enable_hidden;
         st.encrypt.recovery_prompt = Some(RecoveryPrompt {
+            share_threshold: 2,
+            share_total: 3,
+            share_status: None,
+            share_status_error: false,
             phrase: phrase.to_string(),
             entropy: entropy.clone(),
             confirmed: false,
@@ -2934,6 +2985,10 @@ fn recovery_modal_blocks_direct_launch_while_busy_and_cancelled_i18n_parity() {
 
     // 2. Recovery modal launch predicate across confirmed x queue_after_confirm x busy
     let make_prompt = |confirmed: bool, queue_after_confirm: bool| RecoveryPrompt {
+        share_threshold: 2,
+        share_total: 3,
+        share_status: None,
+        share_status_error: false,
         phrase: "abandon ".repeat(24),
         entropy: SecretKey::new([0x42; 32]),
         confirmed,
@@ -3110,6 +3165,73 @@ fn turkish_unicode_manifest_filter_profiles_language_placeholders_and_preflight_
         }
     }
     assert!(saw_fresh_scan, "expected fresh preflight SourceScanDone");
+}
+
+#[test]
+fn shamir_state_roundtrip_clear_and_worker_unlock() {
+    use rpm_gui::state::WorkerUpdate;
+    use zeroize::Zeroizing;
+    let dir = tempfile::tempdir().unwrap();
+    let vault = dir.path().join("shares.vault");
+    let src = dir.path().join("payload");
+    fs::write(&src, b"example").unwrap();
+    let entropy = rpm_core::generate_recovery_entropy();
+    let rec_phrase = rpm_core::entropy_to_mnemonic(&entropy).unwrap();
+    let opts = rpm_core::EncryptOptions {
+        kdf: KdfParams::fast_test(),
+        recovery_key: Some(entropy),
+        ..Default::default()
+    };
+    rpm_storage::encrypt_sources_v5(
+        &[src],
+        &vault,
+        b"test",
+        &opts,
+        Arc::new(|_, _| {}),
+        Arc::new(AtomicBool::new(false)),
+        |_| {},
+    )
+    .unwrap();
+    let ctx = egui::Context::default();
+    let keyfile = dir.path().join("missing.key");
+    let recv_final = |rx: &std::sync::mpsc::Receiver<WorkerUpdate>| loop {
+        match rx.recv_timeout(Duration::from_secs(10)).unwrap() {
+            WorkerUpdate::Progress(_) | WorkerUpdate::Log(_) => continue,
+            other => break other,
+        }
+    };
+    let mut state = fresh_state();
+    state.shamir.split_phrase = rec_phrase.to_string();
+    state.shamir.generate().unwrap();
+    for share in state.shamir.split_shares.iter().rev().take(2) {
+        state
+            .shamir
+            .combine_input
+            .push_str(&rpm_core::encode_recovery_share(share));
+        state.shamir.combine_input.push('\n');
+    }
+    state.shamir.combine().unwrap();
+    assert!(state.shamir.combine_result.as_str() == rec_phrase.as_str());
+    assert!(state.has_sensitive_session_data());
+    let (tx, rx) = std::sync::mpsc::channel();
+    worker::spawn_inspect(
+        ctx.clone(),
+        tx,
+        vault.clone(),
+        true,
+        Zeroizing::new(state.shamir.combine_input.clone()),
+        Some(keyfile.clone()),
+        AppLanguage::En,
+    );
+    assert!(matches!(recv_final(&rx), WorkerUpdate::InspectDone { .. }));
+    state.clear_sensitive_session(SessionClearReason::ManualPanic);
+    assert!(
+        state.shamir.split_phrase.is_empty()
+            && state.shamir.combine_input.is_empty()
+            && state.shamir.split_shares.is_empty()
+            && state.shamir.combine_result.is_empty()
+    );
+    assert!(!state.has_sensitive_session_data());
 }
 
 #[test]

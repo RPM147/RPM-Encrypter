@@ -34,7 +34,7 @@ pub struct RecoverySheetInfo<'a> {
     pub language: AppLanguage,
 }
 
-fn escape_html(raw: &str) -> String {
+pub(crate) fn escape_html(raw: &str) -> String {
     let mut out = String::with_capacity(raw.len());
     for ch in raw.chars() {
         match ch {
@@ -522,9 +522,263 @@ fn write_recovery_sheet_html_impl(
     Ok(())
 }
 
+pub struct RecoveryShareCardInfo<'a> {
+    pub share: &'a rpm_core::RecoveryShare,
+    pub vault_label: Option<&'a str>,
+    pub created_at_utc: Option<&'a str>,
+    pub has_keyfile: bool,
+    pub language: AppLanguage,
+}
+
+pub fn suggested_recovery_share_filename(
+    vault_label: Option<&str>,
+    index: u8,
+    total: u8,
+    ext: &str,
+) -> String {
+    let name = suggested_recovery_sheet_filename(vault_label);
+    let stem = name.strip_suffix("-recovery-sheet.html").unwrap_or(&name);
+    let stem = if stem.is_empty() { "vault" } else { stem };
+    let ext = if ext.trim_start_matches('.').eq_ignore_ascii_case("txt") {
+        "txt"
+    } else {
+        "html"
+    };
+    format!("{stem}-share-{index:02}-of-{total:02}.{ext}")
+}
+
+// Never include sensitive compartment terms or links from user-supplied labels.
+fn card_text(s: &str) -> String {
+    let lower: String = s
+        .chars()
+        .flat_map(char::to_lowercase)
+        .filter(|&c| c != '\u{0307}')
+        .map(|c| match c {
+            'ı' => 'i',
+            'â' => 'a',
+            _ => c,
+        })
+        .collect();
+    if [
+        "hidden",
+        "decoy",
+        "gizli",
+        "sahte",
+        "deniability",
+        "inkar",
+        "http://",
+        "https://",
+    ]
+    .iter()
+    .any(|term| lower.contains(term))
+    {
+        "—".into()
+    } else {
+        escape_html(s)
+    }
+}
+
+pub fn render_recovery_share_card_html(
+    info: &RecoveryShareCardInfo<'_>,
+) -> Result<Zeroizing<String>, StorageError> {
+    let share = info.share;
+    share.validate()?;
+    let code = rpm_core::encode_recovery_share(share);
+    let tr = info.language == AppLanguage::Tr;
+    let l = if tr { &TR_LABELS } else { &EN_LABELS };
+    let (i, n, m) = (share.index, share.total, share.threshold);
+    let (title, set_label, how, warn) = if tr {
+        (format!("Pay {i} / {n} (Eşik: {m} pay gerekli)"),"Set Kimliği",
+ "Çöz veya İncele sekmesinde kurtarmayı seçin. Aynı setten farklı payları çevrimdışı tarayın ya da her satıra bir pay girin.",
+ "Yeterli payı olan herkes kasayı açabilir. Kartları ayrı ve güvenli yerlerde saklayın.")
+    } else {
+        (format!("Share {i} of {n} (Threshold: {m} required)"),"Set ID",
+ "Select recovery in Decrypt or Inspect. Scan offline or enter distinct shares from this set, one per line.",
+ "Anyone with enough shares can unlock the vault. Store the cards securely in separate locations.")
+    };
+    let label = info
+        .vault_label
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(card_text)
+        .unwrap_or_else(|| "—".to_owned());
+    let created = info
+        .created_at_utc
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(card_text)
+        .unwrap_or_else(utc_now_rfc3339);
+    let keyfile = match (tr, info.has_keyfile) {
+        (true, true) => "Parolayla açılışta bağlı — pay kurtarması için gerekmez",
+        (true, false) => "Bağlı değil — pay kurtarması için gerekmez",
+        (false, true) => "Bound for password unlock — NOT required for share recovery",
+        (false, false) => "None — NOT required for share recovery",
+    };
+    let svg = crate::qr::svg(&code, "Shamir QR", false)?;
+    let svg = svg.as_str();
+    let mut html = Zeroizing::new(String::with_capacity(
+        4096 + svg.len() + label.len() + created.len(),
+    ));
+    write!(html,r#"<!DOCTYPE html>
+<html lang="{}"><head><meta charset="utf-8">
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; style-src 'unsafe-inline';">
+<title>RPM Encrypter | {title}</title>
+<style>
+@page {{size:A4;margin:15mm}}
+body {{max-width:175mm;margin:auto;color:black;background:white;font:11pt/1.4 sans-serif;overflow-wrap:anywhere}}
+main {{border:2px solid;padding:7mm;break-inside:avoid}}
+h1 {{font-size:17pt}} h2 {{font-size:13pt}}
+svg {{display:block;width:62mm;height:62mm;margin:auto}}
+code {{display:block;font:bold 14pt/1.6 monospace;text-align:center;word-break:normal}}
+aside {{border:1px solid;padding:3mm;margin-top:4mm}}
+hr {{margin-top:9mm;border:0;border-bottom:1px solid}}
+</style></head><body><main>
+<b>RPM Encrypter / Shamir</b><h1>{title}</h1>
+<b>{set_label}: {}</b>
+<p>{}: {label}<br>{}: {created}<br>{}: Vault Format v5 (AES-256-GCM + Argon2id)<br>{}: {keyfile}</p>
+{svg}<code>{}</code>
+<h2>{}</h2>{how}
+<aside><b>{}</b><br>{warn} {}</aside>
+<h2>{}</h2><hr><hr><hr>
+</main></body></html>"#,l.html_lang,share.set_id_hex(),l.lbl_vault,l.lbl_created,l.lbl_format,l.lbl_keyfile,code.as_str(),l.howto_heading,l.warn_heading,l.warn_bullets[0],l.notes_heading).unwrap();
+    Ok(html)
+}
+
+fn share_card_for_file(
+    path: &Path,
+    info: &RecoveryShareCardInfo<'_>,
+) -> Result<Zeroizing<String>, StorageError> {
+    if path.is_dir() {
+        return Err(StorageError::InvalidPath(format!(
+            "share card output path is a directory: {}",
+            path.display()
+        )));
+    }
+    render_recovery_share_card_html(info)
+}
+
+pub fn write_recovery_share_card_html(
+    path: &Path,
+    info: &RecoveryShareCardInfo<'_>,
+) -> Result<(), StorageError> {
+    let html = share_card_for_file(path, info)?;
+    atomic_write_private(path, |w| {
+        w.write_all(html.as_bytes())?;
+        Ok(())
+    })
+}
+pub fn write_recovery_share_card_html_new(
+    path: &Path,
+    info: &RecoveryShareCardInfo<'_>,
+) -> Result<(), StorageError> {
+    let html = share_card_for_file(path, info)?;
+    atomic_write_private_new(path, |w| {
+        w.write_all(html.as_bytes())?;
+        Ok(())
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn share_label_folds_turkish_characters() {
+        for label in [
+            "GİZLİ",
+            "İNKÂR",
+            "HİDDEN",
+            "DENİABİLİTY",
+            "Gızlı",
+            "inkar",
+            "gi\u{307}zli",
+        ] {
+            assert_eq!(card_text(label), "—");
+        }
+        assert_eq!(card_text("Arşİv & Kasa"), "Arşİv &amp; Kasa");
+    }
+
+    #[test]
+    fn share_card_file_and_label_edges() {
+        let dir = tempfile::tempdir().unwrap();
+        let shares = rpm_core::split_recovery_entropy(&generate_recovery_entropy(), 2, 3).unwrap();
+        let mut info = RecoveryShareCardInfo {
+            share: &shares[0],
+            vault_label: Some("  "),
+            created_at_utc: Some("  "),
+            has_keyfile: false,
+            language: AppLanguage::En,
+        };
+        let html = render_recovery_share_card_html(&info).unwrap();
+        assert!(html.contains("Vault Label: —<br>Created (UTC): 2"));
+        assert!(html.contains("None — NOT required for share recovery"));
+        info.vault_label = Some("  Archive  ");
+        info.created_at_utc = Some("  2026-01-01  ");
+        assert!(render_recovery_share_card_html(&info)
+            .unwrap()
+            .contains("Vault Label: Archive<br>Created (UTC): 2026-01-01<br>"));
+        assert_eq!(
+            suggested_recovery_share_filename(Some("A-recovery-sheet.html"), 1, 3, "txt"),
+            "A-recovery-sheet.html-share-01-of-03.txt"
+        );
+        // Invalid header would fail rendering. Detect the directory first.
+        let mut invalid = shares[0].clone();
+        invalid.index = 0;
+        info.share = &invalid;
+        assert!(matches!(
+            write_recovery_share_card_html(dir.path(), &info),
+            Err(StorageError::InvalidPath(_))
+        ));
+        assert!(matches!(
+            write_recovery_share_card_html_new(dir.path(), &info),
+            Err(StorageError::InvalidPath(_))
+        ));
+        assert_eq!(dir.path().read_dir().unwrap().count(), 0);
+    }
+
+    #[test]
+    fn offline_share_cards() {
+        let shares = rpm_core::split_recovery_entropy(&generate_recovery_entropy(), 2, 3).unwrap();
+        assert_eq!(
+            suggested_recovery_share_filename(Some("Archive.vault"), 1, 3, "html"),
+            "Archive-share-01-of-03.html"
+        );
+        for language in [AppLanguage::Tr, AppLanguage::En] {
+            let info = RecoveryShareCardInfo {
+                share: &shares[0],
+                vault_label: Some("Hidden https://test"),
+                created_at_utc: Some("<script>"),
+                has_keyfile: true,
+                language,
+            };
+            let html = render_recovery_share_card_html(&info).unwrap();
+            assert!(html.contains(if language == AppLanguage::Tr {
+                "pay kurtarması için gerekmez"
+            } else {
+                "NOT required for share recovery"
+            }));
+            assert!(
+                html.contains("<svg ")
+                    && html.contains(&shares[0].set_id_hex())
+                    && html.contains(rpm_core::encode_recovery_share(info.share).as_str())
+            );
+            assert!(html.contains("default-src 'none'; style-src 'unsafe-inline';"));
+            let lower = Zeroizing::new(html.to_lowercase());
+            for term in [
+                "hidden",
+                "decoy",
+                "gizli",
+                "sahte",
+                "deniability",
+                "inkâr",
+                "<script>",
+                "http://",
+                "https://",
+            ] {
+                assert!(!lower.contains(term));
+            }
+        }
+    }
+
     use rpm_core::{entropy_to_mnemonic, generate_recovery_entropy};
 
     #[test]

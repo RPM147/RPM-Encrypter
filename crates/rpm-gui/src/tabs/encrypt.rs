@@ -12,7 +12,7 @@ use rpm_storage::{
     suggested_recovery_sheet_filename, write_recovery_sheet_html, RecoverySheetInfo, StorageError,
     MAX_SPLIT_PARTS,
 };
-use zeroize::Zeroizing;
+use zeroize::{Zeroize, Zeroizing};
 
 use crate::estimator::{rs_wire_size, ContainerFitStatus, SplitEstimateStatus};
 use crate::i18n::Strings;
@@ -269,6 +269,10 @@ fn open_recovery_prompt(state: &mut AppState, s: &'static Strings, queue_after_c
     match entropy_to_mnemonic(&entropy) {
         Ok(phrase) => {
             state.encrypt.recovery_prompt = Some(RecoveryPrompt {
+                share_threshold: 2,
+                share_total: 3,
+                share_status: None,
+                share_status_error: false,
                 phrase: phrase.to_string(),
                 entropy,
                 confirmed: false,
@@ -1059,16 +1063,21 @@ pub fn ui(
     // Modal recovery phrase confirmation before launching worker thread
     let mut launch = false;
     let mut close_modal = false;
-    let mut copy_phrase_now: Option<String> = None;
+    let mut copy_phrase_now: Option<Zeroizing<String>> = None;
+    let mut share_folder = None;
     let mut save_sheet_phrase: Option<Zeroizing<String>> = None;
     let enable_hidden_now = state.encrypt.enable_hidden;
     let busy_now = state.busy;
     if let Some(prompt) = state.encrypt.recovery_prompt.as_mut() {
         egui::Window::new(s.modal_rec_title)
+            .vscroll(true)
+            .max_height((ctx.content_rect().height() - 56.0).max(120.0))
             .collapsible(false)
             .resizable(false)
             .anchor(egui::Align2::CENTER_CENTER, [0.0, 0.0])
             .show(ctx, |ui| {
+                let max_width = (ctx.content_rect().width() - 64.0).clamp(240.0, 520.0);
+                ui.set_max_width(max_width);
                 ui.label(s.modal_rec_body);
                 if enable_hidden_now {
                     ui.add_space(4.0);
@@ -1076,7 +1085,7 @@ pub fn ui(
                 }
                 ui.add_space(6.0);
                 let mut view = prompt.phrase.as_str();
-                let modal_w = (ctx.content_rect().width() - 64.0).clamp(260.0, 500.0);
+                let modal_w = max_width.min(500.0);
                 let rec_resp = ui.add(
                     egui::TextEdit::multiline(&mut view)
                         .desired_width(modal_w)
@@ -1087,6 +1096,21 @@ pub fn ui(
                 ui.add_space(4.0);
                 ui.weak(s.modal_rec_sheet_note);
                 ui.add_space(6.0);
+                if super::shamir::counts(
+                    ui,
+                    s,
+                    &mut prompt.share_threshold,
+                    &mut prompt.share_total,
+                ) {
+                    prompt.share_status.zeroize();
+                }
+                if ui.button(s.shamir_cards).clicked() {
+                    share_folder = rfd::FileDialog::new().pick_folder();
+                }
+                ui.weak(s.shamir_warning);
+                if let Some(msg) = &prompt.share_status {
+                    super::shamir::show_status(ui, msg, prompt.share_status_error);
+                }
                 ui.checkbox(&mut prompt.confirmed, s.modal_rec_confirm);
                 ui.add_space(8.0);
                 ui.horizontal_wrapped(|ui| {
@@ -1094,7 +1118,7 @@ pub fn ui(
                         close_modal = true;
                     }
                     if ui.button(s.btn_copy_phrase).clicked() {
-                        copy_phrase_now = Some(prompt.phrase.clone());
+                        copy_phrase_now = Some(Zeroizing::new(prompt.phrase.clone()));
                     }
                     if ui.button(s.btn_save_recovery_sheet).clicked() {
                         save_sheet_phrase = Some(Zeroizing::new(prompt.phrase.clone()));
@@ -1112,8 +1136,36 @@ pub fn ui(
             });
     }
 
-    if let Some(phrase) = copy_phrase_now {
-        state.copy_secret_with_autoclear(ctx, phrase, s.status_rec_copied);
+    if let (Some(folder), Some(prompt)) = (share_folder, state.encrypt.recovery_prompt.as_ref()) {
+        let label = suggested_vault_label_for_sheet(
+            &state.encrypt.sources,
+            !matches!(state.encrypt.split_preset, SplitSizePreset::None),
+        );
+        let status = rpm_core::split_recovery_entropy(
+            &prompt.entropy,
+            prompt.share_threshold,
+            prompt.share_total,
+        )
+        .map_err(|e| e.to_string())
+        .and_then(|shares| {
+            super::shamir::save_cards(
+                &folder,
+                &shares,
+                &label,
+                state.encrypt.keyfile.is_some(),
+                state.config.language,
+                &state.encrypt,
+                s,
+            )
+        });
+        if let Some(prompt) = &mut state.encrypt.recovery_prompt {
+            prompt.share_status.zeroize();
+            prompt.share_status_error = status.is_err();
+            prompt.share_status = Some(status.unwrap_or_else(|e| e));
+        }
+    }
+    if let Some(mut phrase) = copy_phrase_now {
+        state.copy_secret_with_autoclear(ctx, std::mem::take(&mut *phrase), s.status_rec_copied);
     }
 
     if let Some(phrase) = save_sheet_phrase {

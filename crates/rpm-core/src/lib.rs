@@ -24,7 +24,7 @@ pub mod vault;
 pub use constants::{
     MAX_CONTAINER_SIZE, MIN_CONTAINER_SIZE, STEALTH_KDF_PARAMS, VAULT_MAGIC, VAULT_VERSION,
 };
-pub use diff::{diff_metadata, ChangedEntry, VaultDiff};
+pub use diff::{diff_metadata, diff_metadata_with_options, ChangedEntry, DiffOptions, VaultDiff};
 pub use error::CryptoError;
 pub use header::{Auth, FileManifestEntry, VaultHeader, VaultMetadata};
 pub use hidden::{

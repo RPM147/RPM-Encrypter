@@ -1,5 +1,6 @@
 //! Headless Pure-Rust CLI for RPM Encrypter v5 (zero GUI dependencies).
 
+mod audit;
 mod diff;
 mod shares;
 pub use shares::RecoveryShares;
@@ -80,7 +81,9 @@ pub struct Cli {
 
 #[derive(Subcommand, Debug)]
 pub enum Commands {
-    /// Compare authenticated file lists by path, size and modification time (headers only).
+    /// Check vault health without a password (read-only unless --auto-repair).
+    Audit(audit::AuditArgs),
+    /// Compare metadata of two vaults or a vault and a local folder (A to B).
     Diff(diff::DiffArgs),
     /// Encrypt files or directories into a Vault Format v5 (.vault) archive.
     #[command(group(clap::ArgGroup::new("printable").multiple(true)))]
@@ -741,7 +744,14 @@ where
                 1
             }
         },
-        Commands::Diff(args) => match args.run(stdin, stdout, &kdf) {
+        Commands::Audit(args) => match args.run(stdout, stderr, stderr_is_tty, cancel) {
+            Ok(code) => code,
+            Err(err) => {
+                let _ = writeln!(stderr, "Audit error: {err}");
+                1
+            }
+        },
+        Commands::Diff(args) => match args.run(stdin, stdout, stderr, &kdf) {
             Ok(()) => 0,
             Err(err) => {
                 let _ = writeln!(stderr, "Error comparing vaults: {err}");

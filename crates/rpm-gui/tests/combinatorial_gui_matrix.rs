@@ -1015,3 +1015,63 @@ fn gui_workers_all_10_operations_and_bilingual_reports_matrix() {
         other => panic!("unexpected: {other:?}"),
     }
 }
+
+#[test]
+fn folder_worker_compares_relative_metadata_in_both_modes() {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path();
+    let folder = root.join("photos");
+    fs::create_dir(&folder).unwrap();
+    let file = folder.join("photo");
+    fs::write(&file, b"photo").unwrap();
+    let path = root.join("photos.vault");
+    rpm_storage::encrypt_sources_v5(
+        std::slice::from_ref(&folder),
+        &path,
+        b"pw",
+        &rpm_core::EncryptOptions {
+            kdf: KdfParams::fast_test(),
+            ..Default::default()
+        },
+        Arc::new(|_, _| {}),
+        Arc::default(),
+        |_| {},
+    )
+    .unwrap();
+    fs::File::options()
+        .write(true)
+        .open(&file)
+        .unwrap()
+        .set_modified(std::time::UNIX_EPOCH + Duration::from_secs(1000))
+        .unwrap();
+    for ignore in [false, true] {
+        let (tx, rx) = mpsc::channel();
+        worker::spawn_vault_diff_with_options(
+            Default::default(),
+            tx,
+            worker::VaultDiffTarget {
+                path: path.clone(),
+                use_recovery: false,
+                secret: Zeroizing::new("pw".into()),
+                keyfile: None,
+            },
+            worker::DiffTargetB::LocalFolder(folder.clone()),
+            ignore,
+            1,
+            AppLanguage::En,
+        );
+        let WorkerUpdate::DiffDone { text, .. } = recv_done(&rx) else {
+            panic!("expected comparison")
+        };
+        assert!(text.contains(if ignore {
+            "mtime ignored"
+        } else {
+            "path, size, mtime"
+        }));
+        assert!(text.contains(if ignore {
+            "UNCHANGED (1)"
+        } else {
+            "CHANGED (1)"
+        }));
+    }
+}

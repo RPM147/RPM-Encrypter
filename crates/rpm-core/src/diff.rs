@@ -36,8 +36,21 @@ fn index(metadata: &VaultMetadata) -> Result<Vec<&FileManifestEntry>, CryptoErro
     Ok(entries)
 }
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct DiffOptions {
+    pub ignore_mtime: bool,
+}
+
 /// Match exact archive paths. Each category is ordered lexicographically by path.
 pub fn diff_metadata(a: &VaultMetadata, b: &VaultMetadata) -> Result<VaultDiff, CryptoError> {
+    diff_metadata_with_options(a, b, DiffOptions::default())
+}
+
+pub fn diff_metadata_with_options(
+    a: &VaultMetadata,
+    b: &VaultMetadata,
+    opts: DiffOptions,
+) -> Result<VaultDiff, CryptoError> {
     let mut right = index(b)?.into_iter().peekable();
     let mut diff = VaultDiff::default();
     for before in index(a)? {
@@ -52,11 +65,21 @@ pub fn diff_metadata(a: &VaultMetadata, b: &VaultMetadata) -> Result<VaultDiff, 
         }
         match right.next_if(|after| after.path == before.path) {
             None => diff.removed.push(before.clone()),
-            Some(after) if before == after => diff.unchanged.push(after.clone()),
-            Some(after) => diff.changed.push(ChangedEntry {
-                before: before.clone(),
-                after: after.clone(),
-            }),
+            Some(after) => {
+                let unchanged = if opts.ignore_mtime {
+                    before.size == after.size
+                } else {
+                    before == after
+                };
+                if unchanged {
+                    diff.unchanged.push(after.clone());
+                } else {
+                    diff.changed.push(ChangedEntry {
+                        before: before.clone(),
+                        after: after.clone(),
+                    });
+                }
+            }
         }
     }
     diff.added.extend(right.cloned());
@@ -79,5 +102,20 @@ mod tests {
         let diff = diff_metadata(&old, &new).unwrap();
         assert_eq!(diff.changed[0].before.modified_unix, 0);
         assert_eq!(diff.changed[0].after.modified_unix, 42);
+        for ignore_mtime in [false, true] {
+            let opts = DiffOptions { ignore_mtime };
+            let diff = diff_metadata_with_options(&old, &new, opts).unwrap();
+            assert_eq!(diff.unchanged.len(), usize::from(ignore_mtime));
+            assert_eq!(diff.changed.len(), usize::from(!ignore_mtime));
+            let mut resized = new.clone();
+            resized.files[0].size += 1;
+            assert_eq!(
+                diff_metadata_with_options(&old, &resized, opts)
+                    .unwrap()
+                    .changed
+                    .len(),
+                1
+            );
+        }
     }
 }

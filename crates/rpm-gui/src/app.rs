@@ -320,6 +320,34 @@ impl RpmApp {
                     self.state.set_status(label, !sha256_only && !ok);
                     completed_transfer = true;
                 }
+                WorkerUpdate::AuditDone(report) => {
+                    let was_queued = self.state.active_queue_job.take().is_some();
+                    self.state.active_queue_job_kind = None;
+                    if self.is_active_job_cancelled() {
+                        self.finish_cancelled_done(was_queued);
+                        continue;
+                    }
+                    self.state.finish_active_job();
+                    self.cancel.store(false, Ordering::Relaxed);
+                    let skipped_only = report.scanned_count == 0 && report.skipped_symlinks > 0;
+                    let issues = report.has_issues() || skipped_only;
+                    let s = self.state.strings();
+                    let label = if skipped_only {
+                        s.audit_skipped_only
+                    } else if issues {
+                        s.audit_issues
+                    } else {
+                        s.audit_done
+                    };
+                    self.state.audit.status = Some(label.to_owned());
+                    self.state.audit.status_is_error = issues;
+                    self.state.audit.report = Some(report);
+                    if was_queued {
+                        self.state.queue_completed += 1;
+                    }
+                    self.state.set_status(label, issues);
+                    completed_transfer = true;
+                }
                 WorkerUpdate::DiffDone { text, status } => {
                     let was_queued = self.state.active_queue_job.take().is_some();
                     self.state.active_queue_job_kind = None;
@@ -639,13 +667,8 @@ impl RpmApp {
             }
             ExpensiveKdfRetry::Diff {
                 vault_a,
-                use_recovery_a,
-                secret_a,
-                keyfile_a,
-                vault_b,
-                use_recovery_b,
-                secret_b,
-                keyfile_b,
+                target_b,
+                ignore_mtime,
             } => {
                 let (scope, job_cancel) = self
                     .state
@@ -655,18 +678,9 @@ impl RpmApp {
                     self.tx.clone(),
                     job_cancel,
                     Some(scope),
-                    worker::VaultDiffTarget {
-                        path: vault_a,
-                        use_recovery: use_recovery_a,
-                        secret: secret_a,
-                        keyfile: keyfile_a,
-                    },
-                    worker::VaultDiffTarget {
-                        path: vault_b,
-                        use_recovery: use_recovery_b,
-                        secret: secret_b,
-                        keyfile: keyfile_b,
-                    },
+                    vault_a,
+                    target_b,
+                    ignore_mtime,
                     threads,
                     approvals,
                     lang,
@@ -1291,6 +1305,112 @@ mod preview_tests {
     }
 
     #[test]
+    fn empty_audit_with_skipped_links_warns_in_both_languages() {
+        for language in [AppLanguage::En, AppLanguage::Tr] {
+            let mut app = isolated_app();
+            app.state.config.language = language;
+            let (scope, _cancel) = app.state.begin_transfer_job("scan", &app.cancel);
+            app.tx
+                .send(WorkerUpdate::Scoped {
+                    epoch: scope.epoch,
+                    job_id: scope.job_id,
+                    update: Box::new(WorkerUpdate::AuditDone(rpm_storage::AuditReport {
+                        skipped_symlinks: 1,
+                        ..Default::default()
+                    })),
+                })
+                .unwrap();
+            app.drain_updates(&egui::Context::default());
+            assert!(app.state.audit.status_is_error && app.state.is_error);
+            assert_eq!(app.state.status, app.state.strings().audit_skipped_only);
+            assert_eq!(
+                app.state.audit.status.as_deref(),
+                Some(app.state.strings().audit_skipped_only)
+            );
+        }
+    }
+
+    #[test]
+    fn audit_and_folder_diff_survive_scoped_delivery_and_kdf_retry() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path();
+        let folder = root.join("folder");
+        std::fs::create_dir(&folder).unwrap();
+        let src = folder.join("note");
+        std::fs::write(&src, b"text").unwrap();
+        let path = root.join("test.vault");
+        rpm_storage::encrypt_sources_v5(
+            &[src],
+            &path,
+            b"pw",
+            &rpm_core::EncryptOptions {
+                kdf: rpm_core::KdfParams {
+                    iterations: 17,
+                    ..rpm_core::KdfParams::fast_test()
+                },
+                ..Default::default()
+            },
+            Arc::new(|_, _| {}),
+            Arc::default(),
+            |_| {},
+        )
+        .unwrap();
+        let mut app = isolated_app();
+        app.state.config.language = AppLanguage::En;
+        let ctx = egui::Context::default();
+        let wait = |app: &mut RpmApp| {
+            let deadline = std::time::Instant::now() + Duration::from_secs(20);
+            while app.state.busy {
+                assert!(std::time::Instant::now() < deadline);
+                std::thread::sleep(Duration::from_millis(5));
+                app.drain_updates(&ctx);
+            }
+        };
+        let (scope, cancel) = app.state.begin_transfer_job("scan", &app.cancel);
+        worker::spawn_audit_scoped(
+            app.tx.clone(),
+            ctx.clone(),
+            Some(scope),
+            vec![root.to_owned()],
+            Default::default(),
+            AppLanguage::En,
+            cancel,
+        );
+        wait(&mut app);
+        assert_eq!(app.state.audit.report.as_ref().unwrap().healthy_count, 1);
+        let (scope, cancel) = app.state.begin_busy_job("diff", &app.cancel);
+        worker::spawn_vault_diff_scoped_with_options(
+            ctx.clone(),
+            app.tx.clone(),
+            cancel,
+            Some(scope),
+            worker::VaultDiffTarget {
+                path,
+                use_recovery: false,
+                secret: zeroize::Zeroizing::new("pw".into()),
+                keyfile: None,
+            },
+            worker::DiffTargetB::LocalFolder(folder),
+            true,
+            1,
+            Default::default(),
+            AppLanguage::En,
+        );
+        wait(&mut app);
+        let mut prompt = app.state.expensive_kdf_prompt.take().unwrap();
+        assert!(prompt.target().ends_with("test.vault"));
+        prompt.approvals[0].confirm();
+        app.launch_expensive_kdf_retry(&ctx, prompt.retry, prompt.approvals);
+        wait(&mut app);
+        assert!(
+            app.state.diff.results.contains("mtime ignored")
+                && app.state.diff.results.contains("UNCHANGED (1)"),
+            "{}",
+            app.state.status
+        );
+    }
+
+    #[test]
     fn late_preview_after_escape_is_discarded() {
         let mut app = isolated_app();
         app.state.select_tab(Tab::Inspect);
@@ -1623,6 +1743,7 @@ mod preview_tests {
                     ok: true,
                     sha256_only: false,
                 },
+                WorkerUpdate::AuditDone(Default::default()),
                 WorkerUpdate::DiffDone {
                     text: "DIFF SECRET".into(),
                     status: "diff".into(),
@@ -1671,6 +1792,7 @@ mod preview_tests {
             assert_eq!(app.state.inspect.results, default_ins);
             assert!(app.state.inspect.manifest.is_empty());
             assert_eq!(app.state.diff.results, default_diff);
+            assert!(app.state.audit.report.is_none());
         }
 
         // Active queued job + waiting secure_wipe job: request_cancel immediately pauses queue
@@ -1822,7 +1944,7 @@ mod preview_tests {
 
         // 3. Vault Diff propagates cancel
         let (tx, rx) = mpsc::channel();
-        worker::spawn_vault_diff_scoped(
+        worker::spawn_vault_diff_scoped_with_options(
             ctx.clone(),
             tx,
             Arc::clone(&pre_cancel),
@@ -1833,13 +1955,15 @@ mod preview_tests {
                 secret: Zeroizing::new("TestPass!1".into()),
                 keyfile: None,
             },
-            worker::VaultDiffTarget {
+            worker::DiffTargetB::Vault(worker::VaultDiffTarget {
                 path: vault_b,
                 use_recovery: false,
                 secret: Zeroizing::new("TestPass!1".into()),
                 keyfile: None,
-            },
+            }),
+            false,
             2,
+            Default::default(),
             AppLanguage::En,
         );
         expect_cancelled(&rx);
@@ -1932,6 +2056,7 @@ mod preview_tests {
                 }],
                 vault_path: PathBuf::from("secret.vault"),
             },
+            WorkerUpdate::AuditDone(Default::default()),
             WorkerUpdate::DiffDone {
                 text: "LEAKED DIFF".into(),
                 status: "diffed".into(),
@@ -2002,6 +2127,7 @@ mod preview_tests {
         assert_eq!(app.state.inspect.results, default_ins);
         assert!(app.state.inspect.manifest.is_empty());
         assert_eq!(app.state.diff.results, default_diff);
+        assert!(app.state.audit.report.is_none());
         assert!(app.state.last_action.is_none());
         assert!(app.state.inspect.preview.is_none());
         assert!(app.state.transfer.is_none());
@@ -3020,8 +3146,9 @@ mod preview_tests {
         ];
 
         for (cfg_idx, &(lang, theme_mode, viewport_w, scale_pct, native_dpi, use_recovery)) in
-            configs.iter().enumerate()
+            configs.iter().chain(configs).enumerate()
         {
+            let folder_mode = cfg_idx >= configs.len();
             let ctx = egui::Context::default();
             crate::fonts::configure_fonts(&ctx);
             let mut app = isolated_app();
@@ -3066,6 +3193,35 @@ mod preview_tests {
             app.state.diff.vault_b_path = long_unbreakable_path.display().to_string();
             app.state.split_join.force_open_for_test = true;
             app.state.shamir.force_open_for_test = true;
+            if folder_mode {
+                app.state.audit.force_open_for_test = true;
+                app.state.audit.target_dir = long_unbreakable_path.display().to_string();
+                app.state.audit.report = Some(rpm_storage::AuditReport {
+                    scanned_count: 200,
+                    opaque_count: 200,
+                    entries: vec![
+                        rpm_storage::AuditEntry {
+                            path: long_unbreakable_path.clone(),
+                            status: rpm_storage::AuditStatus::OpaqueOrStealth,
+                            split_parts: None,
+                            file_size: 1024,
+                            version: 0,
+                            has_reed_solomon: false,
+                            rs_repaired_bytes: 0,
+                            header_repaired: false,
+                            sha256_only: true,
+                            sha256: None,
+                            message: long_manifest_path.clone()
+                        };
+                        200
+                    ],
+                    ..Default::default()
+                });
+                app.state
+                    .diff
+                    .set_target_b_kind(crate::state::DiffTargetKind::LocalFolder);
+                app.state.diff.folder_b = long_unbreakable_path.display().to_string();
+            }
             app.state.shamir.split_phrase =
                 rpm_core::entropy_to_mnemonic(&rpm_core::generate_recovery_entropy())
                     .unwrap()
@@ -3152,6 +3308,16 @@ mod preview_tests {
                     grouped.entry(m.group).or_default().push(m);
                 }
 
+                if tab == Tab::Inspect && folder_mode {
+                    assert_eq!(grouped["inspect_audit"].len(), 2);
+                    assert_eq!(grouped["diff_vault_b"].len(), 2);
+                    for (a, b) in grouped["diff_vault_a"].iter().zip(&grouped["diff_vault_b"]) {
+                        assert!(
+                            (a.rect.width() - b.rect.width()).abs() <= 0.5,
+                            "{lang:?} {a:?} {b:?}"
+                        );
+                    }
+                }
                 // Every form group must remain symmetric even when stacked on narrow/scaled viewports
                 for group in [
                     "encrypt_creds",
@@ -3162,6 +3328,7 @@ mod preview_tests {
                     "diff_vault_a",
                     "diff_vault_b",
                     "inspect_split_join",
+                    "inspect_audit",
                     "rekey_form",
                 ] {
                     if let Some(items) = grouped.get(group) {

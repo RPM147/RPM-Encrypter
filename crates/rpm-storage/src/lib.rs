@@ -1,6 +1,8 @@
 //! Streaming archive packaging, atomic I/O, wiping, config, and Windows shell integration.
 
 pub mod atomic;
+pub mod audit;
+pub use audit::*;
 pub mod config;
 pub mod error;
 pub mod launch;
@@ -26,7 +28,9 @@ pub use config::{
 };
 pub use error::StorageError;
 pub use launch::{parse_gui_launch_args, GuiLaunchIntent, LaunchTab};
-pub use packager::UnpackLimits;
+pub use packager::{
+    align_vault_and_folder_manifests, collect_directory_contents_manifest, UnpackLimits,
+};
 pub use recovery_sheet::{
     render_recovery_share_card_html, render_recovery_sheet_html, suggested_recovery_share_filename,
     suggested_recovery_sheet_filename, write_recovery_share_card_html,
@@ -45,8 +49,8 @@ pub use split::{
     MAX_SPLIT_PARTS, MIN_SPLIT_PART_SIZE,
 };
 pub use wiper::{
-    FileIdentity, FileWipeOutcome, PackedFileRecord, PackedWipePlan, SecureWiper,
-    WipeHardLinkNotice, WipePreservedEntry, WipePreservedReason, WipeReport,
+    is_real_directory, FileIdentity, FileWipeOutcome, PackedFileRecord, PackedWipePlan,
+    SecureWiper, WipeHardLinkNotice, WipePreservedEntry, WipePreservedReason, WipeReport,
 };
 pub use workflow::{
     check_compartment_sources, check_wipe_targets, decrypt_vault_selected_v5, decrypt_vault_v5,

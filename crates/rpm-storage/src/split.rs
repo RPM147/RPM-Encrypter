@@ -21,6 +21,7 @@ use serde::{Deserialize, Serialize};
 use crate::atomic::atomic_write;
 use crate::error::StorageError;
 use crate::packager::{create_dir_all_tracked, OutputExclusion};
+use crate::wiper::{is_link_or_junction, long_fs_path};
 use crate::workflow::unique_path;
 
 /// Minimum allowed split part size at the storage layer (64 KiB).
@@ -149,18 +150,6 @@ pub fn path_dedup_key(path: &Path) -> PathDedupKey {
     PathDedupKey(os_name_key(canonicalize_best_effort(path).as_os_str()))
 }
 
-#[cfg(windows)]
-fn is_link_metadata(meta: &fs::Metadata) -> bool {
-    use std::os::windows::fs::MetadataExt;
-    const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x0400;
-    meta.file_type().is_symlink() || (meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT) != 0
-}
-
-#[cfg(not(windows))]
-fn is_link_metadata(meta: &fs::Metadata) -> bool {
-    meta.file_type().is_symlink()
-}
-
 fn resolve_path_best_effort(path: &Path) -> PathBuf {
     let mut current = if path.is_absolute() {
         path.to_path_buf()
@@ -200,7 +189,7 @@ fn resolve_path_best_effort(path: &Path) -> PathBuf {
                 Component::Normal(part) => {
                     resolved.push(part);
                     if let Ok(meta) = fs::symlink_metadata(&resolved) {
-                        if is_link_metadata(&meta) {
+                        if is_link_or_junction(&resolved, &meta).unwrap_or(false) {
                             if let Ok(link_target) = fs::read_link(&resolved) {
                                 let base = if link_target.is_absolute() {
                                     link_target
@@ -762,11 +751,20 @@ fn resolve_split_from_entries(
 /// or GUI multi-part drag-and-drop) strictly `O(D + N)` instead of `O(N^2)`.
 #[derive(Default)]
 pub struct SplitDiscoveryCache {
+    reject_links: bool,
+    linked_sets: HashSet<(PathDedupKey, OsNameKey)>,
     dirs: HashMap<PathDedupKey, HashMap<OsNameKey, BTreeMap<usize, OsString>>>,
     resolved_sets: HashMap<(PathDedupKey, OsNameKey), SplitVolumeSet>,
 }
 
 impl SplitDiscoveryCache {
+    pub(crate) fn for_audit() -> Self {
+        Self {
+            reject_links: true,
+            ..Self::default()
+        }
+    }
+
     pub fn discover(&mut self, path: &Path) -> Result<Option<SplitVolumeSet>, StorageError> {
         let Some((base, clicked_idx)) = parse_split_part_path(path) else {
             return Ok(None);
@@ -788,24 +786,75 @@ impl SplitDiscoveryCache {
 
         if !self.dirs.contains_key(&parent_key) {
             let mut dir_index: HashMap<OsNameKey, BTreeMap<usize, OsString>> = HashMap::new();
-            for entry in fs::read_dir(parent)? {
-                let entry = entry?;
+            // Resolve high numeric extensions only once the whole directory is indexed.
+            let mut high_links = HashSet::new();
+            for entry in fs::read_dir(long_fs_path(parent))? {
+                let entry = match entry {
+                    Err(e) if e.kind() == io::ErrorKind::NotFound => continue,
+                    result => result?,
+                };
                 let file_name = entry.file_name();
-                if let Some((cand_base, idx)) = parse_split_part_path(Path::new(&file_name)) {
-                    if let Some(cand_name) = cand_base.file_name() {
-                        if entry_is_regular_file(&entry) {
-                            dir_index
-                                .entry(os_name_key(cand_name))
-                                .or_default()
-                                .entry(idx)
-                                .or_insert(file_name);
+                let Some((cand_base, idx)) = parse_split_part_path(Path::new(&file_name)) else {
+                    continue;
+                };
+                let Some(cand_name) = cand_base.file_name() else {
+                    continue;
+                };
+                let key = os_name_key(cand_name);
+                let regular = if self.reject_links {
+                    let candidate = entry.path();
+                    let meta = match fs::symlink_metadata(long_fs_path(&candidate)) {
+                        Err(e) if e.kind() == io::ErrorKind::NotFound => continue,
+                        result => result?,
+                    };
+                    match is_link_or_junction(&candidate, &meta) {
+                        Err(e) if e.kind() == io::ErrorKind::NotFound => continue,
+                        Err(e) => return Err(e.into()),
+                        Ok(true) => {
+                            if idx >= 1000
+                                && !cand_base
+                                    .extension()
+                                    .is_some_and(|e| e.eq_ignore_ascii_case("vault"))
+                            {
+                                high_links.insert(key);
+                            } else {
+                                self.linked_sets.insert((parent_key.clone(), key));
+                            }
+                            continue;
                         }
+                        Ok(false) => meta.is_file(),
                     }
+                } else {
+                    entry_is_regular_file(&entry)
+                };
+                if regular {
+                    dir_index
+                        .entry(key)
+                        .or_default()
+                        .entry(idx)
+                        .or_insert(file_name);
+                }
+            }
+            for key in high_links {
+                if dir_index
+                    .get(&key)
+                    .is_some_and(|parts| parts.contains_key(&999))
+                {
+                    self.linked_sets.insert((parent_key.clone(), key));
                 }
             }
             self.dirs.insert(parent_key.clone(), dir_index);
         }
 
+        if self.reject_links
+            && self
+                .linked_sets
+                .contains(&(parent_key.clone(), base_key.clone()))
+        {
+            return Err(StorageError::InvalidPath(
+                "split set contains a symlink; skipped".into(),
+            ));
+        }
         let empty = BTreeMap::new();
         let found = self
             .dirs
@@ -1115,7 +1164,7 @@ fn part_id(file: &File) -> io::Result<PartId> {
 }
 fn current_id(path: &Path) -> io::Result<PartId> {
     let m = fs::symlink_metadata(path)?;
-    if !m.is_file() || is_link_metadata(&m) {
+    if !m.is_file() || is_link_or_junction(path, &m)? {
         return Err(io::ErrorKind::InvalidInput.into());
     }
     part_id(&File::open(path)?)
@@ -1515,7 +1564,7 @@ fn bad_journal() -> StorageError {
 
 fn regular_or_missing(path: &Path) -> Result<bool, StorageError> {
     match fs::symlink_metadata(path) {
-        Ok(m) if m.is_file() && !is_link_metadata(&m) => Ok(true),
+        Ok(m) if m.is_file() && !is_link_or_junction(path, &m)? => Ok(true),
         Ok(_) => Err(bad_journal()),
         Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(false),
         Err(e) => Err(e.into()),

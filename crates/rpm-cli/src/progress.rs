@@ -258,6 +258,13 @@ impl CliProgressReporter {
 
     /// Build the `(done, total)` progress callback passed to `rpm-storage`.
     pub fn callback(&self) -> Arc<dyn Fn(u64, u64) + Send + Sync> {
+        self.callback_with_formatter(format_progress_line)
+    }
+
+    pub fn callback_with_formatter(
+        &self,
+        format: fn(&str, &CliProgressSnapshot) -> String,
+    ) -> Arc<dyn Fn(u64, u64) + Send + Sync> {
         if matches!(self.target, Target::Silent) {
             return Arc::new(|_, _| {});
         }
@@ -282,7 +289,7 @@ impl CliProgressReporter {
                 return;
             }
             let snap = st.meter.update_at(now, done, total);
-            let line = format_progress_line(&st.label, &snap);
+            let line = format(&st.label, &snap);
             let pad = st.max_len.saturating_sub(line.len());
             st.max_len = st.max_len.max(line.len());
             st.last_flush = Some(now);

@@ -1,7 +1,8 @@
 use super::{load_keyfile, read_secret_line, MAX_PIPELINE_THREADS_I64};
 use clap::Args;
 use rpm_core::{
-    diff_metadata, inspect_header_seekable_with_options, Auth, KdfParams, VaultMetadata,
+    diff_metadata_with_options, inspect_header_seekable_with_options, Auth, DiffOptions, KdfParams,
+    VaultMetadata,
 };
 use rpm_storage::{open_vault_reader, StorageError};
 use std::io::{BufRead, Write};
@@ -15,7 +16,10 @@ pub struct DiffArgs {
     keyfile_a: Option<PathBuf>,
     #[arg(long, conflicts_with = "recovery_b")]
     keyfile_b: Option<PathBuf>,
-    /// Read one secret per line from stdin, A then B (separate shares with commas or semicolons).
+    /// Compare by path and size only.
+    #[arg(long)]
+    ignore_mtime: bool,
+    /// Read one secret per vault from stdin, A then B (separate shares with commas or semicolons).
     #[arg(long)]
     password_stdin: bool,
     /// Unlock A with its 24-word recovery phrase or Shamir shares.
@@ -35,7 +39,7 @@ pub struct DiffArgs {
 }
 
 impl DiffArgs {
-    fn metadata(
+    fn unlock_vault_side(
         &self,
         label: &str,
         path: &Path,
@@ -89,31 +93,105 @@ impl DiffArgs {
         &self,
         stdin: &mut impl BufRead,
         stdout: &mut impl Write,
+        stderr: &mut impl Write,
         kdf: &KdfParams,
     ) -> Result<(), StorageError> {
-        let a = self.metadata(
-            "A",
-            &self.vault_a,
-            self.keyfile_a.as_deref(),
-            self.recovery_a,
-            kdf,
-            stdin,
+        let a_is_dir = rpm_storage::is_real_directory(&self.vault_a);
+        let b_is_dir = rpm_storage::is_real_directory(&self.vault_b);
+        for (path, real) in [(&self.vault_a, a_is_dir), (&self.vault_b, b_is_dir)] {
+            if !real && path.is_dir() {
+                return Err(StorageError::InvalidPath(format!(
+                    "folder must be a real directory, not a symlink or junction: {}",
+                    path.display()
+                )));
+            }
+        }
+        if a_is_dir && b_is_dir {
+            return Err(StorageError::InvalidPath(
+                "cannot compare two directories, at least one vault is required".into(),
+            ));
+        }
+        if a_is_dir && (self.keyfile_a.is_some() || self.recovery_a) {
+            return Err(StorageError::InvalidPath(
+                "--keyfile-a and --recovery-a cannot be used for a folder".into(),
+            ));
+        }
+        if b_is_dir && (self.keyfile_b.is_some() || self.recovery_b) {
+            return Err(StorageError::InvalidPath(
+                "--keyfile-b and --recovery-b cannot be used for a folder".into(),
+            ));
+        }
+        let unlock_a = |stdin: &mut _| {
+            self.unlock_vault_side(
+                "A",
+                &self.vault_a,
+                self.keyfile_a.as_deref(),
+                self.recovery_a,
+                kdf,
+                stdin,
+            )
+        };
+        let unlock_b = |stdin: &mut _| {
+            self.unlock_vault_side(
+                "B",
+                &self.vault_b,
+                self.keyfile_b.as_deref(),
+                self.recovery_b,
+                kdf,
+                stdin,
+            )
+        };
+        let mut local = |path: &Path| {
+            const WARNING_LIMIT: usize = 100;
+            let mut skipped = 0;
+            let result = rpm_storage::collect_directory_contents_manifest(path, None, &mut |msg| {
+                skipped += 1;
+                if skipped <= WARNING_LIMIT {
+                    let _ = writeln!(stderr, "{}", msg.replace(['\r', '\n'], " "));
+                }
+            });
+            if skipped > WARNING_LIMIT {
+                let _ = writeln!(
+                    stderr,
+                    "Skipped {skipped} links or special files ({} additional warnings suppressed).",
+                    skipped - WARNING_LIMIT
+                );
+            }
+            result
+        };
+        let (a, b) = if a_is_dir {
+            let vault = unlock_b(stdin)?;
+            let (b, a) =
+                rpm_storage::align_vault_and_folder_manifests(&vault, &local(&self.vault_a)?);
+            (a, b)
+        } else if b_is_dir {
+            let vault = unlock_a(stdin)?;
+            rpm_storage::align_vault_and_folder_manifests(&vault, &local(&self.vault_b)?)
+        } else {
+            (unlock_a(stdin)?, unlock_b(stdin)?)
+        };
+        let diff = diff_metadata_with_options(
+            &a,
+            &b,
+            DiffOptions {
+                ignore_mtime: self.ignore_mtime,
+            },
         )?;
-        let b = self.metadata(
-            "B",
-            &self.vault_b,
-            self.keyfile_b.as_deref(),
-            self.recovery_b,
-            kdf,
-            stdin,
-        )?;
-        let diff = diff_metadata(&a, &b)?;
         let mut buf = crate::ReportBuffer::new(stdout);
         let stdout = buf.writer();
         if self.json {
             serde_json::to_writer_pretty(&mut *stdout, &diff)?;
             writeln!(stdout)?;
         } else {
+            writeln!(
+                stdout,
+                "Metadata comparison (A -> B): {}",
+                if self.ignore_mtime {
+                    "path, size only (mtime ignored)"
+                } else {
+                    "path, size, mtime"
+                }
+            )?;
             for (label, entries) in [
                 ("Added", diff.added),
                 ("Removed", diff.removed),
@@ -126,6 +204,14 @@ impl DiffArgs {
             }
             writeln!(stdout, "Changed ({})", diff.changed.len())?;
             for entry in diff.changed {
+                if self.ignore_mtime {
+                    writeln!(
+                        stdout,
+                        "  {} (bytes {} -> {})",
+                        entry.after.path, entry.before.size, entry.after.size
+                    )?;
+                    continue;
+                }
                 writeln!(
                     stdout,
                     "  {} (bytes {} -> {}, mtime {} -> {})",

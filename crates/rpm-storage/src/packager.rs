@@ -245,6 +245,7 @@ fn sorted_children(
     Ok(children)
 }
 
+#[allow(clippy::too_many_arguments)]
 fn collect_recursive(
     fs_path: &Path,
     arc_path: &str,
@@ -253,6 +254,7 @@ fn collect_recursive(
     entries: &mut Vec<FileManifestEntry>,
     total_bytes: &mut u64,
     cancel: Option<&AtomicBool>,
+    on_skip: &mut Option<&mut dyn FnMut(&str)>,
 ) -> Result<(), StorageError> {
     check_cancelled(cancel)?;
     let fs_access = long_fs_path(fs_path);
@@ -260,10 +262,31 @@ fn collect_recursive(
     // after a write via another hard link. On Unix, probing file_type() first
     // can cost a second lstat when d_type is DT_UNKNOWN.
     let meta = fs::symlink_metadata(&fs_access)?;
-    if meta.file_type().is_symlink() {
+    let link = if on_skip.is_some() {
+        crate::wiper::is_link_or_junction(fs_path, &meta)?
+    } else {
+        meta.file_type().is_symlink()
+    };
+    if arc_path.is_empty() && (!meta.is_dir() || link) {
+        return Err(StorageError::InvalidPath(format!(
+            "expected a real directory: {}",
+            fs_path.display()
+        )));
+    }
+    if link {
+        if let Some(skip) = on_skip {
+            skip(&format!("symlink skipped: {arc_path}"));
+        }
         return Ok(());
     }
-    if meta.is_file() {
+    if !meta.is_dir() && !meta.is_file() {
+        if let Some(skip) = on_skip {
+            skip(&format!("special non-regular entry skipped: {arc_path}"));
+        }
+        return Ok(());
+    }
+    // A local comparison starts at the directory contents, outside the archive.
+    if !arc_path.is_empty() {
         validate_archive_path(Path::new(arc_path), limits.max_path_depth)?;
         *entries_seen = entries_seen.saturating_add(1);
         if *entries_seen > limits.max_file_count {
@@ -272,6 +295,8 @@ fn collect_recursive(
                 limits.max_file_count
             )));
         }
+    }
+    if meta.is_file() {
         *total_bytes = total_bytes
             .checked_add(meta.len())
             .ok_or_else(|| StorageError::LimitExceeded("unpacked size overflow".into()))?;
@@ -294,49 +319,119 @@ fn collect_recursive(
         });
         return Ok(());
     }
-    if meta.is_dir() {
-        validate_archive_path(Path::new(arc_path), limits.max_path_depth)?;
-        *entries_seen = entries_seen.saturating_add(1);
-        if *entries_seen > limits.max_file_count {
-            return Err(StorageError::LimitExceeded(format!(
-                "archive exceeds maximum entry count {}",
-                limits.max_file_count
-            )));
-        }
-        let children = sorted_children(fs_path, fs::read_dir(&fs_access)?)?;
-        let mut seen_names = children
-            .iter()
-            .any(|p| p.file_name().is_some_and(|n| n.to_str().is_none()))
-            .then(|| HashSet::with_capacity(children.len()));
-        for child in children {
-            let name = child.file_name().unwrap_or_default().to_string_lossy();
-            if seen_names
-                .as_mut()
-                .is_some_and(|set| !set.insert(name.as_ref().to_owned()))
-            {
-                return Err(StorageError::InvalidPath(format!(
+    let mut children = Vec::new();
+    for entry in fs::read_dir(&fs_access)? {
+        check_cancelled(cancel)?;
+        children.push(fs_path.join(entry?.file_name()));
+    }
+    children.sort_unstable();
+    let mut seen_names = children
+        .iter()
+        .any(|p| p.file_name().is_some_and(|n| n.to_str().is_none()))
+        .then(|| HashSet::with_capacity(children.len()));
+    for child in children {
+        let name = child.file_name().unwrap_or_default().to_string_lossy();
+        if seen_names
+            .as_mut()
+            .is_some_and(|set| !set.insert(name.as_ref().to_owned()))
+        {
+            return Err(StorageError::InvalidPath(format!(
                     "ambiguous non-UTF-8 filename collision in {}: '{}' maps to the same archive path as another entry",
                     fs_path.display(),
                     name
                 )));
-            }
-            let next_arc = if arc_path.is_empty() {
-                name.into_owned()
-            } else {
-                format!("{arc_path}/{name}")
-            };
-            collect_recursive(
-                &child,
-                &next_arc,
-                limits,
-                entries_seen,
-                entries,
-                total_bytes,
-                cancel,
-            )?;
         }
+        let next_arc = if arc_path.is_empty() {
+            name.into_owned()
+        } else {
+            format!("{arc_path}/{name}")
+        };
+        collect_recursive(
+            &child,
+            &next_arc,
+            limits,
+            entries_seen,
+            entries,
+            total_bytes,
+            cancel,
+            on_skip,
+        )?;
     }
     Ok(())
+}
+
+/// Collect only relative paths under a real directory, without reading file contents.
+pub fn collect_directory_contents_manifest(
+    dir: &Path,
+    cancel: Option<&AtomicBool>,
+    on_skip: &mut dyn FnMut(&str),
+) -> Result<VaultMetadata, StorageError> {
+    let dir = crate::wiper::normalized_input(dir);
+    let mut files = Vec::new();
+    let mut original_size = 0;
+    collect_recursive(
+        dir,
+        "",
+        UnpackLimits::default(),
+        &mut 0,
+        &mut files,
+        &mut original_size,
+        cancel,
+        &mut Some(on_skip),
+    )?;
+    Ok(VaultMetadata {
+        filename: dir
+            .file_name()
+            .unwrap_or_default()
+            .to_string_lossy()
+            .into_owned(),
+        source_type: "folder".into(),
+        original_size,
+        file_count: files.len() as u64,
+        created_at: utc_now_rfc3339(),
+        compressed: false,
+        files,
+    })
+}
+
+/// Choose the alignment matching more exact paths. A positive tie keeps the archive root.
+pub fn align_vault_and_folder_manifests(
+    vault_meta: &VaultMetadata,
+    folder_meta: &VaultMetadata,
+) -> (VaultMetadata, VaultMetadata) {
+    let mut vault = vault_meta.clone();
+    let Some((root, _)) = vault_meta
+        .files
+        .first()
+        .and_then(|e| e.path.split_once('/'))
+    else {
+        return (vault, folder_meta.clone());
+    };
+    let prefix = format!("{root}/");
+    if !root.is_empty()
+        && vault
+            .files
+            .iter()
+            .all(|e| e.path.len() > prefix.len() && e.path.starts_with(&prefix))
+    {
+        let local: HashSet<&str> = folder_meta.files.iter().map(|e| e.path.as_str()).collect();
+        let mut original = 0;
+        let mut stripped = 0;
+        for e in &vault.files {
+            original += usize::from(local.contains(e.path.as_str()));
+            stripped += usize::from(local.contains(&e.path[prefix.len()..]));
+        }
+        if stripped > original
+            || (stripped == 0
+                && original == 0
+                && !local.iter().any(|p| *p == root || p.starts_with(&prefix)))
+        {
+            for e in &mut vault.files {
+                e.path.drain(..prefix.len());
+            }
+        }
+    }
+    (vault, folder_meta.clone())
 }
 
 /// Inspect `sources` without following symlinks and build authenticated metadata.
@@ -371,6 +466,7 @@ pub fn collect_manifest(
             &mut entries,
             &mut total_bytes,
             cancel,
+            &mut None,
         )?;
     }
 

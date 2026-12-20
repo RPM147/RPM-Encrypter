@@ -173,6 +173,27 @@ pub struct Strings {
     pub status_extracting_selected: &'static str,
 
     // Inspect tab — Vault Diff
+    pub diff_target_b: &'static str,
+    pub diff_vault: &'static str,
+    pub diff_folder: &'static str,
+    pub folder_b: &'static str,
+    pub browse_folder: &'static str,
+    pub ignore_mtime: &'static str,
+    pub diff_metadata: &'static str,
+    pub diff_size: &'static str,
+    pub diff_skipped: &'static str,
+    pub audit_heading: &'static str,
+    pub audit_note: &'static str,
+    pub audit_recursive: &'static str,
+    pub audit_all: &'static str,
+    pub audit_scan: &'static str,
+    pub audit_repair: &'static str,
+    pub audit_running: &'static str,
+    pub audit_done: &'static str,
+    pub audit_skipped_only: &'static str,
+    pub audit_issues: &'static str,
+    pub audit_dir: &'static str,
+    pub audit_invalid: &'static str,
     pub diff_heading: &'static str,
     pub diff_subtitle: &'static str,
     pub lbl_vault_a: &'static str,
@@ -561,14 +582,35 @@ pub const TR: Strings = Strings {
     ins_reenter_creds_hint: "Not: Çıkarma ve önizleme için yukarıdaki parola veya kurtarma cümlesinin girili olması gerekir (inceleme sonrası güvenlik gereği temizlenir).",
     status_extracting_selected: "Seçili dosyalar doğrulayarak çıkarılıyor...",
 
+    diff_target_b: "Hedef B",
+    diff_vault: "Kasa",
+    diff_folder: "Yerel klasör",
+    folder_b: "Klasör B",
+    browse_folder: "Klasör seç",
+    ignore_mtime: "Değişiklik zamanını (mtime) yok say",
+    diff_metadata: "Üstveri karşılaştırması (yol, boyut, mtime)",
+    diff_size: "Üstveri karşılaştırması (yol, boyut). mtime yok sayıldı.",
+    diff_skipped: "Atlanan bağlantı veya özel dosya",
+    audit_heading: "Soğuk depolama denetimi",
+    audit_note: "Parolasız yapısal kontrol. AEAD etiketleri doğrulanmaz. Belirsiz dosyalarda yalnızca boyut ve SHA-256 hesaplanır. Onarım, düzeltilebilir RS kasalarını yerinde değiştirir.",
+    audit_recursive: "Alt klasörleri tara",
+    audit_all: "Tüm dosyaları dahil et",
+    audit_scan: "Sağlığı tara",
+    audit_repair: "Bozuk RS kasalarını onar",
+    audit_running: "Kasa sağlığı taranıyor…",
+    audit_done: "Denetim tamamlandı",
+    audit_skipped_only: "Hiçbir kasa taranmadı. Bağlantılar atlandı. Gerçek klasörü seçin.",
+    audit_issues: "Denetim tamamlandı, sorun bulundu",
+    audit_dir: "Klasör",
+    audit_invalid: "Klasörü doğrudan seçin. Sembolik bağlantılar ve dizin bağlantıları atlanır.",
     diff_heading: "Kasa Karşılaştırma (Vault Diff)",
-    diff_subtitle: "İki kasanın şifreli dosya listesini yalnızca başlıkları açarak karşılaştırır (veri çözülmez).",
+    diff_subtitle: "Kasa başlığı ile başka bir kasayı veya yerel klasörü karşılaştırır. Dosya içerikleri karşılaştırılmaz.",
     lbl_vault_a: "Kasa A:",
     lbl_vault_b: "Kasa B:",
-    btn_compare_vaults: "Kasaları Karşılaştır",
-    diff_default_results: "İki kasa dosyası seçip kimlik bilgilerini girerek Kasaları Karşılaştır düğmesine tıklayın.",
-    err_diff_select_vaults: "Mevcut iki kasa dosyası (Kasa A ve Kasa B) seçin",
-    err_diff_enter_creds: "Her iki kasa için parola veya kurtarma cümlesini girin",
+    btn_compare_vaults: "Karşılaştır",
+    diff_default_results: "A ve B hedeflerini seçin ve her kasa için kimlik bilgilerini girin.",
+    err_diff_select_vaults: "Geçerli bir A kasası ve B hedefi seçin",
+    err_diff_enter_creds: "Her kasa için parola veya kurtarma cümlesi girin",
     status_comparing_vaults: "Kasa başlıkları açılıyor ve karşılaştırılıyor...",
 
     rek_heading: "Anahtar Değiştir (O(1) Başlık Döndürme)",
@@ -934,14 +976,35 @@ pub const EN: Strings = Strings {
     ins_reenter_creds_hint: "Note: Password or recovery phrase must be entered above to extract or preview (cleared automatically after inspection).",
     status_extracting_selected: "Authenticating vault & extracting selected files...",
 
+    diff_target_b: "Target B",
+    diff_vault: "Vault",
+    diff_folder: "Local folder",
+    folder_b: "Folder B",
+    browse_folder: "Browse folder",
+    ignore_mtime: "Ignore modification time (mtime)",
+    diff_metadata: "Metadata comparison (path, size, mtime)",
+    diff_size: "Metadata comparison (path, size). mtime ignored.",
+    diff_skipped: "Skipped links or special files",
+    audit_heading: "Cold-storage vault health",
+    audit_note: "Passwordless structural check. AEAD tags are not verified. Opaque files get size and SHA-256 only. Repair modifies degraded RS vaults in place.",
+    audit_recursive: "Recursive",
+    audit_all: "Include all files",
+    audit_scan: "Scan health",
+    audit_repair: "Auto-repair degraded RS",
+    audit_running: "Scanning vault health…",
+    audit_done: "Audit complete",
+    audit_skipped_only: "No vaults scanned. Links were skipped. Select the actual folder.",
+    audit_issues: "Audit complete with issues",
+    audit_dir: "Folder",
+    audit_invalid: "Select an existing folder directly. Symlinks and junctions are skipped.",
     diff_heading: "Vault Comparison (Vault Diff)",
-    diff_subtitle: "Compares two vaults' encrypted manifests from headers only (no payload decrypted).",
+    diff_subtitle: "Compare vault metadata with a second vault or local folder. File contents are excluded.",
     lbl_vault_a: "Vault A:",
     lbl_vault_b: "Vault B:",
-    btn_compare_vaults: "Compare Vaults",
-    diff_default_results: "Select two vault files, enter their credentials, and click Compare Vaults.",
-    err_diff_select_vaults: "Select two existing vault files (Vault A and Vault B)",
-    err_diff_enter_creds: "Enter password or recovery phrase for both vaults",
+    btn_compare_vaults: "Compare",
+    diff_default_results: "Select A and B and enter credentials for each vault.",
+    err_diff_select_vaults: "Select an existing vault A and target B",
+    err_diff_enter_creds: "Enter a password or recovery phrase for each vault",
     status_comparing_vaults: "Unlocking vault headers and comparing manifests...",
 
     rek_heading: "Re-Key (O(1) Key Envelope Rotation)",
@@ -1147,5 +1210,107 @@ pub fn strings(lang: AppLanguage) -> &'static Strings {
     match lang {
         AppLanguage::Tr => &TR,
         AppLanguage::En => &EN,
+    }
+}
+
+pub fn audit_badge(status: rpm_storage::AuditStatus, lang: AppLanguage) -> &'static str {
+    use rpm_storage::AuditStatus::*;
+    let (tr, en) = match status {
+        HealthyStandard => ("Yapı sağlam", "Structure OK"),
+        HealthyReedSolomon => ("RS sağlam", "RS OK"),
+        DegradedRepairable => ("Onarılabilir", "Repairable"),
+        Repaired => ("Onarıldı", "Repaired"),
+        OpaqueOrStealth => ("Belirsiz / Gizli", "Opaque / Stealth"),
+        MissingSplitPart => ("Eksik parça", "Missing part"),
+        Corrupt => ("Bozuk", "Corrupt"),
+        InterruptedSplitJournal => ("Yarım işlem", "Split journal"),
+        RepairFailed => ("Onarım başarısız", "Repair failed"),
+        IoError => ("G/Ç hatası", "I/O error"),
+    };
+    if lang == AppLanguage::Tr {
+        tr
+    } else {
+        en
+    }
+}
+pub fn audit_summary(r: &rpm_storage::AuditReport, lang: AppLanguage) -> String {
+    let labels = match lang {
+        AppLanguage::Tr => [
+            "Taranan",
+            "Sağlam",
+            "Onarılabilir",
+            "Onarılan",
+            "Belirsiz",
+            "Bozuk",
+            "Eksik",
+            "Günlük",
+            "Hata",
+            "Atlanan bağlantı",
+        ],
+        AppLanguage::En => [
+            "Scanned",
+            "Healthy",
+            "Degraded",
+            "Repaired",
+            "Opaque",
+            "Corrupt",
+            "Missing",
+            "Journals",
+            "Errors",
+            "Skipped links",
+        ],
+    };
+    labels
+        .into_iter()
+        .zip([
+            r.scanned_count,
+            r.healthy_count,
+            r.degraded_count,
+            r.repaired_count,
+            r.opaque_count,
+            r.corrupt_count,
+            r.missing_part_count,
+            r.journal_count,
+            r.error_count,
+            r.skipped_symlinks,
+        ])
+        .map(|(label, n)| format!("{label} {n}"))
+        .collect::<Vec<_>>()
+        .join(" · ")
+}
+
+pub fn audit_detail(entry: &rpm_storage::AuditEntry, lang: AppLanguage) -> String {
+    use rpm_storage::AuditStatus::*;
+    if lang == AppLanguage::En {
+        return entry.message.clone();
+    }
+    match entry.status {
+        HealthyStandard => {
+            "Parolasız yapısal kontrol başarılı. AEAD etiketleri doğrulanmadı.".into()
+        }
+        HealthyReedSolomon => {
+            "Yapı ve RS eşlik kontrolü başarılı. AEAD etiketleri doğrulanmadı.".into()
+        }
+        DegradedRepairable => format!(
+            "RS ile bellekte {} bayt düzeltildi. Diskte değişiklik yapılmadı.",
+            entry.rs_repaired_bytes
+        ),
+        Repaired => format!(
+            "{} bayt onarıldı. RS eşliği yeniden kontrol edildi. AEAD etiketleri doğrulanmadı.",
+            entry.rs_repaired_bytes
+        ),
+        OpaqueOrStealth => concat!(
+            "Yalnızca boyut ve SHA-256. Gizli (Stealth) kasa, tanınmayan dosya ",
+            "veya bozuk dosya imzası olabilir."
+        )
+        .into(),
+        InterruptedSplitJournal => concat!(
+            "Yarım kalan bölme işleminin günlüğünü inceleyin. ",
+            "Yeni yazma işlemlerinden önce recover_split_journal çalıştırın."
+        )
+        .into(),
+        MissingSplitPart | Corrupt | RepairFailed | IoError => {
+            format!("{} — {}", audit_badge(entry.status, lang), entry.message)
+        }
     }
 }

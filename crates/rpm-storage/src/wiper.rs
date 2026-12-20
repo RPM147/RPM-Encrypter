@@ -171,8 +171,47 @@ pub(crate) enum OpenRegularError {
     Io(io::Error),
 }
 
+/// Drop terminal separators and dot components without resolving links or "..".
+/// Keeping a final slash can cause even symlink_metadata to follow a directory link.
+pub(crate) fn normalized_input(path: &Path) -> &Path {
+    path.components().as_path()
+}
+
+/// Inspect the entry itself. Cloud placeholders are also reparse points on Windows.
 #[cfg(windows)]
-fn windows_is_symlink_reparse(file: &File, fs_path: &Path) -> bool {
+pub(crate) fn is_link_or_junction(path: &Path, meta: &fs::Metadata) -> io::Result<bool> {
+    use std::os::windows::fs::{MetadataExt, OpenOptionsExt};
+    use windows_sys::Win32::Storage::FileSystem::{
+        FILE_ATTRIBUTE_REPARSE_POINT, FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAG_OPEN_REPARSE_POINT,
+        FILE_READ_ATTRIBUTES,
+    };
+    if meta.file_type().is_symlink() {
+        return Ok(true);
+    }
+    if meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT == 0 {
+        return Ok(false);
+    }
+    let file = OpenOptions::new()
+        .access_mode(FILE_READ_ATTRIBUTES)
+        .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT | FILE_FLAG_BACKUP_SEMANTICS)
+        .open(long_fs_path(path))?;
+    windows_is_symlink_reparse(&file)
+}
+
+#[cfg(not(windows))]
+pub(crate) fn is_link_or_junction(_path: &Path, meta: &fs::Metadata) -> io::Result<bool> {
+    Ok(meta.file_type().is_symlink())
+}
+
+/// Accept a directory at the requested location, excluding links and junctions.
+pub fn is_real_directory(path: &Path) -> bool {
+    let path = normalized_input(path);
+    fs::symlink_metadata(long_fs_path(path))
+        .is_ok_and(|meta| meta.is_dir() && matches!(is_link_or_junction(path, &meta), Ok(false)))
+}
+
+#[cfg(windows)]
+fn windows_is_symlink_reparse(file: &File) -> io::Result<bool> {
     use std::os::windows::fs::MetadataExt;
     use std::os::windows::io::AsRawHandle;
     use windows_sys::Win32::Foundation::HANDLE;
@@ -184,11 +223,9 @@ fn windows_is_symlink_reparse(file: &File, fs_path: &Path) -> bool {
     const IO_REPARSE_TAG_SYMLINK: u32 = 0xA000_000C;
     const IO_REPARSE_TAG_MOUNT_POINT: u32 = 0xA000_0003;
 
-    let Ok(meta) = file.metadata() else {
-        return false;
-    };
+    let meta = file.metadata()?;
     if (meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT) == 0 {
-        return false;
+        return Ok(false);
     }
 
     let mut tag_info: FILE_ATTRIBUTE_TAG_INFO = unsafe { std::mem::zeroed() };
@@ -200,12 +237,13 @@ fn windows_is_symlink_reparse(file: &File, fs_path: &Path) -> bool {
             std::mem::size_of::<FILE_ATTRIBUTE_TAG_INFO>() as u32,
         )
     };
-    if ok != 0 {
-        tag_info.ReparseTag == IO_REPARSE_TAG_SYMLINK
-            || tag_info.ReparseTag == IO_REPARSE_TAG_MOUNT_POINT
-    } else {
-        fs::symlink_metadata(fs_path).is_ok_and(|m| m.file_type().is_symlink())
+    if ok == 0 {
+        return Err(io::Error::last_os_error());
     }
+    Ok(matches!(
+        tag_info.ReparseTag,
+        IO_REPARSE_TAG_SYMLINK | IO_REPARSE_TAG_MOUNT_POINT
+    ))
 }
 
 fn open_regular_with_metadata(
@@ -256,13 +294,13 @@ fn open_regular_with_metadata(
         if meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT == 0 {
             return Ok((file, Some(meta)));
         }
-        if windows_is_symlink_reparse(&file, &fs_path) {
+        if windows_is_symlink_reparse(&file).map_err(OpenRegularError::Io)? {
             return Err(OpenRegularError::Symlink);
         }
         // Benign non-symlink reparse point (e.g. cloud placeholder): reopen normally so reads hydrate.
         drop(file);
         let reopened = open_once(false).map_err(OpenRegularError::Io)?;
-        if windows_is_symlink_reparse(&reopened, &fs_path) {
+        if windows_is_symlink_reparse(&reopened).map_err(OpenRegularError::Io)? {
             return Err(OpenRegularError::Symlink);
         }
         Ok((reopened, None))

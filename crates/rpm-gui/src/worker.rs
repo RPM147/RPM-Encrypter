@@ -10,8 +10,8 @@ use std::time::{Duration, Instant};
 
 use eframe::egui;
 use rpm_core::{
-    diff_metadata, hash_keyfile_reader, inspect_header_seekable_with_options,
-    parse_recovery_secret, Auth, CryptoError, EncryptOptions, HiddenEncryptOptions,
+    diff_metadata_with_options, hash_keyfile_reader, inspect_header_seekable_with_options,
+    parse_recovery_secret, Auth, CryptoError, DiffOptions, EncryptOptions, HiddenEncryptOptions,
     IntegrityReport, KdfParams, SecretKey, VaultDiff, VaultInfo, STEALTH_KDF_PARAMS,
 };
 use rpm_storage::config::AppLanguage;
@@ -422,9 +422,18 @@ fn format_signed_delta(delta: i128) -> String {
 
 /// Format a header-only Vault Diff (A -> B) summary & categorized entries for localized GUI display.
 pub fn format_diff_report(diff: &VaultDiff, lang: AppLanguage) -> String {
+    format_diff_with_options(diff, lang, false)
+}
+fn format_diff_with_options(diff: &VaultDiff, lang: AppLanguage, ignore_mtime: bool) -> String {
+    let s = crate::i18n::strings(lang);
+    let criteria = if ignore_mtime {
+        s.diff_size
+    } else {
+        s.diff_metadata
+    };
     let mut lines = match lang {
         AppLanguage::Tr => vec![
-            "KASA KARŞILAŞTIRMA (A -> B, Yalnızca Başlık)".to_string(),
+            "KASA KARŞILAŞTIRMA (A -> B)".to_string(),
             format!(
                 "Özet: +{} eklenen, -{} silinen, ~{} değişen, ={} değişmeyen",
                 diff.added.len(),
@@ -434,7 +443,7 @@ pub fn format_diff_report(diff: &VaultDiff, lang: AppLanguage) -> String {
             ),
         ],
         AppLanguage::En => vec![
-            "VAULT DIFF (A -> B, Header-Only)".to_string(),
+            "VAULT DIFF (A -> B)".to_string(),
             format!(
                 "Summary: +{} added, -{} removed, ~{} changed, ={} unchanged",
                 diff.added.len(),
@@ -445,14 +454,11 @@ pub fn format_diff_report(diff: &VaultDiff, lang: AppLanguage) -> String {
         ],
     };
 
+    lines.push(criteria.to_owned());
     if diff.added.is_empty() && diff.removed.is_empty() && diff.changed.is_empty() {
         lines.push(match lang {
-            AppLanguage::Tr => {
-                "Fark bulunamadı — her iki kasa dosya listesi birebir aynı.".to_string()
-            }
-            AppLanguage::En => {
-                "No differences found — both vault manifests are identical.".to_string()
-            }
+            AppLanguage::Tr => "Fark bulunamadı.".to_string(),
+            AppLanguage::En => "No differences found for the selected metadata.".to_string(),
         });
     }
 
@@ -504,6 +510,13 @@ pub fn format_diff_report(diff: &VaultDiff, lang: AppLanguage) -> String {
                 lines.push(format!("DEĞİŞEN ({}):", diff.changed.len()));
                 for entry in diff.changed.iter().take(MAX_REPORT_ENTRIES) {
                     let size_delta = i128::from(entry.after.size) - i128::from(entry.before.size);
+                    if ignore_mtime {
+                        lines.push(format!(
+                            "  ~ {} (boyut: {} -> {} bayt)",
+                            entry.after.path, entry.before.size, entry.after.size
+                        ));
+                        continue;
+                    }
                     let mtime_delta = i128::from(entry.after.modified_unix)
                         - i128::from(entry.before.modified_unix);
                     lines.push(format!(
@@ -528,6 +541,13 @@ pub fn format_diff_report(diff: &VaultDiff, lang: AppLanguage) -> String {
                 lines.push(format!("CHANGED ({}):", diff.changed.len()));
                 for entry in diff.changed.iter().take(MAX_REPORT_ENTRIES) {
                     let size_delta = i128::from(entry.after.size) - i128::from(entry.before.size);
+                    if ignore_mtime {
+                        lines.push(format!(
+                            "  ~ {} (size: {} -> {} bytes)",
+                            entry.after.path, entry.before.size, entry.after.size
+                        ));
+                        continue;
+                    }
                     let mtime_delta = i128::from(entry.after.modified_unix)
                         - i128::from(entry.before.modified_unix);
                     lines.push(format!(
@@ -2467,6 +2487,67 @@ pub struct VaultDiffTarget {
     pub keyfile: Option<PathBuf>,
 }
 
+pub enum DiffTargetB {
+    Vault(VaultDiffTarget),
+    LocalFolder(PathBuf),
+}
+impl DiffTargetB {
+    pub(crate) fn path(&self) -> &Path {
+        match self {
+            Self::Vault(v) => &v.path,
+            Self::LocalFolder(p) => p,
+        }
+    }
+}
+
+pub(crate) fn spawn_audit_scoped(
+    tx: mpsc::Sender<WorkerUpdate>,
+    ctx: egui::Context,
+    scope: Option<WorkerScope>,
+    paths: Vec<PathBuf>,
+    opts: rpm_storage::AuditOptions,
+    lang: AppLanguage,
+    cancel: Arc<AtomicBool>,
+) {
+    spawn_guarded_worker(tx.clone(), ctx.clone(), scope, lang, move || {
+        let last = Mutex::new(None::<Instant>);
+        let progress_tx = tx.clone();
+        let progress_ctx = ctx.clone();
+        let progress = Arc::new(move |p: rpm_storage::AuditProgress| {
+            let now = Instant::now();
+            let Ok(mut previous) = last.lock() else {
+                return;
+            };
+            if p.vaults_done < p.vaults_total
+                && previous.is_some_and(|t| now.duration_since(t) < PROGRESS_INTERVAL)
+            {
+                return;
+            }
+            *previous = Some(now);
+            let snap = TransferSnapshot {
+                fraction: p.vaults_done as f32 / p.vaults_total.max(1) as f32,
+                bytes_done: p.current_bytes,
+                bytes_total: p.current_total,
+                bytes_per_sec: None,
+                eta: None,
+                item_index: Some(((p.vaults_done + 1).min(p.vaults_total), p.vaults_total)),
+            };
+            send_scoped(
+                &progress_tx,
+                &progress_ctx,
+                scope,
+                WorkerUpdate::Progress(snap),
+            );
+        });
+        let update = match rpm_storage::audit_paths(&paths, &opts, progress, cancel) {
+            Ok(r) => WorkerUpdate::AuditDone(r),
+            Err(StorageError::Cancelled) => WorkerUpdate::Error(cancelled_status_msg(lang)),
+            Err(e) => WorkerUpdate::Error(e.to_string()),
+        };
+        send_scoped(&tx, &ctx, scope, update);
+    });
+}
+
 enum DiffUnlockError {
     Cancelled,
     ExpensiveKdf {
@@ -2572,36 +2653,34 @@ pub fn spawn_vault_diff_with_threads(
     threads: usize,
     lang: AppLanguage,
 ) {
-    spawn_vault_diff_scoped(
+    spawn_vault_diff_with_options(
         ctx,
         tx,
-        Arc::new(AtomicBool::new(false)),
-        None,
         vault_a,
-        vault_b,
+        DiffTargetB::Vault(vault_b),
+        false,
         threads,
         lang,
     );
 }
 
-#[allow(clippy::too_many_arguments)]
-pub(crate) fn spawn_vault_diff_scoped(
+pub fn spawn_vault_diff_with_options(
     ctx: egui::Context,
     tx: mpsc::Sender<WorkerUpdate>,
-    cancel: Arc<AtomicBool>,
-    scope: Option<WorkerScope>,
     vault_a: VaultDiffTarget,
-    vault_b: VaultDiffTarget,
+    target_b: DiffTargetB,
+    ignore_mtime: bool,
     threads: usize,
     lang: AppLanguage,
 ) {
     spawn_vault_diff_scoped_with_options(
         ctx,
         tx,
-        cancel,
-        scope,
+        Arc::default(),
+        None,
         vault_a,
-        vault_b,
+        target_b,
+        ignore_mtime,
         threads,
         Default::default(),
         lang,
@@ -2615,115 +2694,84 @@ pub(crate) fn spawn_vault_diff_scoped_with_options(
     cancel: Arc<AtomicBool>,
     scope: Option<WorkerScope>,
     vault_a: VaultDiffTarget,
-    vault_b: VaultDiffTarget,
+    target_b: DiffTargetB,
+    ignore_mtime: bool,
     threads: usize,
     approvals: crate::state::KdfApprovals,
     lang: AppLanguage,
 ) {
     spawn_guarded_worker(tx.clone(), ctx.clone(), scope, lang, move || {
-        let info_a = match unlock_vault_header_for_diff(
-            "A",
-            &vault_a,
-            threads,
-            rpm_core::header::KdfPolicy::Interactive(&approvals[0]),
-            &cancel,
-            lang,
-        ) {
-            Ok(info) => info,
-            Err(DiffUnlockError::Cancelled) => {
-                send_scoped(
-                    &tx,
-                    &ctx,
-                    scope,
-                    WorkerUpdate::Error(cancelled_status_msg(lang)),
-                );
-                return;
+        let mut skipped = 0usize;
+        let manifests = (|| {
+            // The folder may have changed while waiting for KDF consent.
+            if let DiffTargetB::LocalFolder(path) = &target_b {
+                if !rpm_storage::is_real_directory(path) {
+                    return Err(DiffUnlockError::Message(
+                        crate::i18n::strings(lang).audit_invalid.into(),
+                    ));
+                }
             }
-            Err(DiffUnlockError::ExpensiveKdf {
-                memory_kib,
-                iterations,
-                parallelism,
-                is_padded,
-            }) => {
-                send_scoped(
-                    &tx,
-                    &ctx,
-                    scope,
-                    WorkerUpdate::ExpensiveKdfRequired(ExpensiveKdfPrompt {
+            let a = unlock_vault_header_for_diff(
+                "A",
+                &vault_a,
+                threads,
+                rpm_core::header::KdfPolicy::Interactive(&approvals[0]),
+                &cancel,
+                lang,
+            )?
+            .metadata;
+            match &target_b {
+                DiffTargetB::Vault(v) => {
+                    let b = unlock_vault_header_for_diff(
+                        "B",
+                        v,
+                        threads,
+                        rpm_core::header::KdfPolicy::Interactive(&approvals[1]),
+                        &cancel,
+                        lang,
+                    )?
+                    .metadata;
+                    Ok((a, b))
+                }
+                DiffTargetB::LocalFolder(path) => {
+                    let folder = rpm_storage::collect_directory_contents_manifest(
+                        path,
+                        Some(&cancel),
+                        &mut |_| skipped += 1,
+                    )
+                    .map_err(|e| match e {
+                        StorageError::Cancelled => DiffUnlockError::Cancelled,
+                        _ => DiffUnlockError::Message(e.to_string()),
+                    })?;
+                    Ok(rpm_storage::align_vault_and_folder_manifests(&a, &folder))
+                }
+            }
+        })();
+        let (a, b) = match manifests {
+            Ok(pair) => pair,
+            Err(err) => {
+                let update = match err {
+                    DiffUnlockError::Cancelled => WorkerUpdate::Error(cancelled_status_msg(lang)),
+                    DiffUnlockError::Message(e) => WorkerUpdate::Error(e),
+                    DiffUnlockError::ExpensiveKdf {
+                        memory_kib,
+                        iterations,
+                        parallelism,
+                        is_padded,
+                    } => WorkerUpdate::ExpensiveKdfRequired(ExpensiveKdfPrompt {
                         approvals,
                         memory_kib,
                         iterations,
                         parallelism,
                         is_padded,
                         retry: ExpensiveKdfRetry::Diff {
-                            vault_a: vault_a.path,
-                            use_recovery_a: vault_a.use_recovery,
-                            secret_a: vault_a.secret,
-                            keyfile_a: vault_a.keyfile,
-                            vault_b: vault_b.path,
-                            use_recovery_b: vault_b.use_recovery,
-                            secret_b: vault_b.secret,
-                            keyfile_b: vault_b.keyfile,
+                            vault_a,
+                            target_b,
+                            ignore_mtime,
                         },
                     }),
-                );
-                return;
-            }
-            Err(DiffUnlockError::Message(err)) => {
-                send_scoped(&tx, &ctx, scope, WorkerUpdate::Error(err));
-                return;
-            }
-        };
-        let info_b = match unlock_vault_header_for_diff(
-            "B",
-            &vault_b,
-            threads,
-            rpm_core::header::KdfPolicy::Interactive(&approvals[1]),
-            &cancel,
-            lang,
-        ) {
-            Ok(info) => info,
-            Err(DiffUnlockError::Cancelled) => {
-                send_scoped(
-                    &tx,
-                    &ctx,
-                    scope,
-                    WorkerUpdate::Error(cancelled_status_msg(lang)),
-                );
-                return;
-            }
-            Err(DiffUnlockError::ExpensiveKdf {
-                memory_kib,
-                iterations,
-                parallelism,
-                is_padded,
-            }) => {
-                send_scoped(
-                    &tx,
-                    &ctx,
-                    scope,
-                    WorkerUpdate::ExpensiveKdfRequired(ExpensiveKdfPrompt {
-                        approvals,
-                        memory_kib,
-                        iterations,
-                        parallelism,
-                        is_padded,
-                        retry: ExpensiveKdfRetry::Diff {
-                            vault_a: vault_a.path,
-                            use_recovery_a: vault_a.use_recovery,
-                            secret_a: vault_a.secret,
-                            keyfile_a: vault_a.keyfile,
-                            vault_b: vault_b.path,
-                            use_recovery_b: vault_b.use_recovery,
-                            secret_b: vault_b.secret,
-                            keyfile_b: vault_b.keyfile,
-                        },
-                    }),
-                );
-                return;
-            }
-            Err(DiffUnlockError::Message(err)) => {
-                send_scoped(&tx, &ctx, scope, WorkerUpdate::Error(err));
+                };
+                send_scoped(&tx, &ctx, scope, update);
                 return;
             }
         };
@@ -2737,7 +2785,7 @@ pub(crate) fn spawn_vault_diff_scoped_with_options(
             return;
         }
 
-        match diff_metadata(&info_a.metadata, &info_b.metadata) {
+        match diff_metadata_with_options(&a, &b, DiffOptions { ignore_mtime }) {
             Ok(diff) => {
                 if cancel.load(Ordering::Relaxed) {
                     send_scoped(
@@ -2748,7 +2796,13 @@ pub(crate) fn spawn_vault_diff_scoped_with_options(
                     );
                     return;
                 }
-                let text = format_diff_report(&diff, lang);
+                let mut text = format_diff_with_options(&diff, lang, ignore_mtime);
+                if skipped > 0 {
+                    text.push_str(&format!(
+                        "\n{}: {skipped}",
+                        crate::i18n::strings(lang).diff_skipped
+                    ));
+                }
                 let status = match lang {
                     AppLanguage::Tr => format!(
                         "Karşılaştırma tamamlandı: +{} -{} ~{} ={}",
@@ -4258,7 +4312,8 @@ mod key_policy_tests {
                 Arc::default(),
                 None,
                 input(&a),
-                input(&b),
+                DiffTargetB::Vault(input(&b)),
+                false,
                 1,
                 approvals,
                 AppLanguage::En,

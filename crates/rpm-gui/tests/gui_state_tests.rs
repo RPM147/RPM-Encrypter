@@ -3540,3 +3540,37 @@ fn faz3_weak_password_guard_strength_cache_corrupt_config_warning_and_secret_cap
     assert!(tr_rep.contains("AEAD") && tr_rep.contains("BÜTÜNLÜK KONTROLÜ"));
     assert!(en_rep.contains("AEAD") && en_rep.contains("INTEGRITY CHECK"));
 }
+
+#[test]
+fn audit_and_folder_state_are_sensitive_and_switching_scrubs_b() {
+    use rpm_gui::state::DiffTargetKind;
+    let mut st = fresh_state();
+    assert_eq!(st.diff.target_b_kind, DiffTargetKind::Vault);
+    assert!(st.audit.recursive && !st.audit.include_all_files);
+    st.diff.password_b = "secret".into();
+    st.diff.recovery_phrase_b = "private".into();
+    st.diff.keyfile_b = Some("key".into());
+    st.diff.set_target_b_kind(DiffTargetKind::LocalFolder);
+    assert!(
+        st.diff.password_b.is_empty()
+            && st.diff.recovery_phrase_b.is_empty()
+            && st.diff.keyfile_b.is_none()
+    );
+    for field in 0..4 {
+        assert!(!st.has_sensitive_session_data());
+        match field {
+            0 => st.audit.target_dir = "private".into(),
+            1 => st.audit.report = Some(Default::default()),
+            2 => st.audit.status = Some("private".into()),
+            _ => st.diff.folder_b = "private".into(),
+        }
+        assert!(st.has_sensitive_session_data());
+        st.clear_sensitive_session(SessionClearReason::ManualPanic);
+        assert!(
+            st.audit.target_dir.is_empty()
+                && st.audit.status.is_none()
+                && st.audit.report.is_none()
+                && st.diff.folder_b.is_empty()
+        );
+    }
+}

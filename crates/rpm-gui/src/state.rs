@@ -443,6 +443,7 @@ pub enum WorkerUpdate {
         text: String,
         ok: bool,
     },
+    AuditDone(rpm_storage::AuditReport),
     DiffDone {
         text: String,
         status: String,
@@ -507,14 +508,9 @@ pub enum ExpensiveKdfRetry {
         entry_path: String,
     },
     Diff {
-        vault_a: PathBuf,
-        use_recovery_a: bool,
-        secret_a: Zeroizing<String>,
-        keyfile_a: Option<PathBuf>,
-        vault_b: PathBuf,
-        use_recovery_b: bool,
-        secret_b: Zeroizing<String>,
-        keyfile_b: Option<PathBuf>,
+        vault_a: crate::worker::VaultDiffTarget,
+        target_b: crate::worker::DiffTargetB,
+        ignore_mtime: bool,
     },
     Rekey {
         vault: PathBuf,
@@ -558,11 +554,11 @@ impl std::fmt::Debug for ExpensiveKdfRetry {
                 .field("secret", &"[REDACTED]")
                 .finish(),
             Self::Diff {
-                vault_a, vault_b, ..
+                vault_a, target_b, ..
             } => f
                 .debug_struct("Diff")
-                .field("vault_a", vault_a)
-                .field("vault_b", vault_b)
+                .field("vault_a", &vault_a.path)
+                .field("target_b", &target_b.path())
                 .field("secrets", &"[REDACTED]")
                 .finish(),
             Self::Rekey { vault, new_kdf, .. } => f
@@ -585,12 +581,12 @@ impl ExpensiveKdfPrompt {
                 .map(|v| v.display().to_string())
                 .unwrap_or_default(),
             ExpensiveKdfRetry::Diff {
-                vault_a, vault_b, ..
+                vault_a, target_b, ..
             } => {
                 if self.approvals[1].pending() {
-                    format!("B · {}", vault_b.display())
+                    format!("B · {}", target_b.path().display())
                 } else {
-                    format!("A · {}", vault_a.display())
+                    format!("A · {}", vault_a.path.display())
                 }
             }
             ExpensiveKdfRetry::Inspect { vault, .. }
@@ -1064,7 +1060,49 @@ impl Drop for InspectFields {
     }
 }
 
+pub struct AuditFields {
+    pub target_dir: String,
+    pub recursive: bool,
+    pub include_all_files: bool,
+    pub report: Option<rpm_storage::AuditReport>,
+    pub status: Option<String>,
+    pub status_is_error: bool,
+    #[cfg(test)]
+    pub(crate) force_open_for_test: bool,
+}
+impl Default for AuditFields {
+    fn default() -> Self {
+        Self {
+            target_dir: String::new(),
+            recursive: true,
+            include_all_files: false,
+            report: None,
+            status: None,
+            status_is_error: false,
+            #[cfg(test)]
+            force_open_for_test: false,
+        }
+    }
+}
+impl Drop for AuditFields {
+    fn drop(&mut self) {
+        self.target_dir.zeroize();
+        self.status.zeroize();
+        self.report = None;
+    }
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum DiffTargetKind {
+    #[default]
+    Vault,
+    LocalFolder,
+}
+
 pub struct DiffFields {
+    pub target_b_kind: DiffTargetKind,
+    pub folder_b: String,
+    pub ignore_mtime: bool,
     pub vault_a_path: String,
     pub keyfile_a: Option<PathBuf>,
     pub use_recovery_a: bool,
@@ -1080,8 +1118,23 @@ pub struct DiffFields {
     pub results: String,
 }
 
+impl DiffFields {
+    pub fn set_target_b_kind(&mut self, kind: DiffTargetKind) {
+        if kind == DiffTargetKind::LocalFolder {
+            scrub_secret_string(&mut self.password_b);
+            scrub_recovery_string(&mut self.recovery_phrase_b);
+            self.keyfile_b = None;
+            self.show_password_b = false;
+            self.use_recovery_b = false;
+        }
+        self.target_b_kind = kind;
+    }
+}
+
 impl Drop for DiffFields {
     fn drop(&mut self) {
+        self.folder_b.zeroize();
+        self.results.zeroize();
         self.password_a.zeroize();
         self.recovery_phrase_a.zeroize();
         self.password_b.zeroize();
@@ -1233,6 +1286,7 @@ pub struct AppState {
     pub encrypt: EncryptFields,
     pub decrypt: DecryptFields,
     pub inspect: InspectFields,
+    pub audit: AuditFields,
     pub diff: DiffFields,
     pub shamir: ShamirToolFields,
     pub split_join: SplitJoinFields,
@@ -1364,7 +1418,11 @@ impl AppState {
                 output_dir: String::new(),
             },
             inspect: InspectFields::new(s),
+            audit: AuditFields::default(),
             diff: DiffFields {
+                target_b_kind: DiffTargetKind::Vault,
+                folder_b: String::new(),
+                ignore_mtime: false,
                 vault_a_path: String::new(),
                 keyfile_a: None,
                 use_recovery_a: false,
@@ -1669,6 +1727,10 @@ impl AppState {
             || !self.diff.recovery_phrase_a.is_empty()
             || !self.diff.password_b.is_empty()
             || !self.diff.recovery_phrase_b.is_empty()
+            || !self.audit.target_dir.is_empty()
+            || self.audit.report.is_some()
+            || self.audit.status.is_some()
+            || !self.diff.folder_b.is_empty()
             || diff_non_default
             || !self.rekey.current_password.is_empty()
             || !self.rekey.new_password.is_empty()
@@ -1685,6 +1747,9 @@ impl AppState {
     /// banners, and fence any in-flight workers behind a new `session_epoch`. Never alters
     /// `clipboard_deadline` or overwrites the OS clipboard.
     pub fn clear_sensitive_session(&mut self, reason: SessionClearReason) {
+        self.audit = AuditFields::default();
+        self.diff.folder_b.zeroize();
+        self.diff.results.zeroize();
         self.shamir = ShamirToolFields::default();
         if let Some(active_cancel) = self.active_job_cancel.take() {
             active_cancel.store(true, Ordering::Relaxed);

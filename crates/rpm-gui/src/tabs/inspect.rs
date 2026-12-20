@@ -16,7 +16,7 @@ use crate::explorer::{
 use crate::i18n::Strings;
 use crate::progress::format_bytes;
 use crate::queue::QueuedJobKind;
-use crate::state::{AppState, SplitSizeError, SplitSizePreset, WorkerUpdate};
+use crate::state::{AppState, DiffTargetKind, SplitSizeError, SplitSizePreset, WorkerUpdate};
 use crate::worker::VaultDiffTarget;
 use crate::{theme, worker};
 
@@ -116,6 +116,7 @@ fn render_manifest_file_row(
 fn diff_vault_side_ui(
     ui: &mut egui::Ui,
     id_salt: &'static str,
+    folder: bool,
     vault_label: &str,
     vault_path: &mut String,
     keyfile: &mut Option<PathBuf>,
@@ -142,17 +143,26 @@ fn diff_vault_side_ui(
             ui.strong(vault_label);
             ui.add_space(4.0);
             ui.horizontal(|ui| {
-                theme::form_text_edit(ui, id_salt, vault_path, field_w, row_h, false);
-                if theme::form_action_button(ui, id_salt, s.btn_browse, row_h).clicked() {
-                    if let Some(p) = rfd::FileDialog::new()
-                        .add_filter("RPM Vault", &["vault", "001"])
-                        .add_filter("All Files", &["*"])
-                        .pick_file()
-                    {
-                        *vault_path = p.display().to_string();
+                if folder {
+                    ui.push_id("folder", |ui| {
+                        folder_input(ui, id_salt, vault_path, field_w, row_h, s)
+                    });
+                } else {
+                    theme::form_text_edit(ui, id_salt, vault_path, field_w, row_h, false);
+                    if theme::form_action_button(ui, id_salt, s.btn_browse, row_h).clicked() {
+                        if let Some(p) = rfd::FileDialog::new()
+                            .add_filter("RPM Vault", &["vault", "001"])
+                            .add_filter("All Files", &["*"])
+                            .pick_file()
+                        {
+                            *vault_path = p.display().to_string();
+                        }
                     }
                 }
             });
+            if folder {
+                return;
+            }
 
             ui.add_space(4.0);
             ui.checkbox(use_recovery, s.chk_unlock_rec);
@@ -192,6 +202,170 @@ fn diff_vault_side_ui(
             }
         });
     });
+}
+
+fn folder_input(
+    ui: &mut egui::Ui,
+    group: &'static str,
+    path: &mut String,
+    w: f32,
+    h: f32,
+    s: &Strings,
+) {
+    let response = theme::form_text_edit(ui, group, path, w, h, false);
+    theme::clear_text_edit_undoer(ui.ctx(), response.id);
+    if theme::form_action_button(ui, group, s.btn_browse, h)
+        .on_hover_text(s.browse_folder)
+        .clicked()
+    {
+        if let Some(dir) = rfd::FileDialog::new().pick_folder() {
+            path.zeroize();
+            *path = dir.display().to_string();
+        }
+    }
+}
+
+fn audit_card(
+    ui: &mut egui::Ui,
+    ctx: &egui::Context,
+    state: &mut AppState,
+    tx: &mpsc::Sender<WorkerUpdate>,
+    cancel: &Arc<AtomicBool>,
+) {
+    let s = state.strings();
+    theme::section_card(ui, |ui| {
+        let header = egui::CollapsingHeader::new(s.audit_heading)
+            .id_salt("inspect_audit")
+            .default_open(false);
+        #[cfg(test)]
+        let header = if state.audit.force_open_for_test {
+            header.open(Some(true))
+        } else {
+            header
+        };
+        header.show(ui, |ui| {
+            ui.weak(s.audit_note);
+            ui.add_enabled_ui(!state.busy, |ui| {
+                let form = theme::FormLayout::with_action_button(
+                    ui,
+                    ui.available_width(),
+                    &[s.audit_dir],
+                    120.0,
+                    theme::FORM_MAX_FIELD_WIDTH,
+                );
+                form.row(ui, s.audit_dir, |ui| {
+                    folder_input(
+                        ui,
+                        "inspect_audit",
+                        &mut state.audit.target_dir,
+                        form.field_w,
+                        form.row_h,
+                        s,
+                    )
+                });
+                ui.horizontal_wrapped(|ui| {
+                    ui.checkbox(&mut state.audit.recursive, s.audit_recursive);
+                    ui.checkbox(&mut state.audit.include_all_files, s.audit_all);
+                });
+                ui.horizontal_wrapped(|ui| {
+                    let scan = ui
+                        .add(theme::primary_button(s.audit_scan, ui.visuals()))
+                        .clicked();
+                    let repair = ui
+                        .add(egui::Button::new(s.audit_repair).min_size(egui::vec2(0.0, 34.0)))
+                        .clicked();
+                    if scan || repair {
+                        let dir = PathBuf::from(state.audit.target_dir.trim());
+                        state.audit.report = None;
+                        state.audit.status = None;
+                        state.audit.status_is_error = false;
+                        if !rpm_storage::is_real_directory(&dir) {
+                            state.audit.status = Some(s.audit_invalid.into());
+                            state.audit.status_is_error = true;
+                            return;
+                        }
+                        let opts = rpm_storage::AuditOptions {
+                            recursive: state.audit.recursive,
+                            include_all_files: state.audit.include_all_files,
+                            auto_repair: repair,
+                            threads: state.config.pipeline_threads.into(),
+                        };
+                        let (scope, job_cancel) = state.begin_transfer_job(s.audit_running, cancel);
+                        worker::spawn_audit_scoped(
+                            tx.clone(),
+                            ctx.clone(),
+                            Some(scope),
+                            vec![dir],
+                            opts,
+                            state.config.language,
+                            job_cancel,
+                        );
+                    }
+                });
+            });
+            if let Some(status) = &state.audit.status {
+                if state.audit.status_is_error {
+                    ui.colored_label(ui.visuals().error_fg_color, status);
+                } else {
+                    ui.label(status);
+                }
+            }
+            if let Some(report) = &state.audit.report {
+                audit_results(ui, report, state.config.language);
+            }
+        });
+    });
+}
+
+fn audit_results(ui: &mut egui::Ui, r: &rpm_storage::AuditReport, lang: AppLanguage) {
+    use rpm_storage::AuditStatus::*;
+    ui.label(crate::i18n::audit_summary(r, lang));
+    let h = ui.text_style_height(&egui::TextStyle::Body).max(22.0);
+    egui::ScrollArea::vertical()
+        .id_salt("audit_results")
+        .max_height(240.0)
+        .auto_shrink([false, true])
+        .show_rows(ui, h, r.entries.len(), |ui, rows| {
+            for i in rows {
+                let e = &r.entries[i];
+                ui.push_id(i, |ui| {
+                    ui.allocate_ui_with_layout(
+                        egui::vec2(ui.available_width(), h),
+                        egui::Layout::left_to_right(egui::Align::Center),
+                        |ui| {
+                            let color = match e.status {
+                                HealthyStandard | HealthyReedSolomon | Repaired => {
+                                    theme::semantic_ok(ui.visuals())
+                                }
+                                DegradedRepairable | OpaqueOrStealth => ui.visuals().warn_fg_color,
+                                _ => ui.visuals().error_fg_color,
+                            };
+                            let badge = crate::i18n::audit_badge(e.status, lang);
+                            let w = (ui.available_width() * 0.42).min(135.0);
+                            ui.add_sized(
+                                [w, h],
+                                egui::Label::new(egui::RichText::new(badge).strong().color(color))
+                                    .truncate(),
+                            )
+                            .on_hover_text(crate::i18n::audit_detail(e, lang));
+                            let name = e.path.file_name().unwrap_or_default().to_string_lossy();
+                            let detail = if e.rs_repaired_bytes > 0 {
+                                format!("RS {} B", e.rs_repaired_bytes)
+                            } else {
+                                format_size(e.file_size)
+                            };
+                            ui.add(egui::Label::new(format!("{detail} · {name}")).truncate())
+                                .on_hover_text(format!(
+                                    "{}\n{}\n{}",
+                                    e.path.display(),
+                                    crate::i18n::audit_detail(e, lang),
+                                    e.sha256.as_deref().unwrap_or_default()
+                                ));
+                        },
+                    );
+                });
+            }
+        });
 }
 
 pub(crate) fn is_secret_missing(secret: &str, use_recovery: bool) -> bool {
@@ -813,6 +987,19 @@ pub fn ui(
         ui.weak(s.diff_subtitle);
         ui.add_space(6.0);
 
+        ui.add_enabled_ui(!state.busy, |ui| {
+            let mut kind = state.diff.target_b_kind;
+            ui.horizontal_wrapped(|ui| {
+                ui.label(s.diff_target_b);
+                ui.selectable_value(&mut kind, DiffTargetKind::Vault, s.diff_vault);
+                ui.selectable_value(&mut kind, DiffTargetKind::LocalFolder, s.diff_folder);
+            });
+            if kind != state.diff.target_b_kind {
+                state.diff.set_target_b_kind(kind);
+            }
+            ui.checkbox(&mut state.diff.ignore_mtime, s.ignore_mtime);
+        });
+        let folder = state.diff.target_b_kind == DiffTargetKind::LocalFolder;
         let diff_w = ui.available_width().floor();
         if diff_w >= 760.0 {
             let gap = 16.0_f32;
@@ -830,6 +1017,7 @@ pub fn ui(
                         diff_vault_side_ui(
                             ui,
                             "diff_vault_a",
+                            false,
                             s.lbl_vault_a,
                             &mut state.diff.vault_a_path,
                             &mut state.diff.keyfile_a,
@@ -851,8 +1039,13 @@ pub fn ui(
                         diff_vault_side_ui(
                             ui,
                             "diff_vault_b",
-                            s.lbl_vault_b,
-                            &mut state.diff.vault_b_path,
+                            folder,
+                            if folder { s.folder_b } else { s.lbl_vault_b },
+                            if folder {
+                                &mut state.diff.folder_b
+                            } else {
+                                &mut state.diff.vault_b_path
+                            },
                             &mut state.diff.keyfile_b,
                             &mut state.diff.use_recovery_b,
                             &mut state.diff.password_b,
@@ -867,6 +1060,7 @@ pub fn ui(
             diff_vault_side_ui(
                 ui,
                 "diff_vault_a",
+                false,
                 s.lbl_vault_a,
                 &mut state.diff.vault_a_path,
                 &mut state.diff.keyfile_a,
@@ -882,8 +1076,13 @@ pub fn ui(
             diff_vault_side_ui(
                 ui,
                 "diff_vault_b",
-                s.lbl_vault_b,
-                &mut state.diff.vault_b_path,
+                folder,
+                if folder { s.folder_b } else { s.lbl_vault_b },
+                if folder {
+                    &mut state.diff.folder_b
+                } else {
+                    &mut state.diff.vault_b_path
+                },
                 &mut state.diff.keyfile_b,
                 &mut state.diff.use_recovery_b,
                 &mut state.diff.password_b,
@@ -902,9 +1101,25 @@ pub fn ui(
             .clicked()
         {
             let path_a = PathBuf::from(state.diff.vault_a_path.trim());
-            let path_b = PathBuf::from(state.diff.vault_b_path.trim());
-            if !path_a.is_file() || !path_b.is_file() {
-                state.set_status(s.err_diff_select_vaults, true);
+            let path_b = PathBuf::from(if folder {
+                state.diff.folder_b.trim()
+            } else {
+                state.diff.vault_b_path.trim()
+            });
+            let valid_b = if folder {
+                rpm_storage::is_real_directory(&path_b)
+            } else {
+                path_b.is_file()
+            };
+            if !path_a.is_file() || !valid_b {
+                state.set_status(
+                    if folder && !valid_b {
+                        s.audit_invalid
+                    } else {
+                        s.err_diff_select_vaults
+                    },
+                    true,
+                );
             } else {
                 let use_recovery_a = state.diff.use_recovery_a;
                 let use_recovery_b = state.diff.use_recovery_b;
@@ -919,7 +1134,7 @@ pub fn ui(
                     is_secret_missing(&state.diff.password_b, false)
                 };
 
-                if missing_a || missing_b {
+                if missing_a || (!folder && missing_b) {
                     state.set_status(s.err_diff_enter_creds, true);
                 } else {
                     let sec_a = Zeroizing::new(if use_recovery_a {
@@ -942,25 +1157,31 @@ pub fn ui(
                             .then(|| state.diff.keyfile_a.clone())
                             .flatten(),
                     };
-                    let target_b = VaultDiffTarget {
-                        path: path_b,
-                        use_recovery: use_recovery_b,
-                        secret: sec_b,
-                        keyfile: (!use_recovery_b)
-                            .then(|| state.diff.keyfile_b.clone())
-                            .flatten(),
+                    let target_b = if folder {
+                        worker::DiffTargetB::LocalFolder(path_b)
+                    } else {
+                        worker::DiffTargetB::Vault(VaultDiffTarget {
+                            path: path_b,
+                            use_recovery: use_recovery_b,
+                            secret: sec_b,
+                            keyfile: (!use_recovery_b)
+                                .then(|| state.diff.keyfile_b.clone())
+                                .flatten(),
+                        })
                     };
 
                     let (scope, job_cancel) =
                         state.begin_busy_job(s.status_comparing_vaults, cancel);
-                    worker::spawn_vault_diff_scoped(
+                    worker::spawn_vault_diff_scoped_with_options(
                         ctx.clone(),
                         tx.clone(),
                         job_cancel,
                         Some(scope),
                         target_a,
                         target_b,
+                        state.diff.ignore_mtime,
                         usize::from(state.config.pipeline_threads),
+                        Default::default(),
                         state.config.language,
                     );
                 }
@@ -983,6 +1204,8 @@ pub fn ui(
             });
     });
 
+    ui.add_space(12.0);
+    audit_card(ui, ctx, state, tx, cancel);
     ui.add_space(12.0);
     super::shamir::section(ui, state);
     ui.add_space(12.0);

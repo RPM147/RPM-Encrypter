@@ -16,7 +16,7 @@ Everything runs locally with zero telemetry, cloud accounts, or network dependen
 - **Zero Plaintext Temp Files:** Packing and unpacking stream over a bounded in-memory pipe directly into/out of the Chunked AEAD stream — no intermediate plaintext `.zip`/`.tar` file is created on disk.
 - **Deterministic Memory Scrubbing:** Passwords, keyfile hashes, DEKs, and chunk buffers are zeroized on drop (`zeroize`) and pinned best-effort against swapping (`VirtualLock` on Windows, `mlock` on Unix).
 - **Optional Keyfile Two-Factor Unlock:** Bind a vault to any non-empty keyfile (streamed through SHA-256 and mixed via HKDF with the Argon2id key).
-- **24-Word BIP-39 Recovery Phrases & Offline Printable Recovery Sheet:** Emergency recovery key slot stored separately from the password slot, with an optional self-contained, zero-JavaScript, CSP-locked printable HTML recovery sheet (`--recovery-sheet` / `recovery-sheet` in CLI or **Save Printable Sheet (.html)...** in GUI) that never leaks hidden-vault metadata.
+- **24-Word BIP-39 Recovery Phrases, Shamir `M-of-N` Shares & Offline Printable Cards (with SVG QR):** Emergency recovery key slot stored separately from the password slot, with a self-contained, zero-JavaScript, CSP-locked printable HTML recovery sheet (`--recovery-sheet` / `recovery-sheet`) and optional pure-Rust **Shamir's Secret Sharing (`M-of-N`)** recovery shares (`recovery-shares split` / `combine`, `encrypt --recovery-shares 2/3`, or GUI Encrypt modal / **Inspect → Shamir Recovery Shares**) emitting individual offline printable HTML share cards with embedded pure-Rust `<svg>` QR codes. Paste `M` shares directly into **Decrypt**, **Inspect**, or **Diff** to unlock without reconstructing the 24-word phrase on disk.
 - **O(1) Re-Key:** Rotate passwords and/or keyfiles by re-wrapping only the 32-byte DEK envelope without decrypting gigabytes of payload chunks.
 - **Native Desktop GUI + OS Drag-and-Drop (`rpm-encrypter`):** Built with `eframe`/`egui` and `rfd`, featuring a bilingual Turkish/English UI (`TR`/`EN`), external file/folder drag-and-drop, and an opt-in 30-second auto-clearing clipboard timer for copied secrets.
 - **Operational Safety, Presets & Batch Workflow (GUI):** Includes clipboard-safe idle auto-lock & manual session clear (`Ctrl+L`, leaving the OS clipboard untouched), built-in and custom non-secret **Encryption Profiles**, a pre-flight source size / RS parity / container fit estimator, post-op **Show in Folder** / **Verify Now** quick actions, and a zeroizing sequential **Batch Job Queue**.
@@ -26,7 +26,8 @@ Everything runs locally with zero telemetry, cloud accounts, or network dependen
 - **Container Padding & Hidden Vault (Plausible Deniability):** Pad vaults to fixed MiB container sizes with `OsRng` random bytes (`--container-mb` or GUI Container Size selector) and optionally embed an indistinguishable secondary hidden compartment (`--hidden` or GUI Hidden Vault panel) with independent credentials.
 - **Optional Stealth Mode (Encrypted Header):** Encrypt the outer password/recovery slots and frame prefixes with no plaintext `RPMV` header (`--stealth` or GUI Encrypt checkbox), using a fixed OWASP Argon2id profile (`64 MiB / 3 / 4`) so the entire file appears indistinguishable from uniform random bytes regardless of extension.
 - **Optional Reed-Solomon Bit-Rot Protection & Repair:** Add ~7% interleaved `RS(255, 239)` parity (`--reed-solomon` in CLI or GUI Encrypt checkbox; mutually exclusive with Stealth) to tolerate and transparently repair up to `512` contiguous corrupted bytes (one disk sector) per `16,320`-byte block, with passwordless atomic repair via CLI `repair` or GUI **Inspect → Repair (Reed-Solomon)**.
-- **Header-Only Vault Diff:** Compare two vaults' authenticated file manifests (added, removed, changed, unchanged) from headers alone in GUI **Inspect** or CLI `diff`.
+- **Header-Only Vault Diff (Vault ↔ Vault & Vault ↔ Local Folder):** Compare two vaults' authenticated file manifests — or compare a vault directly against a live local directory (`diff ./archive.vault ./folder`, with optional `--ignore-mtime`) — in GUI **Inspect** or CLI `diff` without decrypting payload chunks.
+- **Cold-Storage Vault Health Auditor (`audit`):** Recursively scan folders of `.vault` and multi-part `.vault.NNN` archives (plus `--all-files` for renamed Stealth containers) in CLI `audit` or GUI **Inspect → Cold-Storage Vault Health Auditor** to detect missing split parts, leftover split crash journals, header corruption, and Reed-Solomon bit-rot — with optional safe in-place atomic RS repair (`--auto-repair`) and post-repair verification.
 - **Windows Shell Integration (User-Scoped HKCU):** Optional right-click **"Encrypt with RPM Encrypter"** menu and `.vault` double-click opening (reversible, zero administrator rights required).
 
 ## Building & Running (Pure Rust)
@@ -64,12 +65,16 @@ cargo run -p rpm-cli -- encrypt ./folder --split-mb 4000
 cargo run -p rpm-cli -- encrypt ./folder --stealth --container-mb 50
 cargo run -p rpm-cli -- encrypt ./decoy --container-mb 50 --hidden ./secret --hidden-keyfile ./hidden.key
 cargo run -p rpm-cli -- recovery-sheet -o recovery-sheet.html --vault-name folder.vault --lang en
+cargo run -p rpm-cli -- recovery-shares split --threshold 2 --shares 3 --sheet-dir ./shares --lang en
+cargo run -p rpm-cli -- recovery-shares combine
 cargo run -p rpm-cli -- split ./folder.vault --part-mb 100
 cargo run -p rpm-cli -- join ./folder.vault.001 -o ./folder.joined.vault
 cargo run -p rpm-cli -- repair ./folder.vault --threads 4
+cargo run -p rpm-cli -- audit ./cold-storage --auto-repair --threads 4
 cargo run -p rpm-cli -- decrypt ./folder.vault --keyfile ./my.key -o ./restored --threads 4
 cargo run -p rpm-cli -- inspect ./folder.vault --integrity-only --json --threads 4
 cargo run -p rpm-cli -- diff ./vault-a.vault ./vault-b.vault --threads 4
+cargo run -p rpm-cli -- diff ./vault-a.vault ./local-folder --ignore-mtime
 cargo run -p rpm-cli -- rekey ./folder.vault --keyfile ./my.key
 cargo run -p rpm-cli -- password --length 24
 cargo run -p rpm-cli -- shell-integration install   # Windows HKCU only

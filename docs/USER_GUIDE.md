@@ -16,7 +16,7 @@ During encryption and decryption, live throughput (e.g., `MiB/s`) and an estimat
 
 1. Drag and drop files or folders onto the window (or use **Add Files...** / **Add Folder...**). Verify the source list and destination directory on the **Encrypt** tab. Optionally choose a built-in **Encryption Profile** (*Daily Backup*, *Long-Term Archive (RS)*, *Maximum Privacy (Stealth)*) or save your own non-secret preset; once sources are added, review the **Pre-Flight Size & Fit Estimate** card for total size, RS parity overhead, and fixed-container fit before starting.
 2. Enter and confirm a strong, unique password. Optionally bind a non-empty **keyfile** as a second factor; if bound, that exact file is required alongside the password on every unlock, so back it up safely outside the vault.
-3. Click **Encrypt Now** (or **Add to Queue** to enqueue after another running job). Write down the **24-word BIP-39 recovery phrase** in order — or click **Save Printable Sheet (.html)...** to save a self-contained offline printable A4/Letter HTML recovery card (print offline via `Ctrl+P`, then delete the `.html` file from disk) — store the paper copy separately from the vault, and confirm to start. Anyone holding this phrase can unlock the vault without the password or keyfile.
+3. Click **Encrypt Now** (or **Add to Queue** to enqueue after another running job). Write down the **24-word BIP-39 recovery phrase** in order — or click **Save Printable Sheet (.html)...** for a single offline A4/Letter card, or choose `M` / `N` (`2..=16`) and click **Save Shamir Share Cards (.html)...** to split the recovery key into `N` independent printable cards with embedded offline SVG QR codes (any `M` shares unlock the vault; `M-1` shares reveal zero information; print offline via `Ctrl+P`, then delete the `.html` files from disk) — store copies separately from the vault, and confirm to start. Anyone holding the 24 words (or `M` shares) can unlock the outer vault without the password or keyfile.
 4. Once finished, use **Verify Now** or **Show in Folder** in the bottom quick-action strip (and test decrypting the new `.vault` into a separate folder) before deleting or wiping the originals.
 
 ## Container Size (Padding) & Hidden Vault (Plausible Deniability)
@@ -45,7 +45,7 @@ To decrypt or inspect the hidden compartment in `decrypt`, `inspect`, or `diff`,
 
 ## Decrypting a vault
 
-Drag and drop `.vault` files onto the window. On the **Decrypt** tab, enter the password and select any bound keyfile (or enter the hidden password and hidden keyfile to unlock a hidden compartment). If you lost the outer password or keyfile, check **Use 24-word recovery phrase instead of password** and enter all 24 words in order. Choose the output folder and click **Decrypt Now**.
+Drag and drop `.vault` files onto the window. On the **Decrypt** tab, enter the password and select any bound keyfile (or enter the hidden password and hidden keyfile to unlock a hidden compartment). If you lost the outer password or keyfile, check **Use 24-word recovery phrase instead of password** and enter either all 24 words in order or `M` Shamir recovery shares (`RPM-S1-...`, one per line). Choose the output folder and click **Decrypt Now**.
 
 ## Inspecting a vault and selective extraction
 
@@ -54,15 +54,18 @@ Use the **Inspect** tab to verify integrity or restore specific files without wr
 - **Integrity Check (No Password) & Repair:** Click **Integrity Check (No Password)** to verify the vault header, chunk framing, exact EOF/container-size boundary, Reed-Solomon repairable bytes (if enabled), and full-file SHA-256 digest without needing credentials. For Reed-Solomon protected vaults with disk damage, click **Repair (Reed-Solomon)** (or run `rpm-encrypter-cli repair <vault> [-o <copy>]`) to atomically write corrected blocks without a password.
 - **Inspect Metadata, Vault Explorer, RAM-Only Preview & Extract Selected:** Unlock the encrypted manifest with a password or recovery phrase to browse files in **Folder Tree** or **Flat List** view with tri-state folder checkboxes, category/size filters, and search. Click **Preview** beside any file (up to `16 MiB`) to view UTF-8 text (with line numbers and `Ctrl+F` search), images (`PNG/JPEG/WebP/GIF/BMP` with zoom and `90°` rotation), or a read-only Hex + ASCII view for binary files purely in RAM after full AEAD authentication completes with zero temporary files on disk (closing, `Esc`, switching tabs, or changing vaults scrubs the preview buffer), or check files/folders and click **Extract Selected**. *(Every chunk in that compartment is still authenticated before anything is returned or written to disk.)*
 - **Split / Join Multi-Part Volumes:** Select a **Split Volume** size on the **Encrypt** tab (including `4000 MiB (FAT32 Safe)` or custom MiB, savable in profiles) or pass `--split-mb <MiB>` in CLI to write `.vault.001`, `.vault.002`, ... directly. Use **Inspect → Split / Join Vault Volumes** (or CLI `split` / `join`) to split an existing `.vault` or reassemble parts. Opening any `.vault.001` part in **Decrypt**, **Inspect**, **Vault Diff**, **Re-Key**, or **Repair** reads all parts virtually with zero temporary merged files on disk.
+- **Shamir Recovery Shares (Split / Combine):** Expand **Inspect → Shamir Recovery Shares** (or run `rpm-encrypter-cli recovery-shares split` / `combine`) to split any existing 24-word recovery phrase into `M-of-N` `RPM-S1-...` shares + offline printable SVG QR HTML cards, or recombine `M` shares back into the 24-word phrase.
+- **Cold-Storage Vault Health Auditor:** Expand **Inspect → Cold-Storage Vault Health Auditor** (or run `rpm-encrypter-cli audit <dir>`) to recursively check `.vault` and multi-part `.vault.NNN` archives (plus optional **Include all files** / `--all-files` for renamed Stealth containers) for missing split parts, leftover split journals, structural corruption, and Reed-Solomon bit-rot — read-only by default, with an explicit **Auto-Repair Degraded RS** action (`--auto-repair`) that atomically repairs degraded RS vaults and re-verifies zero remaining damaged bytes.
 
-## Comparing two vaults (Vault Diff)
+## Comparing vaults & local folders (Vault Diff)
 
-Under **Inspect → Vault Comparison (Vault Diff)**, pick **Vault A** and **Vault B**, provide credentials (password + optional keyfile, or 24-word recovery phrase) for each side, and click **Compare Vaults**. Only headers are read (no payload decryption). Added and removed paths are reported directionally from A to B; you can also compare the outer and hidden compartments of the same `.vault` file by giving different credentials for A and B. “Unchanged” indicates matching path, size, and modification timestamp — it does not prove identical file bytes.
+Under **Inspect → Vault Comparison (Vault Diff)**, pick **Vault A** and choose whether Target B is **Vault B** or a **Local Folder**, provide credentials (password + optional keyfile, 24-word recovery phrase, or `M` Shamir shares) for the vault side(s), optionally check **Ignore modification time (mtime)**, and click **Compare Vaults**. Only headers are read (no payload decryption). Added and removed paths are reported directionally from A to B; you can also compare the outer and hidden compartments of the same `.vault` file by giving different credentials for A and B, or check what changed in a local folder since an earlier encrypted backup. “Unchanged” indicates matching metadata (path, size, and modification timestamp unless ignored) — it does not prove identical file bytes.
 
-Terminal equivalent (supports `--json`, `--keyfile-a`, `--keyfile-b`, `--recovery-a`, `--recovery-b`):
+Terminal equivalent (supports `--json`, `--ignore-mtime`, `--keyfile-a`, `--keyfile-b`, `--recovery-a`, `--recovery-b`; works in both `vault -> folder` and `folder -> vault` directions):
 
 ```sh
 ./rpm-encrypter-cli diff ./previous.vault ./current.vault
+./rpm-encrypter-cli diff ./previous.vault ./local-folder --ignore-mtime
 ```
 
 ## Settings, Idle Auto-Lock, Batch Queue & Password Generator
@@ -90,6 +93,17 @@ Examples below assume a terminal opened in the extracted release folder with `./
 
 # Generate an offline printable HTML recovery sheet from an existing 24-word phrase
 ./rpm-encrypter-cli recovery-sheet -o ./Docs-recovery.html --vault-name Docs.vault --has-keyfile --lang en
+
+# Encrypt and emit 2-of-3 Shamir printable SVG QR HTML share cards directly
+./rpm-encrypter-cli encrypt ./Docs --recovery-shares 2/3 --recovery-shares-sheets-dir ./shares --recovery-sheet-lang en
+
+# Split an existing 24-word phrase into 2-of-3 Shamir shares (and combine M shares back)
+./rpm-encrypter-cli recovery-shares split --threshold 2 --shares 3 --sheet-dir ./shares --lang en
+./rpm-encrypter-cli recovery-shares combine
+
+# Audit a cold-storage folder of vaults (read-only by default; add --auto-repair for degraded RS vaults)
+./rpm-encrypter-cli audit ./ColdStorage --threads 4
+./rpm-encrypter-cli audit ./ColdStorage --auto-repair --json --threads 4
 
 # Pad to a fixed 25 MiB container
 ./rpm-encrypter-cli encrypt ./Docs --container-mb 25
@@ -138,11 +152,11 @@ For `encrypt`, `decrypt`, `inspect`, `repair`, and `diff`, `--threads <0..=64>` 
 
 ## Generating WinGet manifests (Windows)
 
-Place the Windows ZIP package and `SHA256SUMS.txt` into `dist/`, then run from the repository root in PowerShell to emit manifests under `dist/winget/RPM147.RPMEncrypter/4.8.2/`:
+Place the Windows ZIP package and `SHA256SUMS.txt` into `dist/`, then run from the repository root in PowerShell to emit manifests under `dist/winget/RPM147.RPMEncrypter/4.9.0/`:
 
 ```powershell
-.\packaging\winget\generate-manifests.ps1 -Version 4.8.2
-winget validate --manifest .\dist\winget\RPM147.RPMEncrypter\4.8.2
+.\packaging\winget\generate-manifests.ps1 -Version 4.9.0
+winget validate --manifest .\dist\winget\RPM147.RPMEncrypter\4.9.0
 ```
 
 See [WinGet packaging guide](../packaging/winget/README.md) for submission details.

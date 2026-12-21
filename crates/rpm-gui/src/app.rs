@@ -3208,6 +3208,75 @@ mod preview_tests {
     }
 
     #[test]
+    fn password_tab_transfers_invalidate_confirmed_recovery() {
+        for keyfile in [false, true] {
+            let ctx = egui::Context::default();
+            let mut state = AppState::from_config(AppConfig::default(), None);
+            state.select_tab(Tab::Password);
+            state.encrypt.recovery_prompt = Some(crate::state::RecoveryPrompt {
+                share_threshold: 2,
+                share_total: 3,
+                share_status: None,
+                share_status_error: false,
+                phrase: "abandon ".repeat(24),
+                entropy: rpm_core::SecretKey::new([0x33; 32]),
+                confirmed: true,
+                queue_after_confirm: false,
+            });
+            if keyfile {
+                state.pwgen.last_keyfile_path = Some("test.key".into());
+            } else {
+                state.pwgen.generated = "generated password".into();
+            }
+            let s = state.strings();
+            // Render the tab in isolation so the stale prompt cannot intercept the click.
+            let mut frame = |events| {
+                let input = egui::RawInput {
+                    screen_rect: Some(egui::Rect::from_min_size(
+                        egui::Pos2::ZERO,
+                        egui::vec2(1000.0, 800.0),
+                    )),
+                    events,
+                    ..Default::default()
+                };
+                let mut out = ctx.run_ui(input, |ui| tabs::password::ui(ui, &ctx, &mut state));
+                out.textures_delta.clear();
+                out.shapes
+            };
+            let pos = frame(vec![])
+                .iter()
+                .find_map(|shape| match &shape.shape {
+                    egui::Shape::Text(t) if t.galley.text() == s.btn_use_in_encrypt => {
+                        Some(t.visual_bounding_rect().center())
+                    }
+                    _ => None,
+                })
+                .expect("transfer button");
+            let click = |pressed| egui::Event::PointerButton {
+                pos,
+                button: egui::PointerButton::Primary,
+                pressed,
+                modifiers: egui::Modifiers::NONE,
+            };
+            frame(vec![
+                egui::Event::PointerMoved(pos),
+                click(true),
+                click(false),
+            ]);
+            assert!(state.encrypt.recovery_prompt.is_none());
+            assert_eq!(state.active_tab, Tab::Encrypt);
+            if keyfile {
+                assert_eq!(state.encrypt.keyfile, state.pwgen.last_keyfile_path);
+                assert_eq!(state.status, s.status_keyfile_transferred);
+            } else {
+                assert_eq!(state.encrypt.password, state.pwgen.generated);
+                assert_eq!(state.encrypt.confirm_password, state.pwgen.generated);
+                assert_eq!(state.status, s.status_pw_transferred);
+            }
+        }
+    }
+
+    #[test]
     fn narrow_scaled_hidpi_long_inputs_recovery_and_tree_manifest_stay_contained_and_symmetric() {
         use std::collections::BTreeMap;
 
@@ -3282,6 +3351,29 @@ mod preview_tests {
             app.state.split_join.force_open_for_test = true;
             app.state.shamir.force_open_for_test = true;
             if folder_mode {
+                app.state.pwgen.mode = crate::state::PasswordGenMode::Diceware;
+                app.state.pwgen.last_keyfile_path = Some(long_unbreakable_path.clone());
+                app.state.pwgen.generated = "acoustic ".repeat(16);
+                app.state.kdf_benchmark.result = Some(rpm_core::KdfBenchmarkResult {
+                    recommended: rpm_core::KdfParams {
+                        memory_kib: 524_288,
+                        iterations: 12,
+                        parallelism: 4,
+                    },
+                    target_ms: 1000,
+                    measured_ms: 1234,
+                    probe_ms: 12,
+                    stealth_fixed: true,
+                });
+                app.state.diff.last_diff = Some(crate::state::DiffExportData {
+                    label_a: app.state.diff.vault_a_path.clone(),
+                    label_b: long_unbreakable_path.display().to_string(),
+                    ignore_mtime: false,
+                    diff: rpm_core::VaultDiff {
+                        added: app.state.inspect.manifest.clone(),
+                        ..Default::default()
+                    },
+                });
                 app.state.audit.force_open_for_test = true;
                 app.state.audit.target_dir = long_unbreakable_path.display().to_string();
                 app.state.audit.report = Some(rpm_storage::AuditReport {
@@ -3396,6 +3488,9 @@ mod preview_tests {
                     grouped.entry(m.group).or_default().push(m);
                 }
 
+                if tab == Tab::Settings {
+                    assert_eq!(grouped["settings_controls"].len(), 9);
+                }
                 if tab == Tab::Inspect && folder_mode {
                     assert_eq!(grouped["inspect_audit"].len(), 2);
                     assert_eq!(grouped["diff_vault_b"].len(), 2);

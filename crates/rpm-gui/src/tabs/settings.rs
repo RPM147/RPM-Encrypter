@@ -186,6 +186,7 @@ pub(crate) fn ui_with_worker(
                             65_536 => s.argon_64,
                             131_072 => s.argon_128,
                             262_144 => s.argon_256,
+                            524_288 => s.argon_512,
                             _ => &format!("{} MiB", kib / 1024),
                         };
                         ui.selectable_value(&mut argon_mem, kib, label);

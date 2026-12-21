@@ -4,6 +4,7 @@ use std::time::Instant;
 
 use eframe::egui;
 use rpm_storage::config::AppLanguage;
+use zeroize::Zeroize;
 
 use crate::state::{strength_label_and_color_from_score, AppState, PasswordGenMode, Tab};
 use crate::theme;
@@ -69,8 +70,14 @@ pub fn ui(ui: &mut egui::Ui, ctx: &egui::Context, state: &mut AppState) {
                     .add(egui::Button::new(s.btn_use_in_encrypt).min_size(egui::vec2(0.0, 34.0)))
                     .clicked()
             {
-                state.encrypt.password = state.pwgen.generated.clone();
-                state.encrypt.confirm_password = state.pwgen.generated.clone();
+                state.encrypt.recovery_prompt = None;
+                state.encrypt.password.zeroize();
+                state.encrypt.confirm_password.zeroize();
+                state.encrypt.password.push_str(&state.pwgen.generated);
+                state
+                    .encrypt
+                    .confirm_password
+                    .push_str(&state.pwgen.generated);
                 state.encrypt.allow_weak_password = false;
                 state.select_tab(Tab::Encrypt);
                 state.set_status(s.status_pw_transferred, false);
@@ -91,8 +98,9 @@ pub fn ui(ui: &mut egui::Ui, ctx: &egui::Context, state: &mut AppState) {
                     .text(s.pwg_words),
                 );
                 ui.weak(format!(
-                    "~{:.0} bit",
-                    rpm_core::diceware_entropy_bits(state.pwgen.diceware_words)
+                    "~{:.0} {}",
+                    rpm_core::diceware_entropy_bits(state.pwgen.diceware_words),
+                    s.pwg_bits
                 ));
             });
             ui.horizontal_wrapped(|ui| {
@@ -159,19 +167,27 @@ pub fn ui(ui: &mut egui::Ui, ctx: &egui::Context, state: &mut AppState) {
                             state.pwgen.last_keyfile_path = Some(file.path);
                             state.set_status(s.pwg_keyfile_saved, false);
                         }
+                        Err(rpm_storage::StorageError::Io(e))
+                            if e.kind() == std::io::ErrorKind::AlreadyExists =>
+                        {
+                            state.set_status(s.pwg_keyfile_exists, true);
+                        }
                         Err(e) => state.set_status(format!("{}: {e}", s.pwg_keyfile_error), true),
                     }
                 }
             }
         });
         if let Some(path) = &state.pwgen.last_keyfile_path {
-            ui.add(egui::Label::new(path.to_string_lossy()).truncate());
+            ui.add(egui::Label::new(path.to_string_lossy()).truncate())
+                .on_hover_text(path.to_string_lossy());
             if ui
                 .add_enabled(!state.busy, egui::Button::new(s.btn_use_in_encrypt))
                 .clicked()
             {
+                state.encrypt.recovery_prompt = None;
                 state.encrypt.keyfile = Some(path.clone());
                 state.select_tab(Tab::Encrypt);
+                state.set_status(s.status_keyfile_transferred, false);
             }
         }
     });

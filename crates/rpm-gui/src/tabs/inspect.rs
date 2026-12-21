@@ -236,7 +236,10 @@ fn report_export_bar(
         for format in [ReportFormat::Json, ReportFormat::Csv, ReportFormat::Html] {
             let ext = format.extension();
             let label = ext.to_ascii_uppercase();
-            let button = egui::Button::new(format!("{} {label}", s.export_report));
+            let button = egui::Button::new(match state.config.language {
+                AppLanguage::Tr => format!("{label} {}", s.export_report),
+                AppLanguage::En => format!("{} {label}", s.export_report),
+            });
             if ui.add_enabled(!state.busy, button).clicked() {
                 return rfd::FileDialog::new()
                     .add_filter(&label, &[ext])

@@ -224,7 +224,7 @@ pub fn render_recovery_sheet_html(
 <meta http-equiv="Content-Security-Policy" content="default-src 'none'; style-src 'unsafe-inline';">
 <title>RPM Encrypter — {title}</title>
 <style>
-  @page {{ size: A4 portrait; margin: 14mm; }}
+  @page {{ size: portrait; margin: 12mm; }}
   * {{ box-sizing: border-box; }}
   body {{
     margin: 0;
@@ -378,12 +378,16 @@ pub fn render_recovery_sheet_html(
   .scan {{ display: flex; align-items: center; gap: 16px; margin-bottom: 12px; font-size: 13px; break-inside: avoid; }}
   .scan svg {{ width: 44mm; height: 44mm; flex: none; background: white; }}
   @media print {{
-    body {{ line-height: 1.25; }}
-    .header, .meta, .word-grid, .warning, .howto, .notes {{ margin-bottom: 8px; }}
+    .header, .meta, .word-grid, .warning, .howto, .notes {{ margin-bottom: 6px; }}
+    .header {{ padding-bottom: 6px; }}
+    .meta {{ gap: 4px 12px; }}
+    .scan {{ margin-bottom: 6px; padding: 6px 8px; }}
+    .scan svg {{ width: 34mm; height: 34mm; }}
     .word-grid {{ gap: 4px; }}
     .word-cell {{ padding: 4px 6px; }}
     .note-line {{ height: 16px; }}
     body {{
+      line-height: 1.25;
       background: #ffffff;
       padding: 0;
     }}
@@ -391,9 +395,10 @@ pub fn render_recovery_sheet_html(
       border: 1px solid #000000;
       border-radius: 0;
       max-width: none;
-      padding: 16px 20px;
+      padding: 10px 14px;
     }}
     .meta, .warning {{
+      padding: 6px 10px;
       background: #ffffff;
     }}
     .warning {{
@@ -450,12 +455,15 @@ pub fn render_recovery_sheet_html(
         grid_hint = escape_html(lbl.grid_hint),
     );
 
-    for (idx, word) in words.iter().enumerate() {
+    // Reuse the QR buffer. Validated English words need no HTML escaping.
+    payload.make_ascii_lowercase();
+    for (idx, word) in payload.split(' ').enumerate() {
+        debug_assert!(word.bytes().all(|b| b.is_ascii_lowercase()));
         let _ = writeln!(
             html,
             r#"      <div class="word-cell"><span class="word-idx">{:02}.</span><span class="word-text">{}</span></div>"#,
             idx + 1,
-            escape_html(word)
+            word
         );
     }
 
@@ -534,19 +542,24 @@ fn write_recovery_sheet_html_impl(
             path.display()
         )));
     }
-    let html = render_recovery_sheet_html(info)?;
+    write_private_html(path, render_recovery_sheet_html(info)?, no_replace)
+}
+
+fn write_private_html(
+    path: &Path,
+    html: Zeroizing<String>,
+    no_replace: bool,
+) -> Result<(), StorageError> {
+    // The atomic writer is fresh. Keep secrets out of its unzeroized buffer.
+    let write = |writer: &mut std::io::BufWriter<std::fs::File>| {
+        writer.get_mut().write_all(html.as_bytes())?;
+        Ok(())
+    };
     if no_replace {
-        atomic_write_private_new(path, |writer| {
-            writer.write_all(html.as_bytes())?;
-            Ok(())
-        })?;
+        atomic_write_private_new(path, write)
     } else {
-        atomic_write_private(path, |writer| {
-            writer.write_all(html.as_bytes())?;
-            Ok(())
-        })?;
+        atomic_write_private(path, write)
     }
-    Ok(())
 }
 
 pub struct RecoveryShareCardInfo<'a> {
@@ -688,21 +701,13 @@ pub fn write_recovery_share_card_html(
     path: &Path,
     info: &RecoveryShareCardInfo<'_>,
 ) -> Result<(), StorageError> {
-    let html = share_card_for_file(path, info)?;
-    atomic_write_private(path, |w| {
-        w.write_all(html.as_bytes())?;
-        Ok(())
-    })
+    write_private_html(path, share_card_for_file(path, info)?, false)
 }
 pub fn write_recovery_share_card_html_new(
     path: &Path,
     info: &RecoveryShareCardInfo<'_>,
 ) -> Result<(), StorageError> {
-    let html = share_card_for_file(path, info)?;
-    atomic_write_private_new(path, |w| {
-        w.write_all(html.as_bytes())?;
-        Ok(())
-    })
+    write_private_html(path, share_card_for_file(path, info)?, true)
 }
 
 #[cfg(test)]
@@ -869,7 +874,7 @@ mod tests {
         let svg = crate::qr::svg(&upper, "Recovery QR", false).unwrap();
         for language in [AppLanguage::Tr, AppLanguage::En] {
             let html = render_recovery_sheet_html(&RecoverySheetInfo {
-                phrase: &phrase.replace(' ', "  "),
+                phrase: &upper.replace(' ', "  "),
                 vault_label: Some("Hidden decoy gizli sahte"),
                 created_at_utc: Some("https://example.org"),
                 has_keyfile: false,
@@ -877,6 +882,11 @@ mod tests {
             })
             .unwrap();
             assert!(html.contains("<svg") && html.contains("<path") && html.contains(svg.as_str()));
+            assert_eq!(
+                html.matches(r#"class="word-text">acoustic</span>"#).count(),
+                23
+            );
+            assert!(html.contains(r#"class="word-text">decrease</span>"#));
             assert!(!html.contains("Hidden") && !html.contains("https://"));
         }
     }

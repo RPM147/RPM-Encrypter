@@ -369,7 +369,7 @@ pub(crate) fn svg(
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     fn polynomial_check(mut word: usize, poly: usize) {
         while word >= poly.next_power_of_two() / 2 {
@@ -508,6 +508,10 @@ mod tests {
         }
         result
     }
+    pub(crate) fn round_trip(data: &str) -> Bytes {
+        decode(&Matrix::build(data).unwrap())
+    }
+
     fn check(s: &str, v: usize) {
         let q = Matrix::build(s).unwrap();
         assert_eq!(q.n, 17 + 4 * v);

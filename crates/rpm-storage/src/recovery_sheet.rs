@@ -145,7 +145,7 @@ const EN_LABELS: SheetLabels = SheetLabels {
     keyfile_yes: "Bound for password unlock — NOT required for 24-word recovery",
     keyfile_no: "None — NOT required for 24-word recovery",
     grid_heading: "24-Word Recovery Phrase (Enter in Exact Order)",
-    grid_hint: "24 lowercase English BIP-39 words separated by single spaces.",
+    grid_hint: "24 English BIP-39 words separated by single spaces. Entry is case-insensitive.",
     warn_heading: "CRITICAL SECURITY WARNING",
     warn_bullets: [
         "Print this sheet offline immediately (Ctrl+P), then securely delete this .html file from disk.",
@@ -181,13 +181,13 @@ pub fn render_recovery_sheet_html(
         .vault_label
         .map(str::trim)
         .filter(|s| !s.is_empty())
-        .map(escape_html)
+        .map(card_text)
         .unwrap_or_else(|| "—".to_owned());
     let created_owned = info
         .created_at_utc
         .map(str::trim)
         .filter(|s| !s.is_empty())
-        .map(escape_html)
+        .map(card_text)
         .unwrap_or_else(|| escape_html(&utc_now_rfc3339()));
     let keyfile_text = if info.has_keyfile {
         lbl.keyfile_yes
@@ -195,7 +195,25 @@ pub fn render_recovery_sheet_html(
         lbl.keyfile_no
     };
 
-    let mut html = Zeroizing::new(String::with_capacity(6144));
+    // Alphanumeric mode fits even a 215-character phrase (byte mode stops at 213).
+    let mut payload = Zeroizing::new(String::with_capacity(215));
+    for word in &words {
+        if !payload.is_empty() {
+            payload.push(' ');
+        }
+        payload.push_str(word);
+    }
+    payload.make_ascii_uppercase();
+    let svg = crate::qr::svg(&payload, "Recovery QR", false)?;
+    let scan_hint = match info.language {
+        AppLanguage::En => "Scan offline on a trusted device. The QR code contains all 24 words.",
+        AppLanguage::Tr => {
+            "Güvendiğiniz bir cihazda çevrimdışı tarayın. QR kodu 24 kelimenin tamamını içerir."
+        }
+    };
+    let mut html = Zeroizing::new(String::with_capacity(
+        12_288 + svg.len() + vault_label.len() + created_owned.len(),
+    ));
     let _ = write!(
         html,
         r#"<!DOCTYPE html>
@@ -357,7 +375,14 @@ pub fn render_recovery_sheet_html(
     color: #4b5563;
     text-align: center;
   }}
+  .scan {{ display: flex; align-items: center; gap: 16px; margin-bottom: 12px; font-size: 13px; break-inside: avoid; }}
+  .scan svg {{ width: 44mm; height: 44mm; flex: none; background: white; }}
   @media print {{
+    body {{ line-height: 1.25; }}
+    .header, .meta, .word-grid, .warning, .howto, .notes {{ margin-bottom: 8px; }}
+    .word-grid {{ gap: 4px; }}
+    .word-cell {{ padding: 4px 6px; }}
+    .note-line {{ height: 16px; }}
     body {{
       background: #ffffff;
       padding: 0;
@@ -439,6 +464,7 @@ pub fn render_recovery_sheet_html(
         r#"    </div>
   </section>
 
+  <div class="scan">{svg}<p>{scan_hint}</p></div>
   <section class="warning">
     <p class="warning-title">{warn_heading}</p>
     <ul>
@@ -465,6 +491,7 @@ pub fn render_recovery_sheet_html(
 </body>
 </html>
 "#,
+        svg = svg.as_str(),
         warn_heading = escape_html(lbl.warn_heading),
         w0 = escape_html(lbl.warn_bullets[0]),
         w1 = escape_html(lbl.warn_bullets[1]),
@@ -825,6 +852,32 @@ mod tests {
                     "recovery sheet leaked forbidden term '{forbidden}'"
                 );
             }
+        }
+    }
+
+    #[test]
+    fn longest_recovery_sheet_qr_round_trips() {
+        let phrase = "acoustic ".repeat(23) + "decrease";
+        assert_eq!(phrase.len(), 215);
+        let upper = phrase.to_ascii_uppercase();
+        let decoded = crate::qr::tests::round_trip(&upper);
+        let secret = mnemonic_to_entropy(std::str::from_utf8(&decoded).unwrap()).unwrap();
+        assert_eq!(
+            secret.as_bytes(),
+            mnemonic_to_entropy(&phrase).unwrap().as_bytes()
+        );
+        let svg = crate::qr::svg(&upper, "Recovery QR", false).unwrap();
+        for language in [AppLanguage::Tr, AppLanguage::En] {
+            let html = render_recovery_sheet_html(&RecoverySheetInfo {
+                phrase: &phrase.replace(' ', "  "),
+                vault_label: Some("Hidden decoy gizli sahte"),
+                created_at_utc: Some("https://example.org"),
+                has_keyfile: false,
+                language,
+            })
+            .unwrap();
+            assert!(html.contains("<svg") && html.contains("<path") && html.contains(svg.as_str()));
+            assert!(!html.contains("Hidden") && !html.contains("https://"));
         }
     }
 

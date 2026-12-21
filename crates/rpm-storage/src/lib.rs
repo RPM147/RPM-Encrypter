@@ -5,6 +5,10 @@ pub mod audit;
 pub use audit::*;
 pub mod config;
 pub mod error;
+pub mod keyfile;
+pub use keyfile::{
+    generate_keyfile, GeneratedKeyfile, DEFAULT_KEYFILE_BYTES, MAX_KEYFILE_BYTES, MIN_KEYFILE_BYTES,
+};
 pub mod launch;
 pub mod packager;
 pub mod pipe;
@@ -17,6 +21,11 @@ pub use preview::{
 pub mod qr;
 pub use qr::render_qr_svg;
 pub mod recovery_sheet;
+pub mod report_export;
+pub use report_export::{
+    render_audit_report, render_diff_report, write_audit_report, write_diff_report,
+    DiffExportContext, ReportFormat,
+};
 pub mod shell_integration;
 pub mod split;
 pub mod wiper;

@@ -11,7 +11,6 @@ pub mod pipeline;
 pub mod recovery;
 pub mod rs;
 pub mod shamir;
-pub use recovery::parse_recovery_secret;
 pub use shamir::*;
 mod stealth;
 pub use pipeline::{default_pipeline_threads, resolve_pipeline_threads, MAX_PIPELINE_THREADS};
@@ -42,12 +41,18 @@ pub use hidden::{
     HiddenEncryptSummary, UnlockedVault,
 };
 pub use kdf::{
-    hash_keyfile_reader, KdfParams, MIN_ENCRYPT_KDF_ITERATIONS, MIN_ENCRYPT_KDF_MEMORY_KIB,
-    MIN_ENCRYPT_KDF_PARALLELISM, UNCONFIRMED_MAX_KDF_ITERATIONS, UNCONFIRMED_MAX_KDF_MEMORY_KIB,
+    autotune_kdf_params, hash_keyfile_reader, KdfBenchmarkResult, KdfParams,
+    DEFAULT_KDF_BENCHMARK_TARGET_MS, KDF_MEMORY_STEPS_KIB, MAX_KDF_BENCHMARK_TARGET_MS,
+    MIN_ENCRYPT_KDF_ITERATIONS, MIN_ENCRYPT_KDF_MEMORY_KIB, MIN_ENCRYPT_KDF_PARALLELISM,
+    MIN_KDF_BENCHMARK_TARGET_MS, UNCONFIRMED_MAX_KDF_ITERATIONS, UNCONFIRMED_MAX_KDF_MEMORY_KIB,
     UNCONFIRMED_MAX_KDF_PARALLELISM,
 };
 pub use mem::{SecretBuf, SecretKey};
-pub use recovery::{entropy_to_mnemonic, generate_recovery_entropy, mnemonic_to_entropy};
+pub use recovery::{
+    diceware_entropy_bits, entropy_to_mnemonic, generate_diceware_passphrase,
+    generate_recovery_entropy, mnemonic_to_entropy, parse_recovery_secret, DEFAULT_DICEWARE_WORDS,
+    MAX_DICEWARE_WORDS, MIN_DICEWARE_WORDS,
+};
 pub use vault::{
     check_integrity, check_integrity_reader, check_integrity_reader_with_threads,
     check_integrity_reader_with_threads_and_cancel, check_integrity_with_threads,

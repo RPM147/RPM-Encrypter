@@ -1,9 +1,12 @@
 //! Argon2id + HKDF-SHA256 key derivation and streaming keyfile hashing.
 
 use std::io::Read;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::Instant;
 
 use argon2::{Algorithm, Argon2, Params, Version};
 use hkdf::Hkdf;
+use rand::{rngs::OsRng, RngCore};
 use sha2::{Digest, Sha256};
 use zeroize::{Zeroize, Zeroizing};
 
@@ -26,7 +29,7 @@ pub const MIN_ENCRYPT_KDF_MEMORY_KIB: u32 = 19 * 1024; // 19 MiB
 pub const MIN_ENCRYPT_KDF_ITERATIONS: u32 = 2;
 pub const MIN_ENCRYPT_KDF_PARALLELISM: u32 = 1;
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize)]
 pub struct KdfParams {
     pub memory_kib: u32,
     pub iterations: u32,
@@ -145,6 +148,80 @@ impl KdfParams {
         }
         Ok(())
     }
+}
+
+pub const MIN_KDF_BENCHMARK_TARGET_MS: u64 = 200;
+pub const DEFAULT_KDF_BENCHMARK_TARGET_MS: u64 = 1000;
+pub const MAX_KDF_BENCHMARK_TARGET_MS: u64 = 10_000;
+pub const KDF_MEMORY_STEPS_KIB: [u32; 6] = [19_456, 32_768, 65_536, 131_072, 262_144, 524_288];
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize)]
+pub struct KdfBenchmarkResult {
+    pub recommended: KdfParams,
+    pub target_ms: u64,
+    pub measured_ms: u64,
+    pub probe_ms: u64,
+    pub stealth_fixed: bool,
+}
+
+const PROBE: KdfParams = KdfParams {
+    memory_kib: 32_768,
+    iterations: 2,
+    parallelism: DEFAULT_ARGON_PARALLELISM,
+};
+
+// Estimate the affordable KiB-passes, spending them on memory before extra passes.
+fn benchmark_params(target_ms: u64, probe_ms: u64) -> KdfParams {
+    let budget = target_ms * u64::from(PROBE.memory_kib * PROBE.iterations) / probe_ms.max(1);
+    let memory_kib = KDF_MEMORY_STEPS_KIB
+        .into_iter()
+        .rev()
+        .find(|&m| u64::from(m * MIN_ENCRYPT_KDF_ITERATIONS) <= budget)
+        .unwrap_or(MIN_ENCRYPT_KDF_MEMORY_KIB);
+    KdfParams {
+        memory_kib,
+        iterations: (budget / u64::from(memory_kib)).clamp(2, 12) as u32,
+        ..PROBE
+    }
+}
+
+/// Measure a standard vault profile. Stealth always uses its fixed profile.
+/// Cancellation is observed between complete Argon2 invocations.
+pub fn autotune_kdf_params(
+    target_ms: u64,
+    cancel: Option<&AtomicBool>,
+) -> Result<KdfBenchmarkResult, CryptoError> {
+    let target_ms = target_ms.clamp(MIN_KDF_BENCHMARK_TARGET_MS, MAX_KDF_BENCHMARK_TARGET_MS);
+    let check_cancel = || {
+        if cancel.is_some_and(|flag| flag.load(Ordering::Relaxed)) {
+            Err(CryptoError::Cancelled)
+        } else {
+            Ok(())
+        }
+    };
+    let password = Zeroizing::new([42u8; 32]);
+    let measure = |params: &KdfParams| -> Result<u64, CryptoError> {
+        check_cancel()?;
+        let mut salt = [0; SALT_SIZE];
+        OsRng.fill_bytes(&mut salt);
+        let start = Instant::now();
+        let _key = derive_kek(&password[..], &salt, params, None)?;
+        let elapsed = start.elapsed().as_millis() as u64;
+        check_cancel()?;
+        Ok(elapsed)
+    };
+    let probe_ms = measure(&PROBE)?;
+    let recommended = benchmark_params(target_ms, probe_ms);
+    recommended.validate_for_encrypt()?;
+    recommended.check_unconfirmed_limits(false, false)?;
+    let measured_ms = measure(&recommended)?;
+    Ok(KdfBenchmarkResult {
+        recommended,
+        target_ms,
+        measured_ms,
+        probe_ms,
+        stealth_fixed: true,
+    })
 }
 
 /// Stream any keyfile of arbitrary size through SHA-256 without buffering the file.
@@ -335,4 +412,34 @@ pub(crate) fn expand_stealth_mask(hk: &Hkdf<Sha256>, index: u32) -> Result<[u8; 
     )
     .map_err(|_| CryptoError::CryptoFailure)?;
     Ok(mask)
+}
+
+#[cfg(test)]
+mod benchmark_tests {
+    use super::*;
+
+    #[test]
+    fn benchmark_bounds_and_cancel() {
+        assert!(matches!(
+            autotune_kdf_params(u64::MAX, Some(&AtomicBool::new(true))),
+            Err(CryptoError::Cancelled)
+        ));
+        let result = autotune_kdf_params(0, None).unwrap();
+        assert_eq!(result.target_ms, MIN_KDF_BENCHMARK_TARGET_MS);
+        assert!(result.stealth_fixed && result.measured_ms > 0 && result.probe_ms > 0);
+        assert!(result.recommended.validate_for_encrypt().is_ok());
+        assert!(!result.recommended.exceeds_unconfirmed_limits());
+        assert_eq!(result.recommended.parallelism, 4);
+        assert!(KDF_MEMORY_STEPS_KIB.contains(&result.recommended.memory_kib));
+        assert_eq!(benchmark_params(200, 500).memory_kib, 19_456);
+        assert_eq!(benchmark_params(200, 100).memory_kib, 65_536);
+        assert_eq!(
+            benchmark_params(10_000, 0),
+            KdfParams {
+                memory_kib: 524_288,
+                iterations: 12,
+                parallelism: 4
+            }
+        );
+    }
 }

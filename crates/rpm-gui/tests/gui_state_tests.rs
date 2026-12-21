@@ -571,10 +571,10 @@ fn argon2id_settings_validation_and_persistence() {
     let mut st = AppState::from_config(AppConfig::default(), Some(cfg_path.clone()));
     st.config.language = AppLanguage::En;
 
-    // Every UI slider endpoint for iterations (2..=10) & parallelism (1..=16) satisfies OWASP encrypt floor
-    assert_eq!(ARGON_ITERATIONS_RANGE, 2..=10);
+    // Every UI slider endpoint for iterations (2..=12) & parallelism (1..=16) satisfies OWASP encrypt floor
+    assert_eq!(ARGON_ITERATIONS_RANGE, 2..=12);
     assert_eq!(ARGON_PARALLELISM_RANGE, 1..=16);
-    for mem in [19_456, 65_536, 131_072, 262_144] {
+    for mem in rpm_core::KDF_MEMORY_STEPS_KIB {
         for iters in [
             *ARGON_ITERATIONS_RANGE.start(),
             *ARGON_ITERATIONS_RANGE.end(),
@@ -3573,4 +3573,28 @@ fn audit_and_folder_state_are_sensitive_and_switching_scrubs_b() {
                 && st.diff.folder_b.is_empty()
         );
     }
+}
+
+#[test]
+fn diceware_and_security_ux_session_cleanup() {
+    use rpm_gui::state::{DiffExportData, PasswordGenMode};
+    let mut st = AppState::from_config(AppConfig::default(), None);
+    assert_eq!(st.pwgen.mode, PasswordGenMode::Random);
+    assert_eq!(st.pwgen.keyfile_size_bytes, 4096);
+    st.pwgen.mode = PasswordGenMode::Diceware;
+    st.generate_password();
+    assert_eq!(st.pwgen.generated.split('-').count(), 6);
+    st.pwgen.diceware_separator = " ".into();
+    st.pwgen.diceware_words = 16;
+    st.generate_password();
+    assert_eq!(st.pwgen.generated.split_whitespace().count(), 16);
+    st.pwgen.last_keyfile_path = Some("private.key".into());
+    st.kdf_benchmark.running = true;
+    st.clear_sensitive_session(SessionClearReason::ManualPanic);
+    assert!(st.pwgen.generated.is_empty() && st.pwgen.last_keyfile_path.is_none());
+    assert!(!st.kdf_benchmark.running);
+    st.diff.last_diff = Some(DiffExportData::default());
+    assert!(st.has_sensitive_session_data());
+    st.clear_sensitive_session(SessionClearReason::IdleTimeout);
+    assert!(st.diff.last_diff.is_none());
 }

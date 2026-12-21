@@ -348,7 +348,31 @@ impl RpmApp {
                     self.state.set_status(label, issues);
                     completed_transfer = true;
                 }
-                WorkerUpdate::DiffDone { text, status } => {
+                WorkerUpdate::KdfBenchmarkDone { result } => {
+                    if !self.state.kdf_benchmark.running {
+                        continue;
+                    }
+                    if self.is_active_job_cancelled() {
+                        self.finish_cancelled_done(false);
+                        continue;
+                    }
+                    self.state.finish_active_job();
+                    match result {
+                        Ok(value) => {
+                            self.state.kdf_benchmark.result = Some(value);
+                            self.state.set_status(self.state.strings().kdf_done, false);
+                        }
+                        Err(err) => self.state.set_status(
+                            format!("{}: {err}", self.state.strings().err_invalid_kdf),
+                            true,
+                        ),
+                    }
+                }
+                WorkerUpdate::DiffDone {
+                    text,
+                    status,
+                    export,
+                } => {
                     let was_queued = self.state.active_queue_job.take().is_some();
                     self.state.active_queue_job_kind = None;
                     if self.is_active_job_cancelled() {
@@ -357,6 +381,8 @@ impl RpmApp {
                     }
                     self.state.finish_active_job();
                     self.cancel.store(false, Ordering::Relaxed);
+                    self.state.diff.clear();
+                    self.state.diff.last_diff = Some(export);
                     self.state.diff.results = text;
                     if was_queued {
                         self.state.queue_completed += 1;
@@ -1063,7 +1089,12 @@ impl RpmApp {
                                 tabs::password::ui(ui, ctx, &mut self.state);
                             }
                             Tab::Settings => {
-                                tabs::settings::ui(ui, ctx, &mut self.state);
+                                tabs::settings::ui_with_worker(
+                                    ui,
+                                    ctx,
+                                    &mut self.state,
+                                    Some((&self.tx, &self.cancel)),
+                                );
                             }
                         }
 
@@ -1402,12 +1433,67 @@ mod preview_tests {
         prompt.approvals[0].confirm();
         app.launch_expensive_kdf_retry(&ctx, prompt.retry, prompt.approvals);
         wait(&mut app);
+        let data = app.state.diff.last_diff.as_ref().unwrap();
+        assert!(data.label_a.ends_with("test.vault") && data.label_b.ends_with("folder"));
+        assert!(data.ignore_mtime);
+        assert_eq!(data.diff.unchanged.len(), 1);
         assert!(
             app.state.diff.results.contains("mtime ignored")
                 && app.state.diff.results.contains("UNCHANGED (1)"),
             "{}",
             app.state.status
         );
+    }
+
+    #[test]
+    fn benchmark_scope_and_cancel_fence_results() {
+        let mut app = isolated_app();
+        let ctx = egui::Context::default();
+        let (scope, _) = app.state.begin_busy_job("benchmark", &app.cancel);
+        app.state.kdf_benchmark.running = true;
+        let send = |app: &mut RpmApp, epoch, job_id| {
+            app.tx
+                .send(WorkerUpdate::Scoped {
+                    epoch,
+                    job_id,
+                    update: Box::new(WorkerUpdate::KdfBenchmarkDone {
+                        result: Ok(rpm_core::KdfBenchmarkResult {
+                            recommended: Default::default(),
+                            target_ms: 500,
+                            measured_ms: 460,
+                            probe_ms: 100,
+                            stealth_fixed: true,
+                        }),
+                    }),
+                })
+                .unwrap();
+            app.drain_updates(&ctx);
+        };
+        send(&mut app, scope.epoch + 1, scope.job_id);
+        send(&mut app, scope.epoch, scope.job_id + 1);
+        assert!(app.state.busy && app.state.kdf_benchmark.result.is_none());
+        app.request_cancel();
+        send(&mut app, scope.epoch, scope.job_id);
+        assert!(!app.state.busy && !app.state.kdf_benchmark.running);
+        assert!(app.state.kdf_benchmark.result.is_none());
+        let (scope, cancel) = app.state.begin_busy_job("benchmark", &app.cancel);
+        app.state.kdf_benchmark.running = true;
+        worker::spawn_kdf_benchmark_scoped(
+            200,
+            app.tx.clone(),
+            ctx.clone(),
+            scope,
+            cancel,
+            AppLanguage::En,
+        );
+        let deadline = Instant::now() + Duration::from_secs(20);
+        while app.state.busy {
+            assert!(Instant::now() < deadline);
+            std::thread::sleep(Duration::from_millis(5));
+            app.drain_updates(&ctx);
+        }
+        assert_eq!(app.state.kdf_benchmark.result.unwrap().target_ms, 200);
+        assert!(!app.state.busy && !app.state.kdf_benchmark.running);
     }
 
     #[test]
@@ -1745,6 +1831,7 @@ mod preview_tests {
                 },
                 WorkerUpdate::AuditDone(Default::default()),
                 WorkerUpdate::DiffDone {
+                    export: Default::default(),
                     text: "DIFF SECRET".into(),
                     status: "diff".into(),
                 },
@@ -2058,6 +2145,7 @@ mod preview_tests {
             },
             WorkerUpdate::AuditDone(Default::default()),
             WorkerUpdate::DiffDone {
+                export: Default::default(),
                 text: "LEAKED DIFF".into(),
                 status: "diffed".into(),
             },

@@ -5,7 +5,7 @@ use std::time::Instant;
 use eframe::egui;
 use rpm_storage::config::AppLanguage;
 
-use crate::state::{strength_label_and_color_from_score, AppState, Tab};
+use crate::state::{strength_label_and_color_from_score, AppState, PasswordGenMode, Tab};
 use crate::theme;
 
 pub fn ui(ui: &mut egui::Ui, ctx: &egui::Context, state: &mut AppState) {
@@ -13,6 +13,11 @@ pub fn ui(ui: &mut egui::Ui, ctx: &egui::Context, state: &mut AppState) {
     theme::page_header(ui, s.pwg_heading, None);
 
     theme::section_card(ui, |ui| {
+        ui.horizontal_wrapped(|ui| {
+            ui.selectable_value(&mut state.pwgen.mode, PasswordGenMode::Random, s.pwg_random);
+            ui.selectable_value(&mut state.pwgen.mode, PasswordGenMode::Diceware, "Diceware");
+        });
+        ui.add_space(6.0);
         let row_h = theme::form_control_height(ui).max(32.0);
         let gen_resp = ui.add(
             egui::TextEdit::singleline(&mut state.pwgen.generated)
@@ -76,6 +81,28 @@ pub fn ui(ui: &mut egui::Ui, ctx: &egui::Context, state: &mut AppState) {
         ui.separator();
         ui.add_space(6.0);
 
+        if state.pwgen.mode == PasswordGenMode::Diceware {
+            ui.horizontal_wrapped(|ui| {
+                ui.add(
+                    egui::Slider::new(
+                        &mut state.pwgen.diceware_words,
+                        rpm_core::MIN_DICEWARE_WORDS..=rpm_core::MAX_DICEWARE_WORDS,
+                    )
+                    .text(s.pwg_words),
+                );
+                ui.weak(format!(
+                    "~{:.0} bit",
+                    rpm_core::diceware_entropy_bits(state.pwgen.diceware_words)
+                ));
+            });
+            ui.horizontal_wrapped(|ui| {
+                ui.label(s.pwg_separator);
+                for (sep, label) in [("-", "-"), (" ", s.pwg_space), (".", "."), ("_", "_")] {
+                    ui.selectable_value(&mut state.pwgen.diceware_separator, sep.to_owned(), label);
+                }
+            });
+            return;
+        }
         ui.add(egui::Slider::new(&mut state.pwgen.length, 12..=64).text(s.pwg_length));
         ui.add_space(6.0);
 
@@ -104,5 +131,48 @@ pub fn ui(ui: &mut egui::Ui, ctx: &egui::Context, state: &mut AppState) {
         });
         ui.add_space(2.0);
         ui.checkbox(&mut state.pwgen.exclude_ambiguous, s.chk_exclude_ambiguous);
+    });
+
+    ui.add_space(12.0);
+    theme::section_card(ui, |ui| {
+        theme::section_title(ui, s.pwg_keyfile);
+        ui.weak(s.pwg_keyfile_hint);
+        ui.horizontal_wrapped(|ui| {
+            for (size, label) in [(64, "64 B"), (1024, "1 KiB"), (4096, "4 KiB")] {
+                ui.selectable_value(&mut state.pwgen.keyfile_size_bytes, size, label);
+            }
+            if ui
+                .add_enabled(!state.busy, egui::Button::new(s.pwg_save_keyfile))
+                .clicked()
+            {
+                if let Some(path) = rfd::FileDialog::new()
+                    .set_file_name("keyfile.key")
+                    .save_file()
+                {
+                    match rpm_storage::generate_keyfile(
+                        &path,
+                        state.pwgen.keyfile_size_bytes,
+                        false,
+                    ) {
+                        Ok(file) => {
+                            state.pwgen.clear_keyfile_path();
+                            state.pwgen.last_keyfile_path = Some(file.path);
+                            state.set_status(s.pwg_keyfile_saved, false);
+                        }
+                        Err(e) => state.set_status(format!("{}: {e}", s.pwg_keyfile_error), true),
+                    }
+                }
+            }
+        });
+        if let Some(path) = &state.pwgen.last_keyfile_path {
+            ui.add(egui::Label::new(path.to_string_lossy()).truncate());
+            if ui
+                .add_enabled(!state.busy, egui::Button::new(s.btn_use_in_encrypt))
+                .clicked()
+            {
+                state.encrypt.keyfile = Some(path.clone());
+                state.select_tab(Tab::Encrypt);
+            }
+        }
     });
 }

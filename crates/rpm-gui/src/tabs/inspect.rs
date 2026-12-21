@@ -7,7 +7,7 @@ use std::sync::{mpsc, Arc};
 use eframe::egui;
 use rpm_core::FileManifestEntry;
 use rpm_storage::config::AppLanguage;
-use rpm_storage::DEFAULT_PREVIEW_MAX_BYTES;
+use rpm_storage::{ReportFormat, DEFAULT_PREVIEW_MAX_BYTES};
 use zeroize::{Zeroize, Zeroizing};
 
 use crate::explorer::{
@@ -225,6 +225,39 @@ fn folder_input(
     }
 }
 
+fn report_export_bar(
+    ui: &mut egui::Ui,
+    state: &AppState,
+    name: &str,
+) -> Option<(PathBuf, ReportFormat)> {
+    let s = state.strings();
+    ui.weak(s.report_hint);
+    ui.horizontal_wrapped(|ui| {
+        for format in [ReportFormat::Json, ReportFormat::Csv, ReportFormat::Html] {
+            let ext = format.extension();
+            let label = ext.to_ascii_uppercase();
+            let button = egui::Button::new(format!("{} {label}", s.export_report));
+            if ui.add_enabled(!state.busy, button).clicked() {
+                return rfd::FileDialog::new()
+                    .add_filter(&label, &[ext])
+                    .set_file_name(format!("{name}.{ext}"))
+                    .save_file()
+                    .map(|path| (path, format));
+            }
+        }
+        None
+    })
+    .inner
+}
+
+fn report_status(state: &mut AppState, result: Result<(), rpm_storage::StorageError>) {
+    let s = state.strings();
+    match result {
+        Ok(()) => state.set_status(s.report_saved, false),
+        Err(e) => state.set_status(format!("{}: {e}", s.report_failed), true),
+    }
+}
+
 fn audit_card(
     ui: &mut egui::Ui,
     ctx: &egui::Context,
@@ -312,6 +345,15 @@ fn audit_card(
             }
             if let Some(report) = &state.audit.report {
                 audit_results(ui, report, state.config.language);
+                if let Some((path, format)) = report_export_bar(ui, state, "audit") {
+                    let result = rpm_storage::write_audit_report(
+                        &path,
+                        report,
+                        format,
+                        state.config.language,
+                    );
+                    report_status(state, result);
+                }
             }
         });
     });
@@ -1170,6 +1212,7 @@ pub fn ui(
                         })
                     };
 
+                    state.diff.clear();
                     let (scope, job_cancel) =
                         state.begin_busy_job(s.status_comparing_vaults, cancel);
                     worker::spawn_vault_diff_scoped_with_options(
@@ -1189,6 +1232,22 @@ pub fn ui(
         }
 
         ui.add_space(8.0);
+        if let Some(data) = &state.diff.last_diff {
+            if let Some((path, format)) = report_export_bar(ui, state, "diff") {
+                let context = rpm_storage::DiffExportContext {
+                    label_a: data.label_a.clone(),
+                    label_b: data.label_b.clone(),
+                    ignore_mtime: data.ignore_mtime,
+                    generated_at_utc: std::time::SystemTime::now()
+                        .duration_since(std::time::UNIX_EPOCH)
+                        .ok()
+                        .map(|t| rpm_storage::packager::format_unix_rfc3339(t.as_secs())),
+                    language: state.config.language,
+                };
+                let result = rpm_storage::write_diff_report(&path, &data.diff, &context, format);
+                report_status(state, result);
+            }
+        }
         egui::ScrollArea::vertical()
             .id_salt("inspect_diff_results")
             .auto_shrink([false, true])

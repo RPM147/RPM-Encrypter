@@ -287,7 +287,7 @@ impl BuiltinEncryptPreset {
     }
 }
 
-pub const ARGON_ITERATIONS_RANGE: RangeInclusive<u32> = 2..=10;
+pub const ARGON_ITERATIONS_RANGE: RangeInclusive<u32> = 2..=12;
 pub const ARGON_PARALLELISM_RANGE: RangeInclusive<u32> = 1..=16;
 
 /// Pre-allocated capacity for password buffers to minimize heap reallocations
@@ -444,7 +444,11 @@ pub enum WorkerUpdate {
         ok: bool,
     },
     AuditDone(rpm_storage::AuditReport),
+    KdfBenchmarkDone {
+        result: Result<rpm_core::KdfBenchmarkResult, String>,
+    },
     DiffDone {
+        export: DiffExportData,
         text: String,
         status: String,
     },
@@ -1099,7 +1103,36 @@ pub enum DiffTargetKind {
     LocalFolder,
 }
 
+#[derive(Debug, Default)]
+pub struct DiffExportData {
+    pub diff: rpm_core::VaultDiff,
+    pub label_a: String,
+    pub label_b: String,
+    pub ignore_mtime: bool,
+}
+
+impl Drop for DiffExportData {
+    fn drop(&mut self) {
+        self.label_a.zeroize();
+        self.label_b.zeroize();
+        let d = &mut self.diff;
+        for e in d
+            .added
+            .iter_mut()
+            .chain(&mut d.removed)
+            .chain(&mut d.unchanged)
+        {
+            e.path.zeroize();
+        }
+        for e in &mut d.changed {
+            e.before.path.zeroize();
+            e.after.path.zeroize();
+        }
+    }
+}
+
 pub struct DiffFields {
+    pub last_diff: Option<DiffExportData>,
     pub target_b_kind: DiffTargetKind,
     pub folder_b: String,
     pub ignore_mtime: bool,
@@ -1119,6 +1152,11 @@ pub struct DiffFields {
 }
 
 impl DiffFields {
+    pub fn clear(&mut self) {
+        self.last_diff = None;
+        self.results.zeroize();
+    }
+
     pub fn set_target_b_kind(&mut self, kind: DiffTargetKind) {
         if kind == DiffTargetKind::LocalFolder {
             scrub_secret_string(&mut self.password_b);
@@ -1134,7 +1172,7 @@ impl DiffFields {
 impl Drop for DiffFields {
     fn drop(&mut self) {
         self.folder_b.zeroize();
-        self.results.zeroize();
+        self.clear();
         self.password_a.zeroize();
         self.recovery_phrase_a.zeroize();
         self.password_b.zeroize();
@@ -1163,7 +1201,35 @@ impl Drop for RekeyFields {
     }
 }
 
+#[derive(Copy, Clone, Debug, Default, PartialEq, Eq)]
+pub enum PasswordGenMode {
+    #[default]
+    Random,
+    Diceware,
+}
+
+pub struct KdfBenchmarkFields {
+    pub target_ms: u64,
+    pub running: bool,
+    pub result: Option<rpm_core::KdfBenchmarkResult>,
+}
+
+impl Default for KdfBenchmarkFields {
+    fn default() -> Self {
+        Self {
+            target_ms: rpm_core::DEFAULT_KDF_BENCHMARK_TARGET_MS,
+            running: false,
+            result: None,
+        }
+    }
+}
+
 pub struct PasswordGenFields {
+    pub mode: PasswordGenMode,
+    pub diceware_words: usize,
+    pub diceware_separator: String,
+    pub keyfile_size_bytes: usize,
+    pub last_keyfile_path: Option<PathBuf>,
     pub length: usize,
     pub include_uppercase: bool,
     pub include_lowercase: bool,
@@ -1177,6 +1243,11 @@ pub struct PasswordGenFields {
 impl Default for PasswordGenFields {
     fn default() -> Self {
         Self {
+            mode: PasswordGenMode::default(),
+            diceware_words: rpm_core::DEFAULT_DICEWARE_WORDS,
+            diceware_separator: "-".into(),
+            keyfile_size_bytes: rpm_storage::DEFAULT_KEYFILE_BYTES,
+            last_keyfile_path: None,
             length: 24,
             include_uppercase: true,
             include_lowercase: true,
@@ -1190,6 +1261,12 @@ impl Default for PasswordGenFields {
 }
 
 impl PasswordGenFields {
+    pub fn clear_keyfile_path(&mut self) {
+        if let Some(path) = self.last_keyfile_path.take() {
+            path.into_os_string().into_encoded_bytes().zeroize();
+        }
+    }
+
     pub fn enabled_class_count(&self) -> usize {
         usize::from(self.include_uppercase)
             + usize::from(self.include_lowercase)
@@ -1225,6 +1302,7 @@ impl PasswordGenFields {
 
 impl Drop for PasswordGenFields {
     fn drop(&mut self) {
+        self.clear_keyfile_path();
         self.generated.zeroize();
     }
 }
@@ -1291,6 +1369,7 @@ pub struct AppState {
     pub shamir: ShamirToolFields,
     pub split_join: SplitJoinFields,
     pub rekey: RekeyFields,
+    pub kdf_benchmark: KdfBenchmarkFields,
     pub pwgen: PasswordGenFields,
 }
 
@@ -1420,6 +1499,7 @@ impl AppState {
             inspect: InspectFields::new(s),
             audit: AuditFields::default(),
             diff: DiffFields {
+                last_diff: None,
                 target_b_kind: DiffTargetKind::Vault,
                 folder_b: String::new(),
                 ignore_mtime: false,
@@ -1451,6 +1531,7 @@ impl AppState {
                 allow_weak_new_password: false,
                 new_pw_strength_cache: PasswordStrengthCache::default(),
             },
+            kdf_benchmark: KdfBenchmarkFields::default(),
             pwgen: PasswordGenFields::default(),
         }
     }
@@ -1566,6 +1647,7 @@ impl AppState {
     }
 
     pub fn finish_active_job(&mut self) {
+        self.kdf_benchmark.running = false;
         self.busy = false;
         self.transfer = None;
         self.active_job_id = 0;
@@ -1731,6 +1813,8 @@ impl AppState {
             || self.audit.report.is_some()
             || self.audit.status.is_some()
             || !self.diff.folder_b.is_empty()
+            || self.diff.last_diff.is_some()
+            || self.pwgen.last_keyfile_path.is_some()
             || diff_non_default
             || !self.rekey.current_password.is_empty()
             || !self.rekey.new_password.is_empty()
@@ -1749,7 +1833,9 @@ impl AppState {
     pub fn clear_sensitive_session(&mut self, reason: SessionClearReason) {
         self.audit = AuditFields::default();
         self.diff.folder_b.zeroize();
-        self.diff.results.zeroize();
+        self.diff.clear();
+        self.kdf_benchmark = KdfBenchmarkFields::default();
+        self.pwgen.clear_keyfile_path();
         self.shamir = ShamirToolFields::default();
         if let Some(active_cancel) = self.active_job_cancel.take() {
             active_cancel.store(true, Ordering::Relaxed);
@@ -2313,6 +2399,20 @@ impl AppState {
     }
 
     pub fn generate_password(&mut self) {
+        if self.pwgen.mode == PasswordGenMode::Diceware {
+            self.pwgen.generated.zeroize();
+            match rpm_core::generate_diceware_passphrase(
+                self.pwgen.diceware_words,
+                &self.pwgen.diceware_separator,
+            ) {
+                Ok(mut phrase) => {
+                    self.pwgen.generated = std::mem::take(&mut *phrase);
+                    self.set_status(self.strings().status_pw_generated, false);
+                }
+                Err(err) => self.set_status(err.to_string(), true),
+            }
+            return;
+        }
         let alphabet = self.pwgen.build_alphabet();
         if alphabet.is_empty() {
             self.pwgen.generated.zeroize();

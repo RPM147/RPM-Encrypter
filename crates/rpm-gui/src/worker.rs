@@ -61,6 +61,26 @@ fn send_scoped(
     ctx.request_repaint();
 }
 
+pub(crate) fn spawn_kdf_benchmark_scoped(
+    target_ms: u64,
+    tx: mpsc::Sender<WorkerUpdate>,
+    ctx: egui::Context,
+    scope: WorkerScope,
+    cancel: Arc<AtomicBool>,
+    lang: AppLanguage,
+) {
+    spawn_guarded_worker(tx.clone(), ctx.clone(), Some(scope), lang, move || {
+        let result =
+            rpm_core::autotune_kdf_params(target_ms, Some(&cancel)).map_err(|e| e.to_string());
+        send_scoped(
+            &tx,
+            &ctx,
+            Some(scope),
+            WorkerUpdate::KdfBenchmarkDone { result },
+        );
+    });
+}
+
 fn panic_payload_message(payload: &(dyn std::any::Any + Send)) -> String {
     if let Some(s) = payload.downcast_ref::<&str>() {
         (*s).to_string()
@@ -2787,6 +2807,13 @@ pub(crate) fn spawn_vault_diff_scoped_with_options(
 
         match diff_metadata_with_options(&a, &b, DiffOptions { ignore_mtime }) {
             Ok(diff) => {
+                let export = crate::state::DiffExportData {
+                    diff,
+                    label_a: vault_a.path.to_string_lossy().into_owned(),
+                    label_b: target_b.path().to_string_lossy().into_owned(),
+                    ignore_mtime,
+                };
+                let diff = &export.diff;
                 if cancel.load(Ordering::Relaxed) {
                     send_scoped(
                         &tx,
@@ -2796,7 +2823,7 @@ pub(crate) fn spawn_vault_diff_scoped_with_options(
                     );
                     return;
                 }
-                let mut text = format_diff_with_options(&diff, lang, ignore_mtime);
+                let mut text = format_diff_with_options(diff, lang, ignore_mtime);
                 if skipped > 0 {
                     text.push_str(&format!(
                         "\n{}: {skipped}",
@@ -2819,7 +2846,16 @@ pub(crate) fn spawn_vault_diff_scoped_with_options(
                         diff.unchanged.len()
                     ),
                 };
-                send_scoped(&tx, &ctx, scope, WorkerUpdate::DiffDone { text, status });
+                send_scoped(
+                    &tx,
+                    &ctx,
+                    scope,
+                    WorkerUpdate::DiffDone {
+                        text,
+                        status,
+                        export,
+                    },
+                );
             }
             Err(e) => send_scoped(&tx, &ctx, scope, WorkerUpdate::Error(e.to_string())),
         }

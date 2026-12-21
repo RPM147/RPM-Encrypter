@@ -1,13 +1,15 @@
 //! Settings & Windows Shell Integration tab UI.
 
+use std::sync::{atomic::AtomicBool, mpsc, Arc};
+
 use eframe::egui;
 use rpm_storage::config::{AppLanguage, ThemeMode};
 use rpm_storage::shell_integration;
 
 use crate::i18n::Strings;
 use crate::state::{
-    AppState, ARGON_ITERATIONS_RANGE, ARGON_PARALLELISM_RANGE, IDLE_CLEAR_PRESET_MINUTES,
-    PIPELINE_THREADS_PRESETS, UI_SCALE_PRESETS,
+    AppState, WorkerUpdate, ARGON_ITERATIONS_RANGE, ARGON_PARALLELISM_RANGE,
+    IDLE_CLEAR_PRESET_MINUTES, PIPELINE_THREADS_PRESETS, UI_SCALE_PRESETS,
 };
 use crate::theme;
 
@@ -46,6 +48,15 @@ fn idle_clear_label(minutes: u16, s: &'static Strings, lang: AppLanguage) -> Str
 }
 
 pub fn ui(ui: &mut egui::Ui, ctx: &egui::Context, state: &mut AppState) {
+    ui_with_worker(ui, ctx, state, None);
+}
+
+pub(crate) fn ui_with_worker(
+    ui: &mut egui::Ui,
+    ctx: &egui::Context,
+    state: &mut AppState,
+    worker: Option<(&mpsc::Sender<WorkerUpdate>, &Arc<AtomicBool>)>,
+) {
     let s = state.strings();
     theme::page_header(ui, s.set_heading, None);
 
@@ -169,12 +180,14 @@ pub fn ui(ui: &mut egui::Ui, ctx: &egui::Context, state: &mut AppState) {
             let resp = egui::ComboBox::from_id_salt("argon_mem")
                 .selected_text(format!("{} MiB", argon_mem / 1024))
                 .show_ui(ui, |ui| {
-                    for (kib, label) in [
-                        (19_456, s.argon_19),
-                        (65_536, s.argon_64),
-                        (131_072, s.argon_128),
-                        (262_144, s.argon_256),
-                    ] {
+                    for kib in rpm_core::KDF_MEMORY_STEPS_KIB {
+                        let label = match kib {
+                            19_456 => s.argon_19,
+                            65_536 => s.argon_64,
+                            131_072 => s.argon_128,
+                            262_144 => s.argon_256,
+                            _ => &format!("{} MiB", kib / 1024),
+                        };
                         ui.selectable_value(&mut argon_mem, kib, label);
                     }
                 })
@@ -238,6 +251,65 @@ pub fn ui(ui: &mut egui::Ui, ctx: &egui::Context, state: &mut AppState) {
             );
         }
         ui.add_space(4.0);
+        ui.separator();
+        ui.strong(s.kdf_calibrate);
+        ui.horizontal_wrapped(|ui| {
+            ui.add_enabled_ui(!state.busy, |ui| {
+                for (ms, label) in [(500, "0.5 s"), (1000, "1.0 s"), (2000, "2.0 s")] {
+                    if ui
+                        .selectable_value(&mut state.kdf_benchmark.target_ms, ms, label)
+                        .changed()
+                    {
+                        state.kdf_benchmark.result = None;
+                    }
+                }
+            });
+            if ui
+                .add_enabled(
+                    !state.busy && worker.is_some(),
+                    egui::Button::new(s.kdf_benchmark),
+                )
+                .clicked()
+            {
+                if let Some((tx, cancel)) = worker {
+                    let (scope, job_cancel) = state.begin_busy_job(s.kdf_running, cancel);
+                    state.kdf_benchmark.running = true;
+                    state.kdf_benchmark.result = None;
+                    crate::worker::spawn_kdf_benchmark_scoped(
+                        state.kdf_benchmark.target_ms,
+                        tx.clone(),
+                        ctx.clone(),
+                        scope,
+                        job_cancel,
+                        state.config.language,
+                    );
+                }
+            }
+            if state.kdf_benchmark.running {
+                ui.spinner();
+            }
+        });
+        if let Some(result) = state.kdf_benchmark.result {
+            ui.horizontal_wrapped(|ui| {
+                let p = result.recommended;
+                ui.label(format!(
+                    "{} MiB / {} / {} ({} ms)",
+                    p.memory_kib / 1024,
+                    p.iterations,
+                    p.parallelism,
+                    result.measured_ms
+                ));
+                if ui
+                    .add_enabled(!state.busy, egui::Button::new(s.kdf_apply))
+                    .clicked()
+                {
+                    match state.set_argon_params(p.memory_kib, p.iterations, p.parallelism) {
+                        Ok(_) => state.set_status(s.kdf_applied, false),
+                        Err(e) => state.set_status(format!("{}: {e}", s.err_invalid_kdf), true),
+                    }
+                }
+            });
+        }
         ui.weak(s.set_argon_scope_note);
         ui.weak(s.pipeline_threads_note);
         ui.weak(s.wipe_warning_note);

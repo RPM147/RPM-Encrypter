@@ -296,12 +296,36 @@ pub enum Commands {
         #[arg(long)]
         force: bool,
     },
-    /// Generate a cryptographically random password and report zxcvbn strength.
+    /// Measure Argon2id on this device and recommend standard vault settings.
+    BenchKdf {
+        #[arg(long, default_value_t = rpm_core::DEFAULT_KDF_BENCHMARK_TARGET_MS)]
+        target_ms: u64,
+        #[arg(long)]
+        json: bool,
+    },
+    /// Generate a random binary keyfile. Keep a secure backup.
+    Keyfile {
+        #[arg(short, long)]
+        output: PathBuf,
+        #[arg(long, default_value_t = rpm_storage::DEFAULT_KEYFILE_BYTES)]
+        bytes: usize,
+        /// Replace an existing file. Losing the original keyfile can lock you out.
+        #[arg(long)]
+        force: bool,
+    },
+    /// Generate a random password or a Diceware passphrase.
     Password {
-        #[arg(long, default_value_t = 24)]
-        length: usize,
+        /// Random password length (default 24).
+        #[arg(long)]
+        length: Option<usize>,
         #[arg(long)]
         no_symbols: bool,
+        #[arg(long, conflicts_with_all = ["length", "no_symbols"])]
+        diceware: bool,
+        #[arg(long, default_value_t = rpm_core::DEFAULT_DICEWARE_WORDS, requires = "diceware")]
+        words: usize,
+        #[arg(long, default_value = "-", requires = "diceware")]
+        separator: String,
     },
     /// Manage Windows Explorer right-click menu and .vault association (HKCU).
     ShellIntegration {
@@ -2072,8 +2096,67 @@ where
             }
         }
 
-        Commands::Password { length, no_symbols } => {
-            let pw = generate_random_password(length, !no_symbols);
+        Commands::BenchKdf { target_ms, json } => {
+            let result = match rpm_core::autotune_kdf_params(target_ms, None) {
+                Ok(value) => value,
+                Err(err) => {
+                    let _ = writeln!(stderr, "KDF benchmark failed: {err}");
+                    return 1;
+                }
+            };
+            let p = result.recommended;
+            let output = if json {
+                serde_json::to_string_pretty(&result).expect("numeric KDF result")
+            } else {
+                format!(
+                    "Recommended Argon2id: {} MiB / {} iterations / {} lanes\n\
+                     Measured: {} ms (target {} ms)\n\
+                     Stealth always uses fixed 64 MiB / 3 iterations / 4 lanes.",
+                    p.memory_kib / 1024,
+                    p.iterations,
+                    p.parallelism,
+                    result.measured_ms,
+                    result.target_ms
+                )
+            };
+            i32::from(writeln!(stdout, "{output}").is_err())
+        }
+        Commands::Keyfile {
+            output,
+            bytes,
+            force,
+        } => match rpm_storage::generate_keyfile(&output, bytes, force) {
+            Ok(file) => {
+                let _ = writeln!(
+                    stdout,
+                    "Keyfile saved: {} ({} bytes)",
+                    file.path.display(),
+                    file.bytes_written
+                );
+                0
+            }
+            Err(err) => {
+                let _ = writeln!(stderr, "Keyfile error: {err}");
+                exit_code_for_storage_error(&err)
+            }
+        },
+        Commands::Password {
+            length,
+            no_symbols,
+            diceware,
+            words,
+            separator,
+        } => {
+            if diceware {
+                return match rpm_core::generate_diceware_passphrase(words, &separator) {
+                    Ok(phrase) => i32::from(writeln!(stdout, "{}", phrase.as_str()).is_err()),
+                    Err(err) => {
+                        let _ = writeln!(stderr, "Diceware error: {err}");
+                        1
+                    }
+                };
+            }
+            let pw = generate_random_password(length.unwrap_or(24), !no_symbols);
             let est = zxcvbn::zxcvbn(pw.as_str(), &[]);
             let _ = writeln!(stdout, "{}", pw.as_str());
             let _ = writeln!(stdout, "Strength score: {}/4", u8::from(est.score()));

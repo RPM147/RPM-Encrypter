@@ -134,8 +134,22 @@ Examples below assume a terminal opened in the extracted release folder with `./
 # Decrypt with the 24-word recovery phrase (outer compartment only)
 ./rpm-encrypter-cli decrypt ./Docs.vault --recovery
 
-# Extract only specific file(s) or folder(s) (--only is repeatable)
-./rpm-encrypter-cli decrypt ./Docs.vault --only Docs/notes.txt
+# Extract only specific file(s), folder(s), or glob patterns (--only is repeatable)
+./rpm-encrypter-cli decrypt ./Docs.vault --only Docs/notes.txt --only "*.pdf"
+
+# Stream one verified file directly to stdout in RAM (zero plaintext on disk, default 16 MiB cap)
+./rpm-encrypter-cli cat ./Docs.vault Docs/notes.txt
+
+# Encrypt excluding dev/OS junk and custom globs (respects .rpmignore unless --no-rpmignore)
+./rpm-encrypter-cli encrypt ./Project --exclude-dev-junk --exclude "*.log"
+
+# Update a non-padded vault in place with zero plaintext on disk (add, replace, remove globs)
+./rpm-encrypter-cli update ./Docs.vault --add ./2026-receipt.pdf --remove "old/*.tmp" --threads 4
+
+# Calibrate Argon2id KDF parameters for this machine, generate a CSPRNG keyfile, or a Diceware passphrase
+./rpm-encrypter-cli bench-kdf --target-ms 1000
+./rpm-encrypter-cli keyfile -o ./my.key --bytes 4096
+./rpm-encrypter-cli password --diceware --words 6
 
 # Passwordless structural integrity + SHA-256 verification (supports --threads for RS vaults)
 ./rpm-encrypter-cli inspect ./Docs.vault --integrity-only --threads 4
@@ -152,11 +166,11 @@ For `encrypt`, `decrypt`, `inspect`, `repair`, and `diff`, `--threads <0..=64>` 
 
 ## Generating WinGet manifests (Windows)
 
-Place the Windows ZIP package and `SHA256SUMS.txt` into `dist/`, then run from the repository root in PowerShell to emit manifests under `dist/winget/RPM147.RPMEncrypter/4.9.0/`:
+Place the Windows ZIP package and `SHA256SUMS.txt` into `dist/`, then run from the repository root in PowerShell to emit manifests under `dist/winget/RPM147.RPMEncrypter/4.10.0/`:
 
 ```powershell
-.\packaging\winget\generate-manifests.ps1 -Version 4.9.0
-winget validate --manifest .\dist\winget\RPM147.RPMEncrypter\4.9.0
+.\packaging\winget\generate-manifests.ps1 -Version 4.10.0
+winget validate --manifest .\dist\winget\RPM147.RPMEncrypter\4.10.0
 ```
 
 See [WinGet packaging guide](../packaging/winget/README.md) for submission details.

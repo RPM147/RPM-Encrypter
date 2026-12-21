@@ -16,7 +16,10 @@ Everything runs locally with zero telemetry, cloud accounts, or network dependen
 - **Zero Plaintext Temp Files:** Packing and unpacking stream over a bounded in-memory pipe directly into/out of the Chunked AEAD stream — no intermediate plaintext `.zip`/`.tar` file is created on disk.
 - **Deterministic Memory Scrubbing:** Passwords, keyfile hashes, DEKs, and chunk buffers are zeroized on drop (`zeroize`) and pinned best-effort against swapping (`VirtualLock` on Windows, `mlock` on Unix).
 - **Optional Keyfile Two-Factor Unlock:** Bind a vault to any non-empty keyfile (streamed through SHA-256 and mixed via HKDF with the Argon2id key).
-- **24-Word BIP-39 Recovery Phrases, Shamir `M-of-N` Shares & Offline Printable Cards (with SVG QR):** Emergency recovery key slot stored separately from the password slot, with a self-contained, zero-JavaScript, CSP-locked printable HTML recovery sheet (`--recovery-sheet` / `recovery-sheet`) and optional pure-Rust **Shamir's Secret Sharing (`M-of-N`)** recovery shares (`recovery-shares split` / `combine`, `encrypt --recovery-shares 2/3`, or GUI Encrypt modal / **Inspect → Shamir Recovery Shares**) emitting individual offline printable HTML share cards with embedded pure-Rust `<svg>` QR codes. Paste `M` shares directly into **Decrypt**, **Inspect**, or **Diff** to unlock without reconstructing the 24-word phrase on disk.
+- **24-Word BIP-39 Recovery Phrases, Shamir `M-of-N` Shares & Offline Printable Cards (with SVG QR):** Emergency recovery key slot stored separately from the password slot, with a self-contained, zero-JavaScript, CSP-locked printable HTML recovery sheet (`--recovery-sheet` / `recovery-sheet`) embedding an offline pure-Rust `<svg>` QR code (single-page A4 & US Letter print layout) and optional pure-Rust **Shamir's Secret Sharing (`M-of-N`)** recovery shares (`recovery-shares split` / `combine`, `encrypt --recovery-shares 2/3`, or GUI Encrypt modal / **Inspect → Shamir Recovery Shares**) emitting individual offline printable HTML share cards with embedded `<svg>` QR codes. Paste `M` shares directly into **Decrypt**, **Inspect**, **Update**, or **Diff** to unlock without reconstructing the 24-word phrase on disk.
+- **Zero-Plaintext Streaming Vault Update (`update`):** Add, replace, or remove files, folders, and globs inside existing non-padded vaults via a bounded two-pipe streaming repack engine (`rpm-encrypter-cli update` or GUI **Inspect → Update Vault** + Vault Explorer shortcut) without writing plaintext to disk, minting a fresh DEK and `vault_id` with crash-safe atomic/split-journal replacement and verified recovery rotation or `--keep-recovery`.
+- **`.rpmignore` / Glob Exclude Filters, `--only` Globs & Verified RAM `cat`:** Filter build/OS junk (`target/`, `node_modules/`, `.git/`, `.DS_Store`, etc.) via `.rpmignore`, `--exclude`, `--exclude-dev-junk`, or GUI **Encrypt** profiles & preflight estimator (also supported in local-folder `diff`), extract by glob patterns (`decrypt --only "*.pdf"`), and stream a single authenticated file directly to `stdout` in RAM with `rpm-encrypter-cli cat` (verifying the final AEAD chunk and EOF before releasing any bytes).
+- **Device KDF Auto-Tune, Keyfile/Diceware Generators & Audit/Diff Report Export:** Calibrate Argon2id parameters to your CPU (`bench-kdf` / GUI **Settings**), generate CSPRNG keyfiles (`keyfile`, `0o600`/owner-only DACL) and BIP-39 Diceware passphrases (`password --diceware` / GUI **Password Gen**), and export GUI **Audit** and **Diff** results to JSON, formula-safe CSV, or offline CSP-locked HTML.
 - **O(1) Re-Key:** Rotate passwords and/or keyfiles by re-wrapping only the 32-byte DEK envelope without decrypting gigabytes of payload chunks.
 - **Native Desktop GUI + OS Drag-and-Drop (`rpm-encrypter`):** Built with `eframe`/`egui` and `rfd`, featuring a bilingual Turkish/English UI (`TR`/`EN`), external file/folder drag-and-drop, and an opt-in 30-second auto-clearing clipboard timer for copied secrets.
 - **Operational Safety, Presets & Batch Workflow (GUI):** Includes clipboard-safe idle auto-lock & manual session clear (`Ctrl+L`, leaving the OS clipboard untouched), built-in and custom non-secret **Encryption Profiles**, a pre-flight source size / RS parity / container fit estimator, post-op **Show in Folder** / **Verify Now** quick actions, and a zeroizing sequential **Batch Job Queue**.
@@ -71,12 +74,18 @@ cargo run -p rpm-cli -- split ./folder.vault --part-mb 100
 cargo run -p rpm-cli -- join ./folder.vault.001 -o ./folder.joined.vault
 cargo run -p rpm-cli -- repair ./folder.vault --threads 4
 cargo run -p rpm-cli -- audit ./cold-storage --auto-repair --threads 4
+cargo run -p rpm-cli -- encrypt ./folder --exclude-dev-junk --exclude "*.log"
+cargo run -p rpm-cli -- update ./folder.vault --add ./new.pdf --remove "*.tmp" --threads 4
+cargo run -p rpm-cli -- cat ./folder.vault folder/notes.txt
 cargo run -p rpm-cli -- decrypt ./folder.vault --keyfile ./my.key -o ./restored --threads 4
 cargo run -p rpm-cli -- inspect ./folder.vault --integrity-only --json --threads 4
 cargo run -p rpm-cli -- diff ./vault-a.vault ./vault-b.vault --threads 4
-cargo run -p rpm-cli -- diff ./vault-a.vault ./local-folder --ignore-mtime
+cargo run -p rpm-cli -- diff ./vault-a.vault ./local-folder --ignore-mtime --exclude-dev-junk
 cargo run -p rpm-cli -- rekey ./folder.vault --keyfile ./my.key
+cargo run -p rpm-cli -- bench-kdf --target-ms 1000
+cargo run -p rpm-cli -- keyfile -o ./my.key --bytes 4096
 cargo run -p rpm-cli -- password --length 24
+cargo run -p rpm-cli -- password --diceware --words 6
 cargo run -p rpm-cli -- shell-integration install   # Windows HKCU only
 ```
 

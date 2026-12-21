@@ -137,8 +137,22 @@ Bu işlem yalnızca standart (dolgusuz) kasalarda kasa anahtarını yeni parolay
 # Kurtarma cümlesiyle aç (yalnızca dış bölme için geçerlidir)
 ./rpm-encrypter-cli decrypt ./Belgeler.vault --recovery
 
-# Yalnızca tek dosya veya alt klasör seçerek aç (--only tekrarlanabilir)
-./rpm-encrypter-cli decrypt ./Belgeler.vault --only Belgeler/notlar.txt
+# Yalnızca tek dosya, alt klasör veya glob deseni seçerek aç (--only tekrarlanabilir)
+./rpm-encrypter-cli decrypt ./Belgeler.vault --only Belgeler/notlar.txt --only "*.pdf"
+
+# Doğrulanmış tek bir dosyayı diske yazmadan RAM üzerinden stdout'a akıt (varsayılan 16 MiB sınırı)
+./rpm-encrypter-cli cat ./Belgeler.vault Belgeler/notlar.txt
+
+# Geliştirici/sistem çöplerini ve özel globları dışlayarak şifrele (.rpmignore otomatik uygulanır; kapatmak için --no-rpmignore)
+./rpm-encrypter-cli encrypt ./Proje --exclude-dev-junk --exclude "*.log"
+
+# Dolgusuz kasayı diske düz metin yazmadan yerinde güncelle (dosya ekle, değiştir, glob ile kaldır)
+./rpm-encrypter-cli update ./Belgeler.vault --add ./2026-fatura.pdf --remove "eski/*.tmp" --threads 4
+
+# Bu bilgisayar için Argon2id KDF kalibrasyonu yap, kriptografik keyfile veya Diceware parolası üret
+./rpm-encrypter-cli bench-kdf --target-ms 1000
+./rpm-encrypter-cli keyfile -o ./anahtar.key --bytes 4096
+./rpm-encrypter-cli password --diceware --words 6
 
 # Parola istemeden yapısal bütünlük + SHA-256 kontrolü (RS kasalarda --threads desteklenir)
 ./rpm-encrypter-cli inspect ./Belgeler.vault --integrity-only --threads 4
@@ -155,11 +169,11 @@ Bu işlem yalnızca standart (dolgusuz) kasalarda kasa anahtarını yeni parolay
 
 ## Windows için WinGet manifesti oluşturma
 
-Windows ZIP paketini ve `SHA256SUMS.txt` dosyasını `dist/` klasörüne koyun. Proje kökünde PowerShell ile aşağıdaki komutları çalıştırın. Betik, manifestleri `dist/winget/RPM147.RPMEncrypter/4.9.0/` klasörüne yazar.
+Windows ZIP paketini ve `SHA256SUMS.txt` dosyasını `dist/` klasörüne koyun. Proje kökünde PowerShell ile aşağıdaki komutları çalıştırın. Betik, manifestleri `dist/winget/RPM147.RPMEncrypter/4.10.0/` klasörüne yazar.
 
 ```powershell
-.\packaging\winget\generate-manifests.ps1 -Version 4.9.0
-winget validate --manifest .\dist\winget\RPM147.RPMEncrypter\4.9.0
+.\packaging\winget\generate-manifests.ps1 -Version 4.10.0
+winget validate --manifest .\dist\winget\RPM147.RPMEncrypter\4.10.0
 ```
 
 WinGet’e gönderim adımları için paketleme belgesine bakın. [WinGet paketleme belgesi](../packaging/winget/README.tr.md)

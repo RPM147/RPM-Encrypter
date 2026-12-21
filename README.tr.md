@@ -16,7 +16,10 @@ Her şey tamamen yerel çalışır; sıfır telemetri, bulut hesabı veya ağ ba
 - **Sıfır Geçici Düz Metin Dosyası:** Paketleme ve açma işlemleri diske ara `.zip`/`.tar` dosyası yazmadan bellekteki sınırlı boru (pipe) üzerinden doğrudan Parçalı AEAD akışına bağlanır.
 - **Kesin Bellek Sıfırlama:** Parolalar, keyfile özetleri, DEK’ler ve parça tamponları bellekten düşerken sıfırlanır (`zeroize`) ve mümkün olan en iyi çabayla takas dosyasına karşı kilitlenir (Windows’ta `VirtualLock`, Unix’te `mlock`).
 - **İsteğe Bağlı Anahtar Dosyası (Keyfile) İki Faktörlü Açılış:** Kasanızı boş olmayan herhangi bir anahtar dosyasına (SHA-256 özeti alınıp Argon2id anahtarıyla HKDF üzerinden karıştırılarak) bağlayın.
-- **24 Kelimelik BIP-39 Kurtarma Cümleleri, Shamir `M-of-N` Payları ve Çevrimdışı Yazdırılabilir Kartlar (SVG QR'lı):** Parola slotundan ayrı saklanan acil durum kurtarma anahtarı slotu; gizli kasa bilgisi sızdırmayan, sıfır JavaScript’li, CSP kilitli çevrimdışı yazdırılabilir HTML kurtarma kartı (`--recovery-sheet` / `recovery-sheet`) ve saf Rust **Shamir's Secret Sharing (`M-of-N`)** payları (`recovery-shares split` / `combine`, `encrypt --recovery-shares 2/3` veya GUI Şifrele penceresi / **İncele → Shamir Kurtarma Payları**) ile her pay için gömülü saf Rust `<svg>` QR kodlu ayrı HTML kartları sunar. **Çöz**, **İncele** veya **Karşılaştır** ekranlarına doğrudan `M` pay yapıştırarak 24 kelimeyi diske yazmadan kasayı açabilirsiniz.
+- **24 Kelimelik BIP-39 Kurtarma Cümleleri, Shamir `M-of-N` Payları ve Çevrimdışı Yazdırılabilir Kartlar (SVG QR'lı):** Parola slotundan ayrı saklanan acil durum kurtarma anahtarı slotu; gömülü saf Rust `<svg>` QR kodlu (A4 ve US Letter tek sayfa uyumlu), sıfır JavaScript’li, CSP kilitli çevrimdışı HTML kurtarma kartı (`--recovery-sheet` / `recovery-sheet`) ve saf Rust **Shamir's Secret Sharing (`M-of-N`)** payları (`recovery-shares split` / `combine`, `encrypt --recovery-shares 2/3` veya GUI Şifrele penceresi / **İncele → Shamir Kurtarma Payları**) sunar. **Çöz**, **İncele**, **Güncelle** veya **Karşılaştır** ekranlarına doğrudan `M` pay yapıştırarak 24 kelimeyi diske yazmadan kasayı açabilirsiniz.
+- **Diskte Sıfır Düz Metinle Kasa Güncelleme (`update`):** Sınırlı bellekli iki-borulu yeniden paketleme motoruyla (`rpm-encrypter-cli update` veya GUI **İncele → Kasayı Güncelle** + Kasa Gezgini kısayolu) dolgusuz mevcut kasalara diske tek bayt düz metin yazmadan dosya/klasör ekleyin, değiştirin veya glob ile kaldırın; her güncellemede taze DEK ve `vault_id` üretilir, tekil/parçalı kasalar atomik güncellenir ve kurtarma anahtarı güvenle yenilenir veya `--keep-recovery` ile korunur.
+- **`.rpmignore` / Glob Hariç Tutma, `--only` Globları ve Doğrulanmış RAM `cat`:** `.rpmignore`, `--exclude`, `--exclude-dev-junk` veya GUI **Şifrele** profilleri ve ön-kontrol tahmincisiyle geliştirici/sistem çöplerini (`target/`, `node_modules/`, `.git/`, `.DS_Store` vb.) şifrelemeden ve yerel klasör `diff` işleminden hariç tutun; `decrypt --only "*.pdf"` ile glob tabanlı çıkarma yapın ve `rpm-encrypter-cli cat` ile tek bir doğrulanmış dosyayı diske yazmadan `stdout`’a aktarın (son AEAD bloğu ve EOF doğrulanmadan sıfır bayt çıkar).
+- **Cihaz KDF Kalibrasyonu, Keyfile/Diceware Üreticileri ve Audit/Diff Rapor Dışa Aktarımı:** İşlemcinize özel Argon2id kalibrasyonu yapın (`bench-kdf` / GUI **Ayarlar**), özel izinli (`0o600`/kullanıcıya özel DACL) kriptografik anahtar dosyaları (`keyfile`) ve BIP-39 Diceware parolaları (`password --diceware` / GUI **Parola Üretici**) üretin, GUI **Denetim** ve **Karşılaştırma** sonuçlarını JSON, formül korumalı CSV veya çevrimdışı HTML olarak dışa aktarın.
 - **O(1) Anahtar Değiştirme (Re-Key):** Gigabaytlarca veri parçasını yeniden şifrelemek yerine yalnızca 32 baytlık DEK zarfını yeniden sararak parolaları ve/veya keyfile bağını güncelleyin.
 - **Yerel Masaüstü Arayüzü + Sürükle-Bırak (`rpm-encrypter`):** `eframe`/`egui` ve `rfd` ile geliştirilmiştir; Türkçe/İngilizce arayüz (`TR`/`EN`), harici dosya/klasör sürükle-bırak desteği ve kopyalanan sırlar için isteğe bağlı 30 saniyelik otomatik pano temizleme zamanlayıcısı sunar.
 - **Operasyonel Güvenlik, Profiller ve Toplu Kuyruk (GUI):** Sistem panosuna dokunmayan hareketsizlikte otomatik kilit ve manuel oturum temizleme (`Ctrl+L`), hazır ve özel şifresiz **Şifreleme Profilleri**, ön kontrolde kaynak boyutu / RS parite / konteyner sığma tahmincisi, işlem sonrası **Klasörde Göster** / **Şimdi Doğrula** hızlı aksiyonları ve sıfırlamalı sıralı **Toplu İş Kuyruğu** içerir.
@@ -71,12 +74,18 @@ cargo run -p rpm-cli -- split ./klasor.vault --part-mb 100
 cargo run -p rpm-cli -- join ./klasor.vault.001 -o ./klasor.birlesik.vault
 cargo run -p rpm-cli -- repair ./klasor.vault --threads 4
 cargo run -p rpm-cli -- audit ./soguk-arsiv --auto-repair --threads 4
+cargo run -p rpm-cli -- encrypt ./klasor --exclude-dev-junk --exclude "*.log"
+cargo run -p rpm-cli -- update ./klasor.vault --add ./yeni.pdf --remove "*.tmp" --threads 4
+cargo run -p rpm-cli -- cat ./klasor.vault klasor/notlar.txt
 cargo run -p rpm-cli -- decrypt ./klasor.vault --keyfile ./anahtar.key -o ./cozulen --threads 4
 cargo run -p rpm-cli -- inspect ./klasor.vault --integrity-only --json --threads 4
 cargo run -p rpm-cli -- diff ./kasa-a.vault ./kasa-b.vault --threads 4
-cargo run -p rpm-cli -- diff ./kasa-a.vault ./yerel-klasor --ignore-mtime
+cargo run -p rpm-cli -- diff ./kasa-a.vault ./yerel-klasor --ignore-mtime --exclude-dev-junk
 cargo run -p rpm-cli -- rekey ./klasor.vault --keyfile ./anahtar.key
+cargo run -p rpm-cli -- bench-kdf --target-ms 1000
+cargo run -p rpm-cli -- keyfile -o ./anahtar.key --bytes 4096
 cargo run -p rpm-cli -- password --length 24
+cargo run -p rpm-cli -- password --diceware --words 6
 cargo run -p rpm-cli -- shell-integration install   # Yalnızca Windows HKCU
 ```
 

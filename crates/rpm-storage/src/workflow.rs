@@ -21,11 +21,10 @@ use rpm_core::{
 use zeroize::Zeroizing;
 
 use crate::atomic::{atomic_write, write_vault};
-use crate::error::StorageError;
 use crate::packager::{
-    collect_manifest, create_dir_all_collecting, normalize_archive_selector,
-    pack_sources_with_options, unpack_vault_stream_selected_with_progress,
-    unpack_vault_stream_with_limits_and_progress, OutputExclusion, UnpackLimits,
+    collect_manifest_with_filter, create_dir_all_collecting, pack_sources_filtered,
+    unpack_vault_stream_selected_with_progress, unpack_vault_stream_with_limits_and_progress,
+    OutputExclusion, UnpackLimits,
 };
 use crate::pipe::bounded_pipe;
 use crate::split::{
@@ -34,6 +33,7 @@ use crate::split::{
     SplitVolumeReader,
 };
 use crate::wiper::{long_fs_path, PackedWipePlan, SecureWiper};
+use crate::{error::StorageError, PathFilterConfig};
 
 /// Stream the inspection report without materializing a second, JSON-valued
 /// manifest. Preserve the sorted fields of the historical JSON output.
@@ -305,8 +305,110 @@ fn random_hex_6() -> String {
     hex
 }
 
+/// Storage-only settings shared by ordinary and hidden encryption. An
+/// unsplit write returns a one-element output list.
+pub struct EncryptRunOptions<'a> {
+    pub filter: &'a PathFilterConfig,
+    pub split_part_bytes: Option<u64>,
+    pub threads: usize,
+    pub capture_wipe_plan: bool,
+    #[doc(hidden)]
+    pub allow_custom_stealth_kdf: bool,
+}
+impl EncryptRunOptions<'_> {
+    fn write(
+        &self,
+        out: &Path,
+        stealth: bool,
+        exclusion: Arc<OutputExclusion>,
+        run: &mut dyn FnMut(&mut dyn Write) -> Result<(), StorageError>,
+    ) -> Result<Vec<PathBuf>, StorageError> {
+        if let Some(bytes) = self.split_part_bytes {
+            write_split_vault(out, bytes, stealth, Some(exclusion), |w| run(w))
+        } else {
+            write_vault(out, stealth, Some(&exclusion), |w| run(w))?;
+            Ok(vec![out.to_owned()])
+        }
+    }
+}
+pub type FilteredEncryptOutput = (
+    EncryptSummary,
+    VaultMetadata,
+    Vec<PathBuf>,
+    PackedWipePlan,
+    EncryptVerificationMaterial,
+);
+
+#[allow(clippy::too_many_arguments)]
+pub fn encrypt_sources_v5_with_filter(
+    sources: &[PathBuf],
+    out: &Path,
+    password: &[u8],
+    opts: &EncryptOptions,
+    settings: &EncryptRunOptions<'_>,
+    progress: Arc<dyn Fn(u64, u64) + Send + Sync>,
+    cancel: Arc<AtomicBool>,
+    on_skip: impl FnMut(&str) + Send + 'static,
+) -> Result<FilteredEncryptOutput, StorageError> {
+    let mut outputs = vec![];
+    let (summary, meta, plan, verify) = encrypt_sources_v5_with_sink(
+        settings.filter,
+        sources,
+        settings.split_part_bytes,
+        password,
+        opts,
+        settings.allow_custom_stealth_kdf,
+        settings.threads,
+        settings.capture_wipe_plan,
+        progress,
+        cancel,
+        on_skip,
+        |exclusion, run| {
+            outputs = settings.write(out, opts.stealth, exclusion, run)?;
+            Ok(())
+        },
+    )?;
+    Ok((summary, meta, outputs, plan, verify))
+}
+#[allow(clippy::too_many_arguments)]
+pub fn encrypt_hidden_sources_v5_with_filter(
+    decoy: &[PathBuf],
+    hidden: &[PathBuf],
+    out: &Path,
+    password: &[u8],
+    hidden_password: &[u8],
+    opts: &HiddenEncryptOptions,
+    settings: &EncryptRunOptions<'_>,
+    progress: Arc<dyn Fn(u64, u64) + Send + Sync>,
+    cancel: Arc<AtomicBool>,
+    on_skip: impl FnMut(&str) + Send + 'static,
+) -> Result<HiddenSplitWipeEncryptOutput, StorageError> {
+    let mut outputs = vec![];
+    let (summary, d, h, plan, verify) = encrypt_hidden_sources_v5_with_sink(
+        settings.filter,
+        decoy,
+        hidden,
+        settings.split_part_bytes,
+        password,
+        hidden_password,
+        opts,
+        settings.allow_custom_stealth_kdf,
+        settings.threads,
+        settings.capture_wipe_plan,
+        progress,
+        cancel,
+        on_skip,
+        |exclusion, run| {
+            outputs = settings.write(out, opts.stealth, exclusion, run)?;
+            Ok(())
+        },
+    )?;
+    Ok((summary, d, h, outputs, plan, verify))
+}
+
 #[allow(clippy::too_many_arguments)]
 fn encrypt_sources_v5_with_sink<F>(
+    filter: &PathFilterConfig,
     sources: &[PathBuf],
     split_part_bytes: Option<u64>,
     password: &[u8],
@@ -345,7 +447,10 @@ where
         validate_split_bounds(part_size, opts.container_size_bytes, opts.reed_solomon)?;
     }
 
-    let metadata = Arc::new(collect_manifest(sources, opts.compressed, Some(&cancel))?);
+    let (metadata, snapshot) =
+        collect_manifest_with_filter(sources, opts.compressed, filter, Some(&cancel))?;
+    let metadata = Arc::new(metadata);
+    let metadata_filter = Arc::new(snapshot);
     if let Some(part_size) = split_part_bytes {
         if !opts.compressed {
             let min_inner = metadata
@@ -377,8 +482,10 @@ where
             .take()
             .ok_or_else(|| StorageError::Io(io::Error::other("encrypt sink invoked twice")))?;
         let expected_files = Arc::clone(&metadata);
+        let snapshot = Arc::clone(&metadata_filter);
         let packer_handle = thread::spawn(move || -> Result<PackedWipePlan, StorageError> {
-            pack_sources_with_options(
+            pack_sources_filtered(
+                &snapshot,
                 &sources_owned,
                 writer,
                 compress,
@@ -496,6 +603,7 @@ pub fn encrypt_sources_v5_with_threads(
     on_skip: impl FnMut(&str) + Send + 'static,
 ) -> Result<(EncryptSummary, VaultMetadata), StorageError> {
     let (summary, meta, _, _) = encrypt_sources_v5_with_sink(
+        &PathFilterConfig::none(),
         sources,
         None,
         password,
@@ -552,6 +660,7 @@ pub fn encrypt_sources_v5_with_threads_for_wipe(
     StorageError,
 > {
     encrypt_sources_v5_with_sink(
+        &PathFilterConfig::none(),
         sources,
         None,
         password,
@@ -588,6 +697,7 @@ pub fn encrypt_sources_v5_with_threads_custom_stealth_kdf(
     StorageError,
 > {
     encrypt_sources_v5_with_sink(
+        &PathFilterConfig::none(),
         sources,
         None,
         password,
@@ -643,6 +753,7 @@ pub fn encrypt_sources_v5_split_with_threads(
 ) -> Result<(EncryptSummary, VaultMetadata, Vec<PathBuf>), StorageError> {
     let mut created_parts = Vec::new();
     let (summary, meta, _, _) = encrypt_sources_v5_with_sink(
+        &PathFilterConfig::none(),
         sources,
         Some(part_size_bytes),
         password,
@@ -719,6 +830,7 @@ pub fn encrypt_sources_v5_split_with_threads_for_wipe(
 > {
     let mut created_parts = Vec::new();
     let (summary, meta, wipe_plan, verify) = encrypt_sources_v5_with_sink(
+        &PathFilterConfig::none(),
         sources,
         Some(part_size_bytes),
         password,
@@ -768,6 +880,7 @@ pub fn encrypt_sources_v5_split_with_threads_custom_stealth_kdf(
 > {
     let mut created_parts = Vec::new();
     let (summary, meta, wipe_plan, verify) = encrypt_sources_v5_with_sink(
+        &PathFilterConfig::none(),
         sources,
         Some(part_size_bytes),
         password,
@@ -794,6 +907,7 @@ pub fn encrypt_sources_v5_split_with_threads_custom_stealth_kdf(
 
 #[allow(clippy::too_many_arguments)]
 fn encrypt_hidden_sources_v5_with_sink<F>(
+    filter: &PathFilterConfig,
     decoy_sources: &[PathBuf],
     hidden_sources: &[PathBuf],
     split_part_bytes: Option<u64>,
@@ -839,16 +953,18 @@ where
         )?;
     }
 
-    let decoy_meta = Arc::new(collect_manifest(
-        decoy_sources,
-        opts.decoy_compressed,
-        Some(&cancel),
-    )?);
-    let hidden_meta = Arc::new(collect_manifest(
+    let (decoy_meta, snapshot) =
+        collect_manifest_with_filter(decoy_sources, opts.decoy_compressed, filter, Some(&cancel))?;
+    let decoy_meta = Arc::new(decoy_meta);
+    let decoy_meta_filter = Arc::new(snapshot);
+    let (hidden_meta, snapshot) = collect_manifest_with_filter(
         hidden_sources,
         opts.hidden_compressed,
+        filter,
         Some(&cancel),
-    )?);
+    )?;
+    let hidden_meta = Arc::new(hidden_meta);
+    let hidden_meta_filter = Arc::new(snapshot);
     let total_expected = decoy_meta
         .original_size
         .saturating_add(hidden_meta.original_size);
@@ -875,8 +991,10 @@ where
         let read_decoy = Arc::clone(&source_bytes_read);
         let progress_decoy = Arc::clone(&progress_for_packers);
         let expected_decoy = Arc::clone(&decoy_meta);
+        let snapshot = Arc::clone(&decoy_meta_filter);
         let decoy_handle = thread::spawn(move || -> Result<PackedWipePlan, StorageError> {
-            pack_sources_with_options(
+            pack_sources_filtered(
+                &snapshot,
                 &decoy_owned,
                 decoy_writer,
                 decoy_compress,
@@ -909,8 +1027,10 @@ where
         let read_hidden = Arc::clone(&source_bytes_read);
         let progress_hidden = Arc::clone(&progress_for_packers);
         let expected_hidden = Arc::clone(&hidden_meta);
+        let snapshot = Arc::clone(&hidden_meta_filter);
         let hidden_handle = thread::spawn(move || -> Result<PackedWipePlan, StorageError> {
-            pack_sources_with_options(
+            pack_sources_filtered(
+                &snapshot,
                 &hidden_owned,
                 hidden_writer,
                 hidden_compress,
@@ -1062,6 +1182,7 @@ pub fn encrypt_hidden_sources_v5_with_threads(
     on_skip: impl FnMut(&str) + Send + 'static,
 ) -> Result<(HiddenEncryptSummary, VaultMetadata, VaultMetadata), StorageError> {
     let (summary, decoy_meta, hidden_meta, _, _) = encrypt_hidden_sources_v5_with_sink(
+        &PathFilterConfig::none(),
         decoy_sources,
         hidden_sources,
         None,
@@ -1143,6 +1264,7 @@ pub fn encrypt_hidden_sources_v5_with_threads_for_wipe(
     StorageError,
 > {
     encrypt_hidden_sources_v5_with_sink(
+        &PathFilterConfig::none(),
         decoy_sources,
         hidden_sources,
         None,
@@ -1184,6 +1306,7 @@ pub fn encrypt_hidden_sources_v5_with_threads_custom_stealth_kdf(
     StorageError,
 > {
     encrypt_hidden_sources_v5_with_sink(
+        &PathFilterConfig::none(),
         decoy_sources,
         hidden_sources,
         None,
@@ -1262,6 +1385,7 @@ pub fn encrypt_hidden_sources_v5_split_with_threads(
 > {
     let mut created_parts = Vec::new();
     let (summary, decoy_meta, hidden_meta, _, _) = encrypt_hidden_sources_v5_with_sink(
+        &PathFilterConfig::none(),
         decoy_sources,
         hidden_sources,
         Some(part_size_bytes),
@@ -1359,6 +1483,7 @@ pub fn encrypt_hidden_sources_v5_split_with_threads_for_wipe(
     let mut created_parts = Vec::new();
     let (summary, decoy_meta, hidden_meta, wipe_plan, verify) =
         encrypt_hidden_sources_v5_with_sink(
+            &PathFilterConfig::none(),
             decoy_sources,
             hidden_sources,
             Some(part_size_bytes),
@@ -1411,6 +1536,7 @@ pub fn encrypt_hidden_sources_v5_split_with_threads_custom_stealth_kdf(
     let mut created_parts = Vec::new();
     let (summary, decoy_meta, hidden_meta, wipe_plan, verify) =
         encrypt_hidden_sources_v5_with_sink(
+            &PathFilterConfig::none(),
             decoy_sources,
             hidden_sources,
             Some(part_size_bytes),
@@ -1560,23 +1686,35 @@ pub fn decrypt_vault_v5_with_options<'a>(
     progress: Arc<dyn Fn(u64, u64) + Send + Sync>,
     cancel: Arc<AtomicBool>,
 ) -> Result<DecryptSummary, StorageError> {
-    let selected_owned = match selected_paths {
-        Some(paths) => {
-            let cleaned: Vec<String> = paths
-                .iter()
-                .map(|p| normalize_archive_selector(p))
-                .filter(|p| !p.is_empty())
-                .collect();
-            if cleaned.is_empty() {
-                return Err(StorageError::InvalidPath(
-                    "no files selected for extraction".into(),
-                ));
-            }
-            Some(cleaned)
-        }
-        None => None,
-    };
+    let selector = selected_paths
+        .map(crate::ArchiveSelector::patterns)
+        .transpose()?;
+    decrypt_vault_v5_with_selector(
+        vault_path,
+        output_root,
+        auth,
+        selector,
+        stealth_kdf,
+        threads,
+        allow_expensive_kdf,
+        progress,
+        cancel,
+    )
+}
 
+/// Use an already compiled selection, including literal file names from inspection.
+#[allow(clippy::too_many_arguments)]
+pub fn decrypt_vault_v5_with_selector<'a>(
+    vault_path: &Path,
+    output_root: &Path,
+    auth: Auth<'_>,
+    selected_owned: Option<crate::ArchiveSelector>,
+    stealth_kdf: &KdfParams,
+    threads: usize,
+    allow_expensive_kdf: impl Into<rpm_core::header::KdfPolicy<'a>>,
+    progress: Arc<dyn Fn(u64, u64) + Send + Sync>,
+    cancel: Arc<AtomicBool>,
+) -> Result<DecryptSummary, StorageError> {
     if cancel.load(Ordering::Relaxed) {
         return Err(StorageError::Cancelled);
     }

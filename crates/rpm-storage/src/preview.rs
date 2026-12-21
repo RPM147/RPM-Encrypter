@@ -1,7 +1,7 @@
 use rpm_core::{
     decrypt_unlocked_stream_with_threads, unlock_seekable_with_options, Auth, CryptoError,
 };
-use std::io::{self, Read};
+use std::io::{self, Read, Write};
 use std::path::{Path, PathBuf};
 use std::sync::{
     atomic::{AtomicBool, Ordering},
@@ -14,6 +14,37 @@ use crate::split::open_vault_reader;
 use crate::{pipe::bounded_pipe, StorageError, UnpackLimits};
 
 pub const DEFAULT_PREVIEW_MAX_BYTES: usize = 16 * 1024 * 1024;
+
+pub const MAX_CAT_BYTES: usize = 256 * 1024 * 1024;
+const ENTRY_CHUNK: usize = 1024 * 1024;
+
+/// Only constructed for callers after final authentication. The outer Vec
+/// may move handles, but no plaintext allocation is ever resized.
+pub struct VerifiedEntryStream {
+    chunks: Vec<Zeroizing<Vec<u8>>>,
+    total_len: usize,
+}
+impl VerifiedEntryStream {
+    pub fn as_chunks(&self) -> impl ExactSizeIterator<Item = &[u8]> {
+        self.chunks.iter().map(|v| v.as_slice())
+    }
+    pub fn write_all_to(&self, w: &mut impl Write) -> io::Result<()> {
+        for chunk in self.as_chunks() {
+            w.write_all(chunk)?;
+        }
+        Ok(())
+    }
+    pub fn into_contiguous(mut self) -> Zeroizing<Vec<u8>> {
+        if self.chunks.len() == 1 {
+            return self.chunks.pop().unwrap();
+        }
+        let mut out = Zeroizing::new(vec![0; self.total_len]);
+        for (dst, src) in out.chunks_mut(ENTRY_CHUNK).zip(self.chunks) {
+            dst.copy_from_slice(&src);
+        }
+        out
+    }
+}
 
 fn relative_path(raw: &str, depth: usize) -> Result<PathBuf, StorageError> {
     let owned;
@@ -31,13 +62,21 @@ fn relative_path(raw: &str, depth: usize) -> Result<PathBuf, StorageError> {
     sanitize_archive_path(Path::new(normalized), depth)
 }
 
+/// Validate a user-supplied RAM extraction target before requesting credentials.
+pub fn validate_entry_path(raw: &str) -> Result<PathBuf, StorageError> {
+    relative_path(
+        &crate::packager::normalize_archive_selector(raw),
+        UnpackLimits::default().max_path_depth,
+    )
+}
+
 fn read_member(
     reader: impl Read,
     target: &Path,
     max: usize,
     cancel: &AtomicBool,
     mut on_bytes: impl FnMut(u64),
-) -> Result<Zeroizing<Vec<u8>>, StorageError> {
+) -> Result<VerifiedEntryStream, StorageError> {
     let limits = UnpackLimits::default();
     let mut found = None;
     visit_tar_entries(reader, limits, Some(cancel), |rel, entry| {
@@ -56,36 +95,27 @@ fn read_member(
                 ));
             }
             let total_len = entry.size() as usize;
-            let mut bytes = Zeroizing::new(vec![0; total_len]);
+            let mut chunks = Vec::new();
             let mut filled = 0usize;
-            let mut reported = 0;
             while filled < total_len {
                 if cancel.load(Ordering::Relaxed) {
                     return Err(StorageError::Cancelled);
                 }
-                let end = (filled + 64 * 1024).min(total_len);
-                match entry.read(&mut bytes[filled..end]) {
-                    Ok(0) => {
-                        return Err(StorageError::Io(io::Error::new(
-                            io::ErrorKind::UnexpectedEof,
-                            "unexpected EOF reading preview entry",
-                        )));
+                let mut chunk = Zeroizing::new(vec![0; ENTRY_CHUNK.min(total_len - filled)]);
+                for block in chunk.chunks_mut(64 * 1024) {
+                    if cancel.load(Ordering::Relaxed) {
+                        return Err(StorageError::Cancelled);
                     }
-                    Ok(n) => {
-                        filled += n;
-                        if filled - reported >= 64 * 1024 || filled == total_len {
-                            on_bytes((filled - reported) as u64);
-                            reported = filled;
-                        }
-                    }
-                    Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
-                    Err(e) => return Err(StorageError::Io(e)),
+                    entry.read_exact(block)?;
+                    filled += block.len();
+                    on_bytes(block.len() as u64);
                 }
+                chunks.push(chunk);
             }
             if cancel.load(Ordering::Relaxed) {
                 return Err(StorageError::Cancelled);
             }
-            found = Some(bytes);
+            found = Some(VerifiedEntryStream { chunks, total_len });
         } else if entry.header().entry_type().is_file() && entry.size() > 0 {
             on_bytes(entry.size());
         }
@@ -171,7 +201,33 @@ pub fn extract_entry_to_memory_v5_with_options<'a>(
     progress: Arc<dyn Fn(u64, u64) + Send + Sync>,
     cancel: Arc<AtomicBool>,
 ) -> Result<Zeroizing<Vec<u8>>, StorageError> {
-    let target = relative_path(target_path, UnpackLimits::default().max_path_depth)?;
+    extract_entry_chunks_to_memory_v5_with_options(
+        vault_path,
+        auth,
+        target_path,
+        max_bytes,
+        stealth_kdf,
+        threads,
+        allow_expensive_kdf,
+        progress,
+        cancel,
+    )
+    .map(VerifiedEntryStream::into_contiguous)
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn extract_entry_chunks_to_memory_v5_with_options<'a>(
+    vault_path: &Path,
+    auth: Auth<'_>,
+    target_path: &str,
+    max_bytes: usize,
+    stealth_kdf: &rpm_core::KdfParams,
+    threads: usize,
+    allow_expensive_kdf: impl Into<rpm_core::header::KdfPolicy<'a>>,
+    progress: Arc<dyn Fn(u64, u64) + Send + Sync>,
+    cancel: Arc<AtomicBool>,
+) -> Result<VerifiedEntryStream, StorageError> {
+    let target = validate_entry_path(target_path)?;
     if cancel.load(Ordering::Relaxed) {
         return Err(StorageError::Cancelled);
     }
@@ -247,4 +303,23 @@ pub fn extract_entry_to_memory_v5_with_options<'a>(
         progress(total, total);
     }
     Ok(bytes)
+}
+
+#[test]
+fn preview_truncated_large_member_is_rejected() {
+    let mut header = tar::Header::new_gnu();
+    header.set_path("large").unwrap();
+    header.set_entry_type(tar::EntryType::Regular);
+    header.set_size(MAX_CAT_BYTES as u64);
+    header.set_cksum();
+    let mut delivered = 0;
+    let result = read_member(
+        header.as_bytes().as_slice(),
+        Path::new("large"),
+        MAX_CAT_BYTES,
+        &AtomicBool::new(false),
+        |n| delivered += n,
+    );
+    assert!(result.is_err());
+    assert_eq!(delivered, 0);
 }

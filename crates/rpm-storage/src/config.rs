@@ -41,6 +41,12 @@ pub enum AppLanguage {
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct EncryptProfile {
+    #[serde(default)]
+    pub exclude_patterns: Vec<String>,
+    #[serde(default)]
+    pub use_dev_exclude_preset: bool,
+    #[serde(default = "default_true")]
+    pub respect_rpmignore: bool,
     pub name: String,
     pub compress: bool,
     pub stealth: bool,
@@ -53,9 +59,15 @@ pub struct EncryptProfile {
     pub keyfile_path: Option<PathBuf>,
 }
 
+fn default_true() -> bool {
+    true
+}
 impl Default for EncryptProfile {
     fn default() -> Self {
         Self {
+            exclude_patterns: vec![],
+            use_dev_exclude_preset: false,
+            respect_rpmignore: true,
             name: String::new(),
             compress: true,
             stealth: false,
@@ -73,6 +85,15 @@ impl Default for EncryptProfile {
 impl EncryptProfile {
     /// Normalize profile settings, returning `false` if the profile has no valid name.
     pub fn sanitize(&mut self) -> bool {
+        self.exclude_patterns = self
+            .exclude_patterns
+            .iter()
+            .flat_map(|p| p.lines())
+            .map(str::trim)
+            .filter(|p| !p.is_empty())
+            .take(256)
+            .map(str::to_owned)
+            .collect();
         let trimmed = self.name.trim();
         if trimmed.is_empty() {
             return false;
@@ -503,4 +524,13 @@ mod config_loading_tests {
         assert_eq!(loaded.theme, ThemeMode::Light);
         assert_eq!(loaded.kdf_params(), KdfParams::owasp_default());
     }
+}
+
+#[test]
+fn config_legacy_filter_defaults() {
+    let mut p: EncryptProfile = serde_json::from_str(r#"{"name":"legacy"}"#).unwrap();
+    assert!(p.respect_rpmignore && !p.use_dev_exclude_preset && p.exclude_patterns.is_empty());
+    p.exclude_patterns = vec!["  *.log  \n ".into(); 300];
+    assert!(p.sanitize());
+    assert_eq!(p.exclude_patterns, vec!["*.log"; 256]);
 }

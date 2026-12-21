@@ -10,6 +10,8 @@ use std::path::{Path, PathBuf};
 
 #[derive(Args, Debug)]
 pub struct DiffArgs {
+    #[command(flatten)]
+    exclusions: super::ExclusionArgs,
     vault_a: PathBuf,
     vault_b: PathBuf,
     #[arg(long, conflicts_with = "recovery_a")]
@@ -106,6 +108,12 @@ impl DiffArgs {
                 )));
             }
         }
+        let filter = self.exclusions.config();
+        if !a_is_dir && !b_is_dir && filter != rpm_storage::PathFilterConfig::default() {
+            return Err(StorageError::InvalidInput(
+                "--exclude, --exclude-dev-junk and --no-rpmignore require a local folder".into(),
+            ));
+        }
         if a_is_dir && b_is_dir {
             return Err(StorageError::InvalidPath(
                 "cannot compare two directories, at least one vault is required".into(),
@@ -144,12 +152,17 @@ impl DiffArgs {
         let mut local = |path: &Path| {
             const WARNING_LIMIT: usize = 100;
             let mut skipped = 0;
-            let result = rpm_storage::collect_directory_contents_manifest(path, None, &mut |msg| {
-                skipped += 1;
-                if skipped <= WARNING_LIMIT {
-                    let _ = writeln!(stderr, "{}", msg.replace(['\r', '\n'], " "));
-                }
-            });
+            let result = rpm_storage::collect_directory_contents_manifest_with_filter(
+                path,
+                &filter,
+                None,
+                &mut |msg| {
+                    skipped += 1;
+                    if skipped <= WARNING_LIMIT {
+                        let _ = writeln!(stderr, "{}", msg.replace(['\r', '\n'], " "));
+                    }
+                },
+            );
             if skipped > WARNING_LIMIT {
                 let _ = writeln!(
                     stderr,

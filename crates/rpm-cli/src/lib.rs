@@ -27,21 +27,13 @@ use rpm_storage::{
     atomic_write_private, atomic_write_private_new, check_compartment_sources,
     check_encrypt_output_conflicts, check_recovery_targets_against_outputs,
     check_vault_integrity_with_parts_and_threads, check_wipe_targets,
-    decrypt_vault_v5_with_options, discover_split_parts,
-    encrypt_hidden_sources_v5_split_with_threads,
-    encrypt_hidden_sources_v5_split_with_threads_custom_stealth_kdf,
-    encrypt_hidden_sources_v5_split_with_threads_for_wipe, encrypt_hidden_sources_v5_with_threads,
-    encrypt_hidden_sources_v5_with_threads_custom_stealth_kdf,
-    encrypt_hidden_sources_v5_with_threads_for_wipe, encrypt_sources_v5_split_with_threads,
-    encrypt_sources_v5_split_with_threads_custom_stealth_kdf,
-    encrypt_sources_v5_split_with_threads_for_wipe, encrypt_sources_v5_with_threads,
-    encrypt_sources_v5_with_threads_custom_stealth_kdf, encrypt_sources_v5_with_threads_for_wipe,
-    join_vault_parts, open_vault_reader, path_dedup_key, path_is_within_dir,
-    rekey_vault_v5_with_policy, repair_vault_v5_with_threads, split_vault_file, unique_path,
-    unique_split_base, validate_split_bounds, verify_encrypted_vault_for_wipe,
-    write_recovery_sheet_html, write_recovery_sheet_html_new, PackedWipePlan, PathDedupKey,
-    RecoverySheetInfo, SecureWiper, SplitDiscoveryCache, StorageError, WipePreservedReason,
-    WipeReport,
+    decrypt_vault_v5_with_options, discover_split_parts, encrypt_hidden_sources_v5_with_filter,
+    encrypt_sources_v5_with_filter, join_vault_parts, open_vault_reader, path_dedup_key,
+    path_is_within_dir, rekey_vault_v5_with_policy, repair_vault_v5_with_threads, split_vault_file,
+    unique_path, unique_split_base, validate_split_bounds, verify_encrypted_vault_for_wipe,
+    write_recovery_sheet_html, write_recovery_sheet_html_new, EncryptRunOptions, PackedWipePlan,
+    PathDedupKey, PathFilterConfig, RecoverySheetInfo, SecureWiper, SplitDiscoveryCache,
+    StorageError, WipePreservedReason, WipeReport,
 };
 use zeroize::{Zeroize, Zeroizing};
 
@@ -79,6 +71,28 @@ pub struct Cli {
     pub command: Commands,
 }
 
+#[derive(clap::Args, Debug)]
+pub struct ExclusionArgs {
+    /// Exclude a glob (repeatable). Use / for paths relative to each source root.
+    #[arg(long = "exclude", value_name = "PATTERN")]
+    exclude: Vec<String>,
+    /// Skip build trees, VCS and OS junk.
+    #[arg(long)]
+    exclude_dev_junk: bool,
+    /// Ignore .rpmignore files in source directories.
+    #[arg(long)]
+    no_rpmignore: bool,
+}
+impl ExclusionArgs {
+    fn config(&self) -> PathFilterConfig {
+        PathFilterConfig {
+            exclude_patterns: self.exclude.clone(),
+            use_dev_preset: self.exclude_dev_junk,
+            respect_rpmignore: !self.no_rpmignore,
+        }
+    }
+}
+
 #[derive(Subcommand, Debug)]
 pub enum Commands {
     /// Check vault health without a password (read-only unless --auto-repair).
@@ -88,6 +102,8 @@ pub enum Commands {
     /// Encrypt files or directories into a Vault Format v5 (.vault) archive.
     #[command(group(clap::ArgGroup::new("printable").multiple(true)))]
     Encrypt {
+        #[command(flatten)]
+        exclusions: ExclusionArgs,
         #[arg(required = true)]
         sources: Vec<PathBuf>,
         /// Encrypt the header as well as the payload, using the fixed Stealth KDF profile.
@@ -169,8 +185,9 @@ pub enum Commands {
         output_dir: Option<PathBuf>,
         #[arg(long, conflicts_with_all = ["recovery", "recovery_stdin"])]
         keyfile: Option<PathBuf>,
-        /// Extract only matching archive paths or folder prefixes (repeatable).
-        #[arg(long = "only", value_name = "PATH")]
+        /// Extract paths, folder prefixes or globs (repeatable). *.pdf matches any depth,
+        /// docs/** starts at the vault root. End a glob with / to select directory trees.
+        #[arg(long = "only", value_name = "PATTERN")]
         only: Vec<String>,
         #[arg(long, conflicts_with_all = ["recovery", "recovery_stdin"])]
         password_stdin: bool,
@@ -183,6 +200,30 @@ pub enum Commands {
         /// Progress display on stderr: auto (TTY only), always, or never.
         #[arg(long, value_enum, default_value_t = ProgressMode::Auto)]
         progress: ProgressMode,
+        /// Worker threads for parallel AEAD/RS pipeline (0 = auto-detect CPU cores, 1 = single-threaded).
+        #[arg(long, value_name = "N", default_value_t = 0, value_parser = clap::value_parser!(u16).range(0..=MAX_PIPELINE_THREADS_I64))]
+        threads: u16,
+        /// Allow unlocking vault headers requesting expensive Argon2id KDF parameters (> 1 GiB RAM, > 16 iterations, or > 16 lanes).
+        #[arg(long)]
+        allow_expensive_kdf: bool,
+    },
+    /// Write one file to stdout after verifying the entire compartment in RAM.
+    Cat {
+        vault: PathBuf,
+        entry_path: String,
+        /// Maximum entry size in MiB.
+        #[arg(long, default_value_t = 16, value_parser = clap::value_parser!(u64).range(1..=rpm_storage::MAX_CAT_BYTES as u64 / MIB))]
+        max_mb: u64,
+        #[arg(long, conflicts_with_all = ["recovery", "recovery_stdin"])]
+        keyfile: Option<PathBuf>,
+        #[arg(long, conflicts_with_all = ["recovery", "recovery_stdin"])]
+        password_stdin: bool,
+        /// Prompt for 24 words or individual Shamir shares.
+        #[arg(long, conflicts_with_all = ["password_stdin", "recovery_stdin"])]
+        recovery: bool,
+        /// Read 24 words or one Shamir share per line until EOF.
+        #[arg(long, conflicts_with_all = ["password_stdin", "recovery"])]
+        recovery_stdin: bool,
         /// Worker threads for parallel AEAD/RS pipeline (0 = auto-detect CPU cores, 1 = single-threaded).
         #[arg(long, value_name = "N", default_value_t = 0, value_parser = clap::value_parser!(u16).range(0..=MAX_PIPELINE_THREADS_I64))]
         threads: u16,
@@ -572,15 +613,26 @@ fn read_secret_line<R: BufRead>(
     }
 
     let first = Zeroizing::new(
-        rpassword::prompt_password(prompt).map_err(|e| format!("failed reading secret: {e}"))?,
+        rpassword::prompt_password_with_config(
+            prompt,
+            rpassword::ConfigBuilder::new()
+                .output_writer(std::io::stderr())
+                .build(),
+        )
+        .map_err(|e| format!("failed reading secret: {e}"))?,
     );
     if first.is_empty() {
         return Err("secret input cannot be empty".into());
     }
     if confirm {
         let second = Zeroizing::new(
-            rpassword::prompt_password(format!("Confirm {prompt}"))
-                .map_err(|e| format!("failed reading confirmation: {e}"))?,
+            rpassword::prompt_password_with_config(
+                format!("Confirm {prompt}"),
+                rpassword::ConfigBuilder::new()
+                    .output_writer(std::io::stderr())
+                    .build(),
+            )
+            .map_err(|e| format!("failed reading confirmation: {e}"))?,
         );
         if *first != *second {
             return Err("entries do not match".into());
@@ -783,6 +835,7 @@ where
             }
         },
         Commands::Encrypt {
+            exclusions,
             sources,
             container_mb,
             split_mb,
@@ -1043,6 +1096,13 @@ where
 
             let container_size_bytes = container_mb.map(|mb| mb * MIB);
             let split_part_bytes = split_mb.map(|mb| mb * MIB);
+            let settings = EncryptRunOptions {
+                filter: &exclusions.config(),
+                split_part_bytes,
+                threads: usize::from(threads),
+                capture_wipe_plan: wipe,
+                allow_custom_stealth_kdf,
+            };
             let enc_res: Result<
                 (
                     Vec<PathBuf>,
@@ -1064,100 +1124,19 @@ where
                     hidden_compressed: !hidden_no_compress,
                     ..Default::default()
                 };
-                if let Some(part_bytes) = split_part_bytes {
-                    if allow_custom_stealth_kdf {
-                        encrypt_hidden_sources_v5_split_with_threads_custom_stealth_kdf(
-                            &sources,
-                            &hidden,
-                            &out_vault,
-                            part_bytes,
-                            password.as_bytes(),
-                            hidden_password.as_bytes(),
-                            &opts,
-                            usize::from(threads),
-                            wipe,
-                            reporter.callback(),
-                            Arc::clone(&cancel),
-                            on_skip,
-                        )
-                        .map(|(_, _, _, parts, plan, verify)| (parts, plan, wipe.then_some(verify)))
-                    } else if wipe {
-                        encrypt_hidden_sources_v5_split_with_threads_for_wipe(
-                            &sources,
-                            &hidden,
-                            &out_vault,
-                            part_bytes,
-                            password.as_bytes(),
-                            hidden_password.as_bytes(),
-                            &opts,
-                            usize::from(threads),
-                            reporter.callback(),
-                            Arc::clone(&cancel),
-                            on_skip,
-                        )
-                        .map(|(_, _, _, parts, plan, verify)| (parts, plan, Some(verify)))
-                    } else {
-                        encrypt_hidden_sources_v5_split_with_threads(
-                            &sources,
-                            &hidden,
-                            &out_vault,
-                            part_bytes,
-                            password.as_bytes(),
-                            hidden_password.as_bytes(),
-                            &opts,
-                            usize::from(threads),
-                            reporter.callback(),
-                            Arc::clone(&cancel),
-                            on_skip,
-                        )
-                        .map(|(_, _, _, parts)| (parts, PackedWipePlan::default(), None))
-                    }
-                } else if allow_custom_stealth_kdf {
-                    encrypt_hidden_sources_v5_with_threads_custom_stealth_kdf(
-                        &sources,
-                        &hidden,
-                        &out_vault,
-                        password.as_bytes(),
-                        hidden_password.as_bytes(),
-                        &opts,
-                        usize::from(threads),
-                        wipe,
-                        reporter.callback(),
-                        Arc::clone(&cancel),
-                        on_skip,
-                    )
-                    .map(|(_, _, _, plan, verify)| {
-                        (vec![out_vault.clone()], plan, wipe.then_some(verify))
-                    })
-                } else if wipe {
-                    encrypt_hidden_sources_v5_with_threads_for_wipe(
-                        &sources,
-                        &hidden,
-                        &out_vault,
-                        password.as_bytes(),
-                        hidden_password.as_bytes(),
-                        &opts,
-                        usize::from(threads),
-                        reporter.callback(),
-                        Arc::clone(&cancel),
-                        on_skip,
-                    )
-                    .map(|(_, _, _, plan, verify)| (vec![out_vault.clone()], plan, Some(verify)))
-                } else {
-                    encrypt_hidden_sources_v5_with_threads(
-                        &sources,
-                        &hidden,
-                        &out_vault,
-                        password.as_bytes(),
-                        hidden_password.as_bytes(),
-                        &opts,
-                        usize::from(threads),
-                        reporter.callback(),
-                        Arc::clone(&cancel),
-                        on_skip,
-                    )
-                    .map(|_| (vec![out_vault.clone()], PackedWipePlan::default(), None))
-                }
+                encrypt_hidden_sources_v5_with_filter(
+                    &sources,
+                    &hidden,
+                    &out_vault,
+                    password.as_bytes(),
+                    hidden_password.as_bytes(),
+                    &opts,
+                    &settings,
+                    reporter.callback(),
+                    Arc::clone(&cancel),
+                    on_skip,
+                )
+                .map(|(_, _, _, parts, plan, verify)| (parts, plan, wipe.then_some(verify)))
             } else {
                 let opts = EncryptOptions {
                     stealth,
@@ -1169,88 +1148,17 @@ where
                     container_size_bytes,
                     ..Default::default()
                 };
-                if let Some(part_bytes) = split_part_bytes {
-                    if allow_custom_stealth_kdf {
-                        encrypt_sources_v5_split_with_threads_custom_stealth_kdf(
-                            &sources,
-                            &out_vault,
-                            part_bytes,
-                            password.as_bytes(),
-                            &opts,
-                            usize::from(threads),
-                            wipe,
-                            reporter.callback(),
-                            Arc::clone(&cancel),
-                            on_skip,
-                        )
-                        .map(|(_, _, parts, plan, verify)| (parts, plan, wipe.then_some(verify)))
-                    } else if wipe {
-                        encrypt_sources_v5_split_with_threads_for_wipe(
-                            &sources,
-                            &out_vault,
-                            part_bytes,
-                            password.as_bytes(),
-                            &opts,
-                            usize::from(threads),
-                            reporter.callback(),
-                            Arc::clone(&cancel),
-                            on_skip,
-                        )
-                        .map(|(_, _, parts, plan, verify)| (parts, plan, Some(verify)))
-                    } else {
-                        encrypt_sources_v5_split_with_threads(
-                            &sources,
-                            &out_vault,
-                            part_bytes,
-                            password.as_bytes(),
-                            &opts,
-                            usize::from(threads),
-                            reporter.callback(),
-                            Arc::clone(&cancel),
-                            on_skip,
-                        )
-                        .map(|(_, _, parts)| (parts, PackedWipePlan::default(), None))
-                    }
-                } else if allow_custom_stealth_kdf {
-                    encrypt_sources_v5_with_threads_custom_stealth_kdf(
-                        &sources,
-                        &out_vault,
-                        password.as_bytes(),
-                        &opts,
-                        usize::from(threads),
-                        wipe,
-                        reporter.callback(),
-                        Arc::clone(&cancel),
-                        on_skip,
-                    )
-                    .map(|(_, _, plan, verify)| {
-                        (vec![out_vault.clone()], plan, wipe.then_some(verify))
-                    })
-                } else if wipe {
-                    encrypt_sources_v5_with_threads_for_wipe(
-                        &sources,
-                        &out_vault,
-                        password.as_bytes(),
-                        &opts,
-                        usize::from(threads),
-                        reporter.callback(),
-                        Arc::clone(&cancel),
-                        on_skip,
-                    )
-                    .map(|(_, _, plan, verify)| (vec![out_vault.clone()], plan, Some(verify)))
-                } else {
-                    encrypt_sources_v5_with_threads(
-                        &sources,
-                        &out_vault,
-                        password.as_bytes(),
-                        &opts,
-                        usize::from(threads),
-                        reporter.callback(),
-                        Arc::clone(&cancel),
-                        on_skip,
-                    )
-                    .map(|_| (vec![out_vault.clone()], PackedWipePlan::default(), None))
-                }
+                encrypt_sources_v5_with_filter(
+                    &sources,
+                    &out_vault,
+                    password.as_bytes(),
+                    &opts,
+                    &settings,
+                    reporter.callback(),
+                    Arc::clone(&cancel),
+                    on_skip,
+                )
+                .map(|(_, _, parts, plan, verify)| (parts, plan, wipe.then_some(verify)))
             };
             reporter.finish(stderr);
 
@@ -1511,6 +1419,66 @@ where
             i32::from(wipe_refused)
         }
 
+        Commands::Cat {
+            vault,
+            entry_path,
+            max_mb,
+            keyfile,
+            password_stdin,
+            recovery,
+            recovery_stdin,
+            threads,
+            allow_expensive_kdf,
+        } => {
+            let result = (|| -> Result<(), StorageError> {
+                // Clap has already checked the byte limit. Reject invalid targets
+                // and gaps in split sets before accessing any credentials.
+                rpm_storage::validate_entry_path(&entry_path)?;
+                if !vault.is_file() {
+                    return Err(StorageError::InvalidPath(format!(
+                        "vault not found or not a file: {}",
+                        vault.display()
+                    )));
+                }
+                discover_split_parts(&vault)?;
+                let key = load_keyfile(keyfile.as_deref()).map_err(StorageError::InvalidInput)?;
+                let pw;
+                let rec;
+                let auth = if recovery || recovery_stdin {
+                    rec = shares::read_recovery_key(recovery_stdin, stdin)
+                        .map_err(|e| StorageError::InvalidInput(e.to_string()))?;
+                    Auth::RecoveryKey(&rec)
+                } else {
+                    pw = read_secret_line("Vault password: ", password_stdin, false, stdin)
+                        .map_err(StorageError::InvalidInput)?;
+                    Auth::Password {
+                        password: pw.as_bytes(),
+                        keyfile_hash: key.as_ref(),
+                    }
+                };
+                let entry = rpm_storage::extract_entry_chunks_to_memory_v5_with_options(
+                    &vault,
+                    auth,
+                    &entry_path,
+                    (max_mb * MIB) as usize,
+                    &kdf,
+                    usize::from(threads),
+                    allow_expensive_kdf,
+                    Arc::new(|_, _| {}),
+                    cancel,
+                )?;
+                entry.write_all_to(stdout)?;
+                stdout.flush()?;
+                Ok(())
+            })();
+            match result {
+                Ok(()) => 0,
+                Err(err) => {
+                    let _ = writeln!(stderr, "Error reading vault entry: {err}");
+                    exit_code_for_storage_error(&err)
+                }
+            }
+        }
         Commands::Decrypt {
             vaults,
             output_dir,

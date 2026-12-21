@@ -258,6 +258,7 @@ impl BuiltinEncryptPreset {
                 save_next_to_source: true,
                 output_dir: String::new(),
                 keyfile_path: None,
+                ..EncryptProfile::default()
             },
             Self::LongTermArchiveRs => EncryptProfile {
                 name: self.localized_label(s).to_owned(),
@@ -270,6 +271,7 @@ impl BuiltinEncryptPreset {
                 save_next_to_source: true,
                 output_dir: String::new(),
                 keyfile_path: None,
+                ..EncryptProfile::default()
             },
             Self::MaximumPrivacyStealth => EncryptProfile {
                 name: self.localized_label(s).to_owned(),
@@ -282,6 +284,7 @@ impl BuiltinEncryptPreset {
                 save_next_to_source: true,
                 output_dir: String::new(),
                 keyfile_path: None,
+                ..EncryptProfile::default()
             },
         }
     }
@@ -483,6 +486,7 @@ pub enum WorkerUpdate {
 
 pub enum ExpensiveKdfRetry {
     Decrypt {
+        only: Zeroizing<Vec<String>>,
         vaults: Vec<PathBuf>,
         use_recovery: bool,
         secret: Zeroizing<String>,
@@ -705,6 +709,11 @@ impl Drop for RecoveryPrompt {
 }
 
 pub struct EncryptFields {
+    pub respect_rpmignore: bool,
+    pub use_dev_exclude_preset: bool,
+    pub exclude_patterns_text: String,
+    #[cfg(test)]
+    pub(crate) exclude_force_open_for_test: bool,
     pub reed_solomon: bool,
     pub stealth: bool,
     pub sources: Vec<PathBuf>,
@@ -738,10 +747,24 @@ pub struct EncryptFields {
     pub preflight_scanning: bool,
     pub(crate) preflight_scan_gen: u64,
     pub(crate) preflight_scan_cancel: Option<Arc<AtomicBool>>,
-    pub(crate) preflight_scanned_key: (Vec<PathBuf>, Vec<PathBuf>),
+    pub(crate) preflight_scanned_key: (Vec<PathBuf>, Vec<PathBuf>, rpm_storage::PathFilterConfig),
 }
 
 impl EncryptFields {
+    pub fn exclude_filter_config(&self) -> rpm_storage::PathFilterConfig {
+        rpm_storage::PathFilterConfig {
+            exclude_patterns: self
+                .exclude_patterns_text
+                .split(['\n', ','])
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_owned)
+                .collect(),
+            respect_rpmignore: self.respect_rpmignore,
+            use_dev_preset: self.use_dev_exclude_preset,
+        }
+    }
+
     pub fn set_stealth(&mut self, on: bool) {
         self.stealth = on;
         if on {
@@ -817,6 +840,9 @@ impl EncryptFields {
         let container_size_mib = container_bytes.map(|bytes| bytes / CONTAINER_MIB);
         let split_part_mib = split_bytes.map(|bytes| bytes / CONTAINER_MIB);
         Ok(EncryptProfile {
+            exclude_patterns: self.exclude_filter_config().exclude_patterns,
+            respect_rpmignore: self.respect_rpmignore,
+            use_dev_exclude_preset: self.use_dev_exclude_preset,
             name,
             compress: self.compress,
             stealth: self.stealth,
@@ -864,6 +890,9 @@ impl Drop for EncryptFields {
 }
 
 pub struct DecryptFields {
+    pub only_filter_text: String,
+    #[cfg(test)]
+    pub(crate) filter_force_open_for_test: bool,
     pub vaults: Vec<PathBuf>,
     pub keyfile: Option<PathBuf>,
     pub use_recovery: bool,
@@ -873,8 +902,21 @@ pub struct DecryptFields {
     pub output_dir: String,
 }
 
+impl DecryptFields {
+    pub(crate) fn only_selector_lines(&self) -> impl Iterator<Item = &str> {
+        self.only_filter_text
+            .lines()
+            .map(str::trim)
+            .filter(|p| !p.is_empty())
+    }
+
+    pub fn only_selectors(&self) -> Vec<String> {
+        self.only_selector_lines().map(str::to_owned).collect()
+    }
+}
 impl Drop for DecryptFields {
     fn drop(&mut self) {
+        self.only_filter_text.zeroize();
         self.password.zeroize();
         self.recovery_phrase.zeroize();
     }
@@ -1452,6 +1494,11 @@ impl AppState {
             next_job_id: 1,
             active_job_cancel: None,
             encrypt: EncryptFields {
+                respect_rpmignore: true,
+                use_dev_exclude_preset: false,
+                exclude_patterns_text: String::new(),
+                #[cfg(test)]
+                exclude_force_open_for_test: false,
                 reed_solomon: false,
                 stealth: false,
                 sources: Vec::new(),
@@ -1485,9 +1532,12 @@ impl AppState {
                 preflight_scanning: false,
                 preflight_scan_gen: 0,
                 preflight_scan_cancel: None,
-                preflight_scanned_key: (Vec::new(), Vec::new()),
+                preflight_scanned_key: Default::default(),
             },
             decrypt: DecryptFields {
+                only_filter_text: String::new(),
+                #[cfg(test)]
+                filter_force_open_for_test: false,
                 vaults: Vec::new(),
                 keyfile: None,
                 use_recovery: false,
@@ -1796,6 +1846,7 @@ impl AppState {
             || self.shamir.sensitive()
             || self.encrypt.recovery_prompt.is_some()
             || self.expensive_kdf_prompt.is_some()
+            || !self.decrypt.only_filter_text.trim().is_empty()
             || !self.decrypt.password.is_empty()
             || !self.decrypt.recovery_phrase.is_empty()
             || !self.inspect.password.is_empty()
@@ -1848,7 +1899,8 @@ impl AppState {
         self.progress = 0.0;
         self.transfer = None;
         self.encrypt.cancel_preflight_scan();
-        self.encrypt.preflight_scanned_key = (Vec::new(), Vec::new());
+        self.encrypt.preflight_scanned_key = Default::default();
+        self.decrypt.only_filter_text.zeroize();
         self.encrypt.preflight_outer = SourceSizeSummary::default();
         self.encrypt.preflight_hidden = SourceSizeSummary::default();
         self.clear_encrypt_secrets();
@@ -1903,6 +1955,9 @@ impl AppState {
     }
 
     pub fn apply_encrypt_profile(&mut self, profile: &EncryptProfile) {
+        self.encrypt.exclude_patterns_text = profile.exclude_patterns.join("\n");
+        self.encrypt.respect_rpmignore = profile.respect_rpmignore;
+        self.encrypt.use_dev_exclude_preset = profile.use_dev_exclude_preset;
         self.encrypt.compress = profile.compress;
         if profile.stealth {
             self.encrypt.set_stealth(true);
@@ -2151,7 +2206,9 @@ impl AppState {
         ctx: &egui::Context,
         tx: &mpsc::Sender<WorkerUpdate>,
     ) {
-        if self.encrypt.sources == self.encrypt.preflight_scanned_key.0
+        let filter = self.encrypt.exclude_filter_config();
+        if filter == self.encrypt.preflight_scanned_key.2
+            && self.encrypt.sources == self.encrypt.preflight_scanned_key.0
             && self.encrypt.hidden_sources == self.encrypt.preflight_scanned_key.1
         {
             return;
@@ -2159,6 +2216,7 @@ impl AppState {
         let current_key = (
             self.encrypt.sources.clone(),
             self.encrypt.hidden_sources.clone(),
+            filter,
         );
 
         self.encrypt.preflight_scanned_key = current_key.clone();
@@ -2183,6 +2241,7 @@ impl AppState {
             gen,
             current_key.0,
             current_key.1,
+            current_key.2,
             Some(crate::worker::WorkerScope {
                 epoch: self.session_epoch,
                 job_id: 0,
@@ -2511,4 +2570,47 @@ pub fn strength_label_and_color_for(
 ) -> (&'static str, f32, egui::Color32) {
     let score = (!pw.is_empty()).then(|| zxcvbn::zxcvbn(pw, &[]).score());
     strength_label_and_color_from_score(score, lang)
+}
+
+#[test]
+fn session_scrubs_private_selectors_and_keeps_exclusions() {
+    let mut st = AppState::from_config(Default::default(), None);
+    st.decrypt.only_filter_text = "  a,b.txt\n *.md  \n".into();
+    st.encrypt.exclude_patterns_text = "*.log, tmp/\n *.db".into();
+    assert!(st.has_sensitive_session_data());
+    assert_eq!(st.decrypt.only_selectors(), ["a,b.txt", "*.md"]);
+    st.clear_sensitive_session(SessionClearReason::ManualPanic);
+    assert!(st.decrypt.only_filter_text.is_empty());
+    assert_eq!(
+        st.encrypt.exclude_filter_config().exclude_patterns,
+        ["*.log", "tmp/", "*.db"]
+    );
+}
+
+#[test]
+fn exclusion_profile_round_trip_and_preflight_invalidation() {
+    let mut st = AppState::from_config(Default::default(), None);
+    assert_eq!(
+        st.encrypt.exclude_filter_config(),
+        rpm_storage::PathFilterConfig::default()
+    );
+    st.encrypt.exclude_patterns_text = " *.swp , build/\n~*".into();
+    st.encrypt.respect_rpmignore = false;
+    st.encrypt.use_dev_exclude_preset = true;
+    let expected = st.encrypt.exclude_filter_config();
+    st.save_current_encrypt_profile("filters").unwrap();
+    let profile = st.config.encrypt_profiles[0].clone();
+    st.apply_encrypt_profile(&BuiltinEncryptPreset::DailyBackup.to_profile(st.strings()));
+    assert_eq!(st.encrypt.exclude_filter_config(), Default::default());
+    st.apply_encrypt_profile(&profile);
+    assert_eq!(st.encrypt.exclude_filter_config(), expected);
+    let ctx = egui::Context::default();
+    let (tx, _rx) = std::sync::mpsc::channel();
+    st.trigger_preflight_scan_if_needed(&ctx, &tx);
+    let gen = st.encrypt.preflight_scan_gen;
+    st.trigger_preflight_scan_if_needed(&ctx, &tx);
+    assert_eq!(st.encrypt.preflight_scan_gen, gen);
+    st.encrypt.respect_rpmignore = true;
+    st.trigger_preflight_scan_if_needed(&ctx, &tx);
+    assert_eq!(st.encrypt.preflight_scan_gen, gen + 1);
 }

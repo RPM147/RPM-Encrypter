@@ -136,6 +136,7 @@ pub fn validate_encrypt_inputs(
             (!state.encrypt.compress
                 && !state.encrypt.preflight_scanning
                 && state.encrypt.preflight_scanned_key.0 == state.encrypt.sources
+                && state.encrypt.preflight_scanned_key.2 == state.encrypt.exclude_filter_config()
                 && state.encrypt.preflight_outer.raw_bytes > 0)
                 .then_some(state.encrypt.preflight_outer.raw_bytes)
         });
@@ -414,6 +415,19 @@ fn render_preflight_summary(ui: &mut egui::Ui, state: &AppState, s: &'static Str
         ui.label(outer_summary);
     }
 
+    let mut count = est.outer.excluded_files;
+    let mut bytes = est.outer.excluded_bytes;
+    if state.encrypt.enable_hidden {
+        count += est.hidden.excluded_files;
+        bytes = bytes.saturating_add(est.hidden.excluded_bytes);
+    }
+    if count > 0 {
+        ui.label(format!(
+            "{} {count} (~{})",
+            s.preflight_excluded,
+            format_bytes(bytes)
+        ));
+    }
     if est.outer.truncated
         || est.hidden.truncated
         || est.outer.skipped_symlinks > 0
@@ -617,6 +631,22 @@ fn render_sources_and_credentials(
             s.enc_no_sources,
             s.btn_remove,
         );
+        let header = egui::CollapsingHeader::new(s.enc_exclude)
+            .id_salt("enc_exclude_filter")
+            .default_open(false);
+        #[cfg(test)]
+        let header = header.open(state.encrypt.exclude_force_open_for_test.then_some(true));
+        header.show(ui, |ui| {
+            ui.checkbox(&mut state.encrypt.respect_rpmignore, s.enc_respect_ignore);
+            ui.checkbox(&mut state.encrypt.use_dev_exclude_preset, s.enc_dev_junk)
+                .on_hover_text(rpm_storage::DEV_OS_EXCLUDE_PRESET.join(", "));
+            ui.add(
+                egui::TextEdit::multiline(&mut state.encrypt.exclude_patterns_text)
+                    .desired_rows(2)
+                    .desired_width(f32::INFINITY)
+                    .hint_text(s.enc_glob_hint),
+            );
+        });
     });
 
     ui.add_space(12.0);
@@ -1262,6 +1292,7 @@ pub fn ui(
                     let decoy_sources = state.encrypt.sources.clone();
                     let hidden_sources = state.encrypt.hidden_sources.clone();
                     let enqueued = state.try_enqueue_job(QueuedJobKind::EncryptHidden {
+                        filter: state.encrypt.exclude_filter_config(),
                         decoy_sources,
                         hidden_sources,
                         decoy_password: decoy_pw,
@@ -1291,6 +1322,7 @@ pub fn ui(
                     let pw = Zeroizing::new(std::mem::take(&mut state.encrypt.password));
                     let sources = state.encrypt.sources.clone();
                     let enqueued = state.try_enqueue_job(QueuedJobKind::Encrypt {
+                        filter: state.encrypt.exclude_filter_config(),
                         sources,
                         password: pw,
                         recovery_entropy: prompt.entropy.clone(),
@@ -1327,6 +1359,7 @@ pub fn ui(
                         Zeroizing::new(std::mem::take(&mut state.encrypt.hidden_password));
                     state.clear_encrypt_secrets();
                     worker::spawn_encrypt_hidden_scoped(
+                        state.encrypt.exclude_filter_config(),
                         ctx.clone(),
                         tx.clone(),
                         job_cancel,
@@ -1357,6 +1390,7 @@ pub fn ui(
                     let pw = Zeroizing::new(std::mem::take(&mut state.encrypt.password));
                     state.clear_encrypt_secrets();
                     worker::spawn_encrypt_scoped(
+                        state.encrypt.exclude_filter_config(),
                         ctx.clone(),
                         tx.clone(),
                         job_cancel,

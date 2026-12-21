@@ -5,7 +5,7 @@ use std::sync::atomic::AtomicBool;
 use std::sync::{mpsc, Arc};
 
 use eframe::egui;
-use zeroize::Zeroizing;
+use zeroize::{Zeroize, Zeroizing};
 
 use crate::i18n::Strings;
 use crate::queue::QueuedJobKind;
@@ -13,6 +13,7 @@ use crate::state::{AppState, Tab, WorkerUpdate};
 use crate::{theme, worker};
 
 pub(crate) struct ValidatedDecryptRequest {
+    pub only: Zeroizing<Vec<String>>,
     pub vaults: Vec<PathBuf>,
     pub use_recovery: bool,
     pub secret: Zeroizing<String>,
@@ -26,6 +27,11 @@ pub(crate) fn take_validated_decrypt_request(
 ) -> Option<ValidatedDecryptRequest> {
     if state.decrypt.vaults.is_empty() {
         state.set_status(s.err_select_vaults, true);
+        return None;
+    }
+    let only = Zeroizing::new(state.decrypt.only_selectors());
+    if !only.is_empty() && state.decrypt.vaults.len() > 1 {
+        state.set_status(s.err_only_multi, true);
         return None;
     }
     let empty_secret = if state.decrypt.use_recovery {
@@ -62,12 +68,34 @@ pub(crate) fn take_validated_decrypt_request(
     let vaults = state.decrypt.vaults.clone();
     state.clear_decrypt_secrets();
     Some(ValidatedDecryptRequest {
+        only,
         vaults,
         use_recovery,
         secret: Zeroizing::new(secret_raw),
         keyfile,
         output_dir: out_opt,
     })
+}
+
+pub(crate) fn enqueue_decrypt(state: &mut AppState) {
+    let Some(req) = take_validated_decrypt_request(state, state.strings()) else {
+        return;
+    };
+    if state
+        .try_enqueue_job(QueuedJobKind::Decrypt {
+            only: req.only,
+            vaults: req.vaults,
+            use_recovery: req.use_recovery,
+            secret: req.secret,
+            keyfile: req.keyfile,
+            keyfile_hash: None,
+            output_dir: req.output_dir,
+        })
+        .is_ok()
+    {
+        state.decrypt.vaults.clear();
+        state.decrypt.only_filter_text.zeroize();
+    }
 }
 
 pub fn ui(
@@ -229,6 +257,33 @@ pub fn ui(
         }
     });
 
+    if state.decrypt.vaults.len() <= 1 {
+        let count = state.decrypt.only_selector_lines().count();
+        let label = if count == 0 {
+            s.dec_filter.to_owned()
+        } else {
+            format!("{} ({count})", s.dec_filter)
+        };
+        let header = egui::CollapsingHeader::new(label)
+            .id_salt("dec_only_filter")
+            .default_open(false);
+        #[cfg(test)]
+        let header = header.open(state.decrypt.filter_force_open_for_test.then_some(true));
+        header.show(ui, |ui| {
+            let resp = ui.add(
+                egui::TextEdit::multiline(&mut state.decrypt.only_filter_text)
+                    .desired_rows(2)
+                    .desired_width(f32::INFINITY)
+                    .hint_text(s.dec_glob_hint),
+            );
+            theme::clear_text_edit_undoer(ui.ctx(), resp.id);
+        });
+    } else if !state.decrypt.only_filter_text.trim().is_empty() {
+        ui.colored_label(ui.visuals().error_fg_color, s.err_only_multi);
+        if ui.button(s.btn_clear).clicked() {
+            state.decrypt.only_filter_text.zeroize();
+        }
+    }
     ui.add_space(12.0);
     ui.horizontal_wrapped(|ui| {
         if ui
@@ -241,6 +296,7 @@ pub fn ui(
             if let Some(req) = take_validated_decrypt_request(state, s) {
                 let (scope, job_cancel) = state.begin_transfer_job(s.status_dec_running, cancel);
                 worker::spawn_decrypt_scoped(
+                    req.only,
                     ctx.clone(),
                     tx.clone(),
                     job_cancel,
@@ -259,21 +315,7 @@ pub fn ui(
             .add(egui::Button::new(s.btn_add_to_queue).min_size(egui::vec2(120.0, 34.0)))
             .clicked()
         {
-            if let Some(req) = take_validated_decrypt_request(state, s) {
-                if state
-                    .try_enqueue_job(QueuedJobKind::Decrypt {
-                        vaults: req.vaults,
-                        use_recovery: req.use_recovery,
-                        secret: req.secret,
-                        keyfile: req.keyfile,
-                        keyfile_hash: None,
-                        output_dir: req.output_dir,
-                    })
-                    .is_ok()
-                {
-                    state.decrypt.vaults.clear();
-                }
-            }
+            enqueue_decrypt(state);
         }
     });
 }

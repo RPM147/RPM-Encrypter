@@ -4,6 +4,11 @@ pub mod atomic;
 pub mod audit;
 pub use audit::*;
 pub mod config;
+pub mod filter;
+pub use filter::{
+    ArchiveSelector, FrozenPathFilter, PathFilterBuilder, PathFilterConfig, DEV_OS_EXCLUDE_PRESET,
+    MAX_RPMIGNORE_BYTES, MAX_RPMIGNORE_RULES,
+};
 pub mod error;
 pub mod keyfile;
 pub use keyfile::{
@@ -14,9 +19,10 @@ pub mod packager;
 pub mod pipe;
 mod preview;
 pub use preview::{
-    extract_entry_to_memory_v5, extract_entry_to_memory_v5_with_options,
-    extract_entry_to_memory_v5_with_stealth_kdf,
-    extract_entry_to_memory_v5_with_stealth_kdf_and_threads, DEFAULT_PREVIEW_MAX_BYTES,
+    extract_entry_chunks_to_memory_v5_with_options, extract_entry_to_memory_v5,
+    extract_entry_to_memory_v5_with_options, extract_entry_to_memory_v5_with_stealth_kdf,
+    extract_entry_to_memory_v5_with_stealth_kdf_and_threads, validate_entry_path,
+    VerifiedEntryStream, DEFAULT_PREVIEW_MAX_BYTES, MAX_CAT_BYTES,
 };
 pub mod qr;
 pub use qr::render_qr_svg;
@@ -38,7 +44,9 @@ pub use config::{
 pub use error::StorageError;
 pub use launch::{parse_gui_launch_args, GuiLaunchIntent, LaunchTab};
 pub use packager::{
-    align_vault_and_folder_manifests, collect_directory_contents_manifest, UnpackLimits,
+    align_vault_and_folder_manifests, collect_directory_contents_manifest,
+    collect_directory_contents_manifest_with_filter, collect_manifest_with_filter,
+    pack_sources_with_filter, UnpackLimits,
 };
 pub use recovery_sheet::{
     render_recovery_share_card_html, render_recovery_sheet_html, suggested_recovery_share_filename,
@@ -68,15 +76,15 @@ pub use workflow::{
     encrypt_hidden_sources_v5_split, encrypt_hidden_sources_v5_split_with_threads,
     encrypt_hidden_sources_v5_split_with_threads_and_wipe_plan,
     encrypt_hidden_sources_v5_split_with_threads_custom_stealth_kdf,
-    encrypt_hidden_sources_v5_split_with_threads_for_wipe, encrypt_hidden_sources_v5_with_threads,
-    encrypt_hidden_sources_v5_with_threads_and_wipe_plan,
+    encrypt_hidden_sources_v5_split_with_threads_for_wipe, encrypt_hidden_sources_v5_with_filter,
+    encrypt_hidden_sources_v5_with_threads, encrypt_hidden_sources_v5_with_threads_and_wipe_plan,
     encrypt_hidden_sources_v5_with_threads_custom_stealth_kdf,
     encrypt_hidden_sources_v5_with_threads_for_wipe, encrypt_sources_v5, encrypt_sources_v5_split,
     encrypt_sources_v5_split_with_threads, encrypt_sources_v5_split_with_threads_and_wipe_plan,
     encrypt_sources_v5_split_with_threads_custom_stealth_kdf,
-    encrypt_sources_v5_split_with_threads_for_wipe, encrypt_sources_v5_with_threads,
-    encrypt_sources_v5_with_threads_and_wipe_plan,
+    encrypt_sources_v5_split_with_threads_for_wipe, encrypt_sources_v5_with_filter,
+    encrypt_sources_v5_with_threads, encrypt_sources_v5_with_threads_and_wipe_plan,
     encrypt_sources_v5_with_threads_custom_stealth_kdf, encrypt_sources_v5_with_threads_for_wipe,
     rekey_vault_v5, rekey_vault_v5_with_policy, repair_vault_v5, repair_vault_v5_with_threads,
-    unique_path, verify_encrypted_vault_for_wipe, DecryptSummary,
+    unique_path, verify_encrypted_vault_for_wipe, DecryptSummary, EncryptRunOptions,
 };

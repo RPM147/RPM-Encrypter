@@ -18,6 +18,7 @@ use tar::{Archive, Builder, EntryType, Header};
 use zeroize::Zeroizing;
 
 use crate::error::StorageError;
+use crate::filter::{ArchiveSelector, FrozenPathFilter, PathFilterBuilder, PathFilterConfig};
 use crate::split::{os_name_key, path_dedup_key, OsNameKey, PathDedupKey};
 use crate::wiper::{
     file_handle_info, long_fs_path, open_regular_nofollow_readonly, OpenRegularError,
@@ -199,6 +200,7 @@ pub fn assign_unique_roots(paths: &[PathBuf]) -> Vec<(PathBuf, String)> {
     let mut out = Vec::with_capacity(paths.len());
 
     for p in paths {
+        let p = crate::wiper::normalized_input(p);
         let base_name = p
             .file_name()
             .map(|s| s.to_string_lossy().into_owned())
@@ -228,7 +230,7 @@ pub fn assign_unique_roots(paths: &[PathBuf]) -> Vec<(PathBuf, String)> {
             idx += 1;
         }
         used.insert(chosen.to_lowercase());
-        out.push((p.clone(), chosen));
+        out.push((p.to_owned(), chosen));
     }
 
     out
@@ -247,6 +249,8 @@ fn sorted_children(
 
 #[allow(clippy::too_many_arguments)]
 fn collect_recursive(
+    root: &Path,
+    filter: &mut PathFilterBuilder,
     fs_path: &Path,
     arc_path: &str,
     limits: UnpackLimits,
@@ -262,7 +266,7 @@ fn collect_recursive(
     // after a write via another hard link. On Unix, probing file_type() first
     // can cost a second lstat when d_type is DT_UNKNOWN.
     let meta = fs::symlink_metadata(&fs_access)?;
-    let link = if on_skip.is_some() {
+    let link = if on_skip.is_some() || meta.is_dir() {
         crate::wiper::is_link_or_junction(fs_path, &meta)?
     } else {
         meta.file_type().is_symlink()
@@ -283,6 +287,9 @@ fn collect_recursive(
         if let Some(skip) = on_skip {
             skip(&format!("special non-regular entry skipped: {arc_path}"));
         }
+        return Ok(());
+    }
+    if filter.excludes(root, fs_path, meta.is_dir()) {
         return Ok(());
     }
     // A local comparison starts at the directory contents, outside the archive.
@@ -319,6 +326,7 @@ fn collect_recursive(
         });
         return Ok(());
     }
+    filter.load_directory(root, fs_path)?;
     let mut children = Vec::new();
     for entry in fs::read_dir(&fs_access)? {
         check_cancelled(cancel)?;
@@ -347,6 +355,8 @@ fn collect_recursive(
             format!("{arc_path}/{name}")
         };
         collect_recursive(
+            root,
+            filter,
             &child,
             &next_arc,
             limits,
@@ -366,10 +376,20 @@ pub fn collect_directory_contents_manifest(
     cancel: Option<&AtomicBool>,
     on_skip: &mut dyn FnMut(&str),
 ) -> Result<VaultMetadata, StorageError> {
+    collect_directory_contents_manifest_with_filter(dir, &PathFilterConfig::none(), cancel, on_skip)
+}
+pub fn collect_directory_contents_manifest_with_filter(
+    dir: &Path,
+    config: &PathFilterConfig,
+    cancel: Option<&AtomicBool>,
+    on_skip: &mut dyn FnMut(&str),
+) -> Result<VaultMetadata, StorageError> {
     let dir = crate::wiper::normalized_input(dir);
     let mut files = Vec::new();
     let mut original_size = 0;
     collect_recursive(
+        dir,
+        &mut PathFilterBuilder::new(config)?,
         dir,
         "",
         UnpackLimits::default(),
@@ -440,6 +460,16 @@ pub fn collect_manifest(
     compressed: bool,
     cancel: Option<&AtomicBool>,
 ) -> Result<VaultMetadata, StorageError> {
+    collect_manifest_with_filter(sources, compressed, &PathFilterConfig::none(), cancel)
+        .map(|(m, _)| m)
+}
+pub fn collect_manifest_with_filter(
+    sources: &[PathBuf],
+    compressed: bool,
+    config: &PathFilterConfig,
+    cancel: Option<&AtomicBool>,
+) -> Result<(VaultMetadata, FrozenPathFilter), StorageError> {
+    let mut filter = PathFilterBuilder::new(config)?;
     if sources.is_empty() {
         return Err(StorageError::InvalidPath("no sources provided".into()));
     }
@@ -459,6 +489,8 @@ pub fn collect_manifest(
     let mut total_bytes = 0u64;
     for (fs_path, arc_root) in &roots {
         collect_recursive(
+            fs_path,
+            &mut filter,
             fs_path,
             arc_root,
             limits,
@@ -488,15 +520,23 @@ pub fn collect_manifest(
         ("Archive".into(), "batch".into())
     };
 
-    Ok(VaultMetadata {
-        filename,
-        source_type,
-        original_size: total_bytes,
-        file_count: entries.len() as u64,
-        created_at: utc_now_rfc3339(),
-        compressed,
-        files: entries,
-    })
+    if entries.is_empty() && filter.has_rules() {
+        return Err(StorageError::InvalidInput(
+            "no files remain after applying exclusions".into(),
+        ));
+    }
+    Ok((
+        VaultMetadata {
+            filename,
+            source_type,
+            original_size: total_bytes,
+            file_count: entries.len() as u64,
+            created_at: utc_now_rfc3339(),
+            compressed,
+            files: entries,
+        },
+        filter.freeze(),
+    ))
 }
 
 const SOURCE_PROGRESS_STRIDE: u64 = 64 * 1024;
@@ -638,6 +678,7 @@ impl Read for PackFileReader<'_> {
 }
 
 struct PackState<'a, 'm> {
+    filter: &'a FrozenPathFilter,
     read_buf: Zeroizing<Vec<u8>>,
     limits: UnpackLimits,
     entries_seen: u64,
@@ -651,6 +692,7 @@ struct PackState<'a, 'm> {
 }
 
 fn append_recursive<W: Write>(
+    root: &Path,
     builder: &mut Builder<W>,
     fs_path: &Path,
     arc_path: &str,
@@ -667,11 +709,16 @@ fn append_recursive<W: Write>(
         }
     };
 
-    if meta.file_type().is_symlink() {
+    if meta.file_type().is_symlink()
+        || (meta.is_dir() && crate::wiper::is_link_or_junction(fs_path, &meta)?)
+    {
         (state.on_skip)(&format!("symlink skipped: {arc_path}"));
         return Ok(());
     }
 
+    if state.filter.excludes(root, fs_path, meta.is_dir()) {
+        return Ok(());
+    }
     if meta.is_file() {
         // Skip only exact output/staging files registered by the active writer for this run.
         if state
@@ -836,7 +883,7 @@ fn append_recursive<W: Write>(
                 )));
             }
             let next_arc = format!("{arc_path}/{name}");
-            append_recursive(builder, &child, &next_arc, dir_key.as_ref(), state)?;
+            append_recursive(root, builder, &child, &next_arc, dir_key.as_ref(), state)?;
         }
         return Ok(());
     }
@@ -890,6 +937,58 @@ pub(crate) fn pack_sources_with_options<W: Write>(
     excluded: Option<&OutputExclusion>,
     expected_manifest: Option<&[FileManifestEntry]>,
     capture_wipe_plan: bool,
+    on_skip: impl FnMut(&str),
+    on_source_bytes: impl FnMut(u64),
+) -> Result<PackedWipePlan, StorageError> {
+    pack_sources_filtered(
+        &FrozenPathFilter::default(),
+        sources,
+        writer,
+        compress,
+        limits,
+        cancel,
+        excluded,
+        expected_manifest,
+        capture_wipe_plan,
+        on_skip,
+        on_source_bytes,
+    )
+}
+/// Pack using the snapshot returned by collect_manifest_with_filter.
+pub fn pack_sources_with_filter<W: Write>(
+    sources: &[PathBuf],
+    writer: W,
+    manifest: &VaultMetadata,
+    filter: &FrozenPathFilter,
+    cancel: Option<&AtomicBool>,
+    on_skip: impl FnMut(&str),
+) -> Result<(), StorageError> {
+    pack_sources_filtered(
+        filter,
+        sources,
+        writer,
+        manifest.compressed,
+        UnpackLimits::default(),
+        cancel,
+        None,
+        Some(&manifest.files),
+        false,
+        on_skip,
+        |_| {},
+    )
+    .map(|_| ())
+}
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn pack_sources_filtered<W: Write>(
+    filter: &FrozenPathFilter,
+    sources: &[PathBuf],
+    writer: W,
+    compress: bool,
+    limits: UnpackLimits,
+    cancel: Option<&AtomicBool>,
+    excluded: Option<&OutputExclusion>,
+    expected_manifest: Option<&[FileManifestEntry]>,
+    capture_wipe_plan: bool,
     mut on_skip: impl FnMut(&str),
     mut on_source_bytes: impl FnMut(u64),
 ) -> Result<PackedWipePlan, StorageError> {
@@ -902,6 +1001,7 @@ pub(crate) fn pack_sources_with_options<W: Write>(
             .collect::<HashMap<_, _>>()
     });
     let mut state = PackState {
+        filter,
         read_buf: Zeroizing::new(vec![0; 256 * 1024]),
         limits,
         entries_seen: 0,
@@ -918,7 +1018,14 @@ pub(crate) fn pack_sources_with_options<W: Write>(
         let enc = GzEncoder::new(writer, Compression::default());
         let mut builder = Builder::new(enc);
         for (fs_path, arc_root) in roots {
-            append_recursive(&mut builder, &fs_path, &arc_root, None, &mut state)?;
+            append_recursive(
+                &fs_path,
+                &mut builder,
+                &fs_path,
+                &arc_root,
+                None,
+                &mut state,
+            )?;
         }
         let enc = builder.into_inner()?;
         let inner = enc.finish()?;
@@ -929,7 +1036,14 @@ pub(crate) fn pack_sources_with_options<W: Write>(
             buf: Zeroizing::new(Vec::with_capacity(PIPE_MAX_CHUNK_BYTES)),
         });
         for (fs_path, arc_root) in roots {
-            append_recursive(&mut builder, &fs_path, &arc_root, None, &mut state)?;
+            append_recursive(
+                &fs_path,
+                &mut builder,
+                &fs_path,
+                &arc_root,
+                None,
+                &mut state,
+            )?;
         }
         builder.into_inner()?.flush()?;
     }
@@ -1085,29 +1199,6 @@ pub fn normalize_archive_selector(raw: &str) -> String {
         .join("/")
 }
 
-fn build_selector_set(selected_paths: &[String]) -> Result<HashSet<String>, StorageError> {
-    let set: HashSet<String> = selected_paths
-        .iter()
-        .map(|s| normalize_archive_selector(s))
-        .filter(|s| !s.is_empty())
-        .collect();
-    if set.is_empty() {
-        return Err(StorageError::InvalidPath(
-            "no valid archive paths selected for extraction".into(),
-        ));
-    }
-    Ok(set)
-}
-
-fn matches_selector(rel_unix: &str, selected: &HashSet<String>) -> bool {
-    if selected.contains(rel_unix) {
-        return true;
-    }
-    rel_unix
-        .match_indices('/')
-        .any(|(end, _)| selected.contains(&rel_unix[..end]))
-}
-
 fn create_unpack_dirs(path: &Path) -> io::Result<()> {
     let mut builder = fs::DirBuilder::new();
     #[cfg(unix)]
@@ -1122,7 +1213,7 @@ fn unpack_tar_stream<R: Read>(
     reader: R,
     dest_dir: &Path,
     limits: UnpackLimits,
-    filter: Option<&HashSet<String>>,
+    filter: Option<&ArchiveSelector>,
     cancel: Option<&AtomicBool>,
     mut on_bytes: Option<&mut dyn FnMut(u64)>,
 ) -> Result<u64, StorageError> {
@@ -1149,7 +1240,7 @@ fn unpack_tar_stream<R: Read>(
         let is_dir = entry.header().entry_type() == EntryType::Directory;
         if let Some(selected) = filter {
             let rel_unix = rel.to_string_lossy().replace('\\', "/");
-            if !matches_selector(&rel_unix, selected) {
+            if !selected.matches_entry(&rel_unix, is_dir) {
                 if !is_dir && entry.size() > 0 {
                     if let Some(ref mut cb) = on_bytes {
                         cb(entry.size());
@@ -1355,7 +1446,7 @@ pub(crate) fn with_tar_reader<R: Read, T>(
     Ok(result)
 }
 
-/// Safely unpack only the entries matching `selected_paths` (exact file or folder prefix)
+/// Safely unpack only the entries matching `selected_paths` (literal prefixes or globs)
 /// while still validating every entry header for Tar-Slip, symlinks, and bomb limits.
 pub fn unpack_vault_stream_selected<R: Read>(
     reader: R,
@@ -1369,7 +1460,7 @@ pub fn unpack_vault_stream_selected<R: Read>(
         reader,
         dest_dir,
         compressed,
-        selected_paths,
+        &ArchiveSelector::patterns(selected_paths)?,
         limits,
         cancel,
         |_| {},
@@ -1380,18 +1471,17 @@ pub(crate) fn unpack_vault_stream_selected_with_progress<R: Read>(
     reader: R,
     dest_dir: &Path,
     compressed: bool,
-    selected_paths: &[String],
+    filter: &ArchiveSelector,
     limits: UnpackLimits,
     cancel: Option<&AtomicBool>,
     mut on_bytes: impl FnMut(u64),
 ) -> Result<u64, StorageError> {
-    let filter = build_selector_set(selected_paths)?;
     with_tar_reader(reader, compressed, limits, cancel, |tar| {
         unpack_tar_stream(
             tar,
             dest_dir,
             limits,
-            Some(&filter),
+            Some(filter),
             cancel,
             Some(&mut on_bytes),
         )
@@ -1779,4 +1869,32 @@ fn tar_extension_budget_precedes_payload_allocation() {
         assert!(matches!(err, StorageError::LimitExceeded(_)), "{err}");
         assert!(input.get_ref().1.limit() > 900_000);
     }
+}
+
+#[test]
+fn packager_selective_globs_extract_only_matching_tar_entries() {
+    let tmp = tempfile::tempdir().unwrap();
+    let docs = tmp.path().join("docs");
+    fs::create_dir_all(docs.join("sub")).unwrap();
+    for file in ["sub/file.txt", "sub/note.md", "readme.md", "other.bin"] {
+        fs::write(docs.join(file), file).unwrap();
+    }
+    let mut tar = vec![];
+    pack_sources(&[docs], &mut tar, false, None, |_| {}).unwrap();
+    let out = tmp.path().join("selected");
+    let count = unpack_vault_stream_selected(
+        tar.as_slice(),
+        &out,
+        false,
+        &["*.txt".into(), "docs/**/*.md".into()],
+        UnpackLimits::default(),
+        None,
+    )
+    .unwrap();
+    assert_eq!(count, 3);
+    assert_eq!(
+        fs::read(out.join("docs/sub/file.txt")).unwrap(),
+        b"sub/file.txt"
+    );
+    assert!(!out.join("docs/other.bin").exists());
 }

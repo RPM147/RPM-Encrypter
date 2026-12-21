@@ -18,18 +18,15 @@ use rpm_storage::config::AppLanguage;
 use rpm_storage::{
     check_compartment_sources, check_vault_integrity_with_parts_threads_and_cancel,
     check_wipe_targets, decrypt_vault_v5_with_options, discover_split_parts,
-    encrypt_hidden_sources_v5_split_with_threads,
-    encrypt_hidden_sources_v5_split_with_threads_for_wipe, encrypt_hidden_sources_v5_with_threads,
-    encrypt_hidden_sources_v5_with_threads_for_wipe, encrypt_sources_v5_split_with_threads,
-    encrypt_sources_v5_split_with_threads_for_wipe, encrypt_sources_v5_with_threads,
-    encrypt_sources_v5_with_threads_for_wipe, extract_entry_to_memory_v5_with_options,
-    join_vault_parts, open_vault_reader, rekey_vault_v5_with_policy, repair_vault_v5_with_threads,
-    split_vault_file, unique_path, unique_split_base, verify_encrypted_vault_for_wipe,
-    PackedWipePlan, SecureWiper, StorageError, WipePreservedReason, WipeReport,
+    encrypt_hidden_sources_v5_with_filter, encrypt_sources_v5_with_filter,
+    extract_entry_to_memory_v5_with_options, join_vault_parts, open_vault_reader,
+    rekey_vault_v5_with_policy, repair_vault_v5_with_threads, split_vault_file, unique_path,
+    unique_split_base, verify_encrypted_vault_for_wipe, EncryptRunOptions, PackedWipePlan,
+    PathFilterConfig, SecureWiper, StorageError, WipePreservedReason, WipeReport,
 };
 use zeroize::Zeroizing;
 
-use crate::estimator::{scan_sources_sync, SourceSizeSummary};
+use crate::estimator::{scan_sources_sync_with_filter, SourceSizeSummary};
 use crate::progress::{TransferMeter, TransferSnapshot};
 use crate::queue::{QueuedJob, QueuedJobKind};
 use crate::state::{ExpensiveKdfPrompt, ExpensiveKdfRetry, WorkerUpdate};
@@ -879,6 +876,7 @@ pub fn spawn_encrypt_with_split_and_threads(
     lang: AppLanguage,
 ) {
     spawn_encrypt_scoped(
+        PathFilterConfig::none(),
         ctx,
         tx,
         cancel,
@@ -903,6 +901,7 @@ pub fn spawn_encrypt_with_split_and_threads(
 
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn spawn_encrypt_scoped(
+    filter: PathFilterConfig,
     ctx: egui::Context,
     tx: mpsc::Sender<WorkerUpdate>,
     cancel: Arc<AtomicBool>,
@@ -924,6 +923,7 @@ pub(crate) fn spawn_encrypt_scoped(
     lang: AppLanguage,
 ) {
     spawn_encrypt_scoped_with_keyfile_hash(
+        filter,
         ctx,
         tx,
         cancel,
@@ -949,6 +949,7 @@ pub(crate) fn spawn_encrypt_scoped(
 
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn spawn_encrypt_scoped_with_keyfile_hash(
+    filter: PathFilterConfig,
     ctx: egui::Context,
     tx: mpsc::Sender<WorkerUpdate>,
     cancel: Arc<AtomicBool>,
@@ -1080,69 +1081,24 @@ pub(crate) fn spawn_encrypt_scoped_with_keyfile_hash(
             send_scoped(&tx_skip, &ctx_skip, scope, WorkerUpdate::Log(line));
         };
 
-        let res = if let Some(part_bytes) = split_part_bytes {
-            if secure_wipe {
-                encrypt_sources_v5_split_with_threads_for_wipe(
-                    &sources,
-                    &out_vault,
-                    part_bytes,
-                    password.as_bytes(),
-                    &opts,
-                    threads,
-                    progress,
-                    Arc::clone(&cancel),
-                    on_skip,
-                )
-                .map(|(_summary, meta, parts, plan, verify)| (meta, parts, plan, Some(verify)))
-            } else {
-                encrypt_sources_v5_split_with_threads(
-                    &sources,
-                    &out_vault,
-                    part_bytes,
-                    password.as_bytes(),
-                    &opts,
-                    threads,
-                    progress,
-                    Arc::clone(&cancel),
-                    on_skip,
-                )
-                .map(|(_summary, meta, parts)| (meta, parts, PackedWipePlan::default(), None))
-            }
-        } else if secure_wipe {
-            encrypt_sources_v5_with_threads_for_wipe(
-                &sources,
-                &out_vault,
-                password.as_bytes(),
-                &opts,
-                threads,
-                progress,
-                Arc::clone(&cancel),
-                on_skip,
-            )
-            .map(|(_summary, meta, plan, verify)| {
-                (meta, vec![out_vault.clone()], plan, Some(verify))
-            })
-        } else {
-            encrypt_sources_v5_with_threads(
-                &sources,
-                &out_vault,
-                password.as_bytes(),
-                &opts,
-                threads,
-                progress,
-                Arc::clone(&cancel),
-                on_skip,
-            )
-            .map(|(_summary, meta)| {
-                (
-                    meta,
-                    vec![out_vault.clone()],
-                    PackedWipePlan::default(),
-                    None,
-                )
-            })
+        let settings = EncryptRunOptions {
+            filter: &filter,
+            split_part_bytes,
+            threads,
+            capture_wipe_plan: secure_wipe,
+            allow_custom_stealth_kdf: false,
         };
-
+        let res = encrypt_sources_v5_with_filter(
+            &sources,
+            &out_vault,
+            password.as_bytes(),
+            &opts,
+            &settings,
+            progress,
+            Arc::clone(&cancel),
+            on_skip,
+        )
+        .map(|(_, meta, parts, plan, verify)| (meta, parts, plan, secure_wipe.then_some(verify)));
         match res {
             Ok((meta, outputs, wipe_plan, verify_material)) => {
                 if cancel.load(Ordering::Relaxed) {
@@ -1415,6 +1371,7 @@ pub fn spawn_encrypt_hidden_with_split_and_threads(
     lang: AppLanguage,
 ) {
     spawn_encrypt_hidden_scoped(
+        PathFilterConfig::none(),
         ctx,
         tx,
         cancel,
@@ -1443,6 +1400,7 @@ pub fn spawn_encrypt_hidden_with_split_and_threads(
 
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn spawn_encrypt_hidden_scoped(
+    filter: PathFilterConfig,
     ctx: egui::Context,
     tx: mpsc::Sender<WorkerUpdate>,
     cancel: Arc<AtomicBool>,
@@ -1468,6 +1426,7 @@ pub(crate) fn spawn_encrypt_hidden_scoped(
     lang: AppLanguage,
 ) {
     spawn_encrypt_hidden_scoped_with_keyfile_hashes(
+        filter,
         ctx,
         tx,
         cancel,
@@ -1498,6 +1457,7 @@ pub(crate) fn spawn_encrypt_hidden_scoped(
 
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn spawn_encrypt_hidden_scoped_with_keyfile_hashes(
+    filter: PathFilterConfig,
     ctx: egui::Context,
     tx: mpsc::Sender<WorkerUpdate>,
     cancel: Arc<AtomicBool>,
@@ -1676,83 +1636,28 @@ pub(crate) fn spawn_encrypt_hidden_scoped_with_keyfile_hashes(
             send_scoped(&tx_skip, &ctx_skip, scope, WorkerUpdate::Log(line));
         };
 
-        let res = if let Some(part_bytes) = split_part_bytes {
-            if secure_wipe {
-                encrypt_hidden_sources_v5_split_with_threads_for_wipe(
-                    &decoy_sources,
-                    &hidden_sources,
-                    &out_vault,
-                    part_bytes,
-                    decoy_password.as_bytes(),
-                    hidden_password.as_bytes(),
-                    &opts,
-                    threads,
-                    progress,
-                    Arc::clone(&cancel),
-                    on_skip,
-                )
-                .map(|(summary, d, h, parts, plan, verify)| {
-                    (summary, d, h, parts, plan, Some(verify))
-                })
-            } else {
-                encrypt_hidden_sources_v5_split_with_threads(
-                    &decoy_sources,
-                    &hidden_sources,
-                    &out_vault,
-                    part_bytes,
-                    decoy_password.as_bytes(),
-                    hidden_password.as_bytes(),
-                    &opts,
-                    threads,
-                    progress,
-                    Arc::clone(&cancel),
-                    on_skip,
-                )
-                .map(|(summary, d, h, parts)| {
-                    (summary, d, h, parts, PackedWipePlan::default(), None)
-                })
-            }
-        } else if secure_wipe {
-            encrypt_hidden_sources_v5_with_threads_for_wipe(
-                &decoy_sources,
-                &hidden_sources,
-                &out_vault,
-                decoy_password.as_bytes(),
-                hidden_password.as_bytes(),
-                &opts,
-                threads,
-                progress,
-                Arc::clone(&cancel),
-                on_skip,
-            )
-            .map(|(summary, d, h, plan, verify)| {
-                (summary, d, h, vec![out_vault.clone()], plan, Some(verify))
-            })
-        } else {
-            encrypt_hidden_sources_v5_with_threads(
-                &decoy_sources,
-                &hidden_sources,
-                &out_vault,
-                decoy_password.as_bytes(),
-                hidden_password.as_bytes(),
-                &opts,
-                threads,
-                progress,
-                Arc::clone(&cancel),
-                on_skip,
-            )
-            .map(|(summary, d, h)| {
-                (
-                    summary,
-                    d,
-                    h,
-                    vec![out_vault.clone()],
-                    PackedWipePlan::default(),
-                    None,
-                )
-            })
+        let settings = EncryptRunOptions {
+            filter: &filter,
+            split_part_bytes,
+            threads,
+            capture_wipe_plan: secure_wipe,
+            allow_custom_stealth_kdf: false,
         };
-
+        let res = encrypt_hidden_sources_v5_with_filter(
+            &decoy_sources,
+            &hidden_sources,
+            &out_vault,
+            decoy_password.as_bytes(),
+            hidden_password.as_bytes(),
+            &opts,
+            &settings,
+            progress,
+            Arc::clone(&cancel),
+            on_skip,
+        )
+        .map(|(summary, d, h, parts, plan, verify)| {
+            (summary, d, h, parts, plan, secure_wipe.then_some(verify))
+        });
         match res {
             Ok((summary, decoy_meta, hidden_meta, outputs, wipe_plan, verify_material)) => {
                 if cancel.load(Ordering::Relaxed) {
@@ -1946,6 +1851,7 @@ pub fn spawn_decrypt_with_threads(
     lang: AppLanguage,
 ) {
     spawn_decrypt_scoped(
+        Default::default(),
         ctx,
         tx,
         cancel,
@@ -1962,6 +1868,7 @@ pub fn spawn_decrypt_with_threads(
 
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn spawn_decrypt_scoped(
+    only: Zeroizing<Vec<String>>,
     ctx: egui::Context,
     tx: mpsc::Sender<WorkerUpdate>,
     cancel: Arc<AtomicBool>,
@@ -1975,6 +1882,7 @@ pub(crate) fn spawn_decrypt_scoped(
     lang: AppLanguage,
 ) {
     spawn_decrypt_scoped_with_options(
+        only,
         ctx,
         tx,
         cancel,
@@ -1993,6 +1901,7 @@ pub(crate) fn spawn_decrypt_scoped(
 
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn spawn_decrypt_scoped_with_options(
+    only: Zeroizing<Vec<String>>,
     ctx: egui::Context,
     tx: mpsc::Sender<WorkerUpdate>,
     cancel: Arc<AtomicBool>,
@@ -2014,6 +1923,15 @@ pub(crate) fn spawn_decrypt_scoped_with_options(
                 &ctx,
                 scope,
                 WorkerUpdate::Error(cancelled_status_msg(lang)),
+            );
+            return;
+        }
+        if vaults.len() > 1 && !only.is_empty() {
+            send_scoped(
+                &tx,
+                &ctx,
+                scope,
+                WorkerUpdate::Error(crate::i18n::strings(lang).err_only_multi.into()),
             );
             return;
         }
@@ -2087,7 +2005,7 @@ pub(crate) fn spawn_decrypt_scoped_with_options(
                 vault,
                 &root_out,
                 auth,
-                None,
+                (!only.is_empty()).then_some(only.as_slice()),
                 &rpm_core::STEALTH_KDF_PARAMS,
                 threads,
                 rpm_core::header::KdfPolicy::Interactive(&approvals[0]),
@@ -2133,6 +2051,7 @@ pub(crate) fn spawn_decrypt_scoped_with_options(
                             parallelism,
                             is_padded,
                             retry: ExpensiveKdfRetry::Decrypt {
+                                only,
                                 vaults: remaining_vaults,
                                 use_recovery,
                                 secret,
@@ -3034,11 +2953,18 @@ pub(crate) fn spawn_selective_extract_scoped_with_options(
 
         let progress = make_progress_cb(tx.clone(), ctx.clone(), scope, None);
 
-        match decrypt_vault_v5_with_options(
+        let selector = match rpm_storage::ArchiveSelector::literal_paths(&selected_paths) {
+            Ok(selector) => selector,
+            Err(err) => {
+                send_scoped(&tx, &ctx, scope, WorkerUpdate::Error(err.to_string()));
+                return;
+            }
+        };
+        match rpm_storage::workflow::decrypt_vault_v5_with_selector(
             &vault,
             &root_out,
             auth,
-            Some(&selected_paths),
+            Some(selector),
             &rpm_core::STEALTH_KDF_PARAMS,
             threads,
             rpm_core::header::KdfPolicy::Interactive(&approvals[0]),
@@ -3635,7 +3561,16 @@ pub fn spawn_source_scan(
     outer_sources: Vec<PathBuf>,
     hidden_sources: Vec<PathBuf>,
 ) {
-    spawn_source_scan_scoped(ctx, tx, cancel, gen, outer_sources, hidden_sources, None);
+    spawn_source_scan_scoped(
+        ctx,
+        tx,
+        cancel,
+        gen,
+        outer_sources,
+        hidden_sources,
+        PathFilterConfig::none(),
+        None,
+    );
 }
 
 pub(crate) fn spawn_guarded_source_scan_worker<F>(
@@ -3686,6 +3621,7 @@ pub(crate) fn spawn_guarded_source_scan_worker<F>(
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn spawn_source_scan_scoped(
     ctx: egui::Context,
     tx: mpsc::Sender<WorkerUpdate>,
@@ -3693,17 +3629,20 @@ pub(crate) fn spawn_source_scan_scoped(
     gen: u64,
     outer_sources: Vec<PathBuf>,
     hidden_sources: Vec<PathBuf>,
+    filter: PathFilterConfig,
     scope: Option<WorkerScope>,
 ) {
     let cancel_run = Arc::clone(&cancel);
     spawn_guarded_source_scan_worker(tx.clone(), ctx.clone(), cancel, gen, scope, move || {
-        let Some(outer) = scan_sources_sync(&outer_sources, &cancel_run) else {
+        let Some(outer) = scan_sources_sync_with_filter(&outer_sources, &filter, &cancel_run)
+        else {
             return;
         };
         let hidden = if hidden_sources.is_empty() {
             SourceSizeSummary::default()
         } else {
-            let Some(h) = scan_sources_sync(&hidden_sources, &cancel_run) else {
+            let Some(h) = scan_sources_sync_with_filter(&hidden_sources, &filter, &cancel_run)
+            else {
                 return;
             };
             h
@@ -3916,6 +3855,7 @@ pub(crate) fn spawn_queued_job_scoped(
     let s = crate::i18n::strings(lang);
     match job.kind {
         QueuedJobKind::Encrypt {
+            filter,
             sources,
             password,
             recovery_entropy,
@@ -3932,6 +3872,7 @@ pub(crate) fn spawn_queued_job_scoped(
             kdf,
         } => {
             spawn_encrypt_scoped_with_keyfile_hash(
+                filter,
                 ctx,
                 tx,
                 cancel,
@@ -3956,6 +3897,7 @@ pub(crate) fn spawn_queued_job_scoped(
             s.status_enc_running
         }
         QueuedJobKind::EncryptHidden {
+            filter,
             decoy_sources,
             hidden_sources,
             decoy_password,
@@ -3977,6 +3919,7 @@ pub(crate) fn spawn_queued_job_scoped(
             kdf,
         } => {
             spawn_encrypt_hidden_scoped_with_keyfile_hashes(
+                filter,
                 ctx,
                 tx,
                 cancel,
@@ -4006,6 +3949,7 @@ pub(crate) fn spawn_queued_job_scoped(
             s.status_enc_hidden_running
         }
         QueuedJobKind::Decrypt {
+            only,
             vaults,
             use_recovery,
             secret,
@@ -4014,6 +3958,7 @@ pub(crate) fn spawn_queued_job_scoped(
             output_dir,
         } => {
             spawn_decrypt_scoped_with_options(
+                only,
                 ctx,
                 tx,
                 cancel,
@@ -4366,6 +4311,7 @@ mod key_policy_tests {
             let (tx, rx) = mpsc::channel();
             spawn_decrypt_scoped_with_options(
                 Default::default(),
+                Default::default(),
                 tx,
                 Arc::default(),
                 None,
@@ -4406,6 +4352,7 @@ mod key_policy_tests {
         fs::write(&key, b"other").unwrap();
         let (tx, rx) = mpsc::channel();
         spawn_encrypt_scoped_with_keyfile_hash(
+            PathFilterConfig::none(),
             Default::default(),
             tx,
             Arc::default(),

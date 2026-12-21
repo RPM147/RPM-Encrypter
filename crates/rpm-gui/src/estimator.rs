@@ -13,10 +13,13 @@ use crate::state::{
 };
 
 pub const MAX_SCAN_ENTRIES: u64 = 250_000;
+pub const MAX_EXCLUDED_SCAN_ENTRIES: u64 = 50_000;
 pub const RS_HEADER_BYTES: u64 = 48;
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct SourceSizeSummary {
+    pub excluded_files: u64,
+    pub excluded_bytes: u64,
     pub file_count: u64,
     pub dir_count: u64,
     pub raw_bytes: u64,
@@ -31,86 +34,163 @@ impl SourceSizeSummary {
     }
 }
 
-fn scan_path_recursive(
-    path: &std::path::Path,
-    summary: &mut SourceSizeSummary,
-    cancel: &AtomicBool,
-) -> Option<()> {
-    if cancel.load(Ordering::Relaxed) {
-        return None;
-    }
-    if summary.total_entries() >= MAX_SCAN_ENTRIES {
-        summary.truncated = true;
-        return Some(());
-    }
-    let meta = match fs::symlink_metadata(path) {
-        Ok(m) => m,
-        Err(_) => {
-            summary.unreadable_entries = summary.unreadable_entries.saturating_add(1);
-            return Some(());
-        }
-    };
-    if meta.file_type().is_symlink() {
-        summary.skipped_symlinks = summary.skipped_symlinks.saturating_add(1);
-        return Some(());
-    }
-    if meta.is_file() {
-        summary.file_count = summary.file_count.saturating_add(1);
-        summary.raw_bytes = summary.raw_bytes.saturating_add(meta.len());
-        return Some(());
-    }
-    if meta.is_dir() {
-        summary.dir_count = summary.dir_count.saturating_add(1);
-        let entries = match fs::read_dir(path) {
-            Ok(iter) => iter,
-            Err(_) => {
-                summary.unreadable_entries = summary.unreadable_entries.saturating_add(1);
+struct Scan<'a> {
+    summary: SourceSizeSummary,
+    filter: rpm_storage::PathFilterBuilder,
+    cancel: &'a AtomicBool,
+    visited: u64,
+    excluded_visited: u64,
+}
+impl Scan<'_> {
+    // The packager never enters excluded directories. Count their contents
+    // best-effort without consuming the included scan's budget or diagnostics.
+    fn count_excluded(
+        &mut self,
+        path: &std::path::Path,
+        meta: &fs::Metadata,
+        depth: usize,
+    ) -> Option<()> {
+        if meta.is_file() {
+            self.summary.excluded_files += 1;
+            self.summary.excluded_bytes = self.summary.excluded_bytes.saturating_add(meta.len());
+        } else if meta.is_dir()
+            && self.excluded_visited < MAX_EXCLUDED_SCAN_ENTRIES
+            && depth < rpm_storage::UnpackLimits::default().max_path_depth
+            && rpm_storage::is_real_directory(path)
+        {
+            let Ok(entries) = fs::read_dir(path) else {
                 return Some(());
-            }
-        };
-        for entry in entries {
-            if cancel.load(Ordering::Relaxed) {
-                return None;
-            }
-            if summary.total_entries() >= MAX_SCAN_ENTRIES {
-                summary.truncated = true;
-                break;
-            }
-            match entry {
-                Ok(dir_entry) => match dir_entry.metadata() {
-                    Ok(m) if m.file_type().is_symlink() => {
-                        summary.skipped_symlinks = summary.skipped_symlinks.saturating_add(1)
-                    }
-                    Ok(m) if m.is_file() => {
-                        summary.file_count = summary.file_count.saturating_add(1);
-                        summary.raw_bytes = summary.raw_bytes.saturating_add(m.len());
-                    }
-                    Ok(m) if m.is_dir() => scan_path_recursive(&dir_entry.path(), summary, cancel)?,
-                    Ok(_) => {}
-                    Err(_) => {
-                        summary.unreadable_entries = summary.unreadable_entries.saturating_add(1)
-                    }
-                },
-                Err(_) => {
-                    summary.unreadable_entries = summary.unreadable_entries.saturating_add(1);
+            };
+            for entry in entries {
+                if self.cancel.load(Ordering::Relaxed) {
+                    return None;
+                }
+                if self.excluded_visited >= MAX_EXCLUDED_SCAN_ENTRIES {
+                    break;
+                }
+                self.excluded_visited += 1;
+                let Ok(entry) = entry else {
+                    continue;
+                };
+                let child = entry.path();
+                if let Ok(meta) = fs::symlink_metadata(&child) {
+                    self.count_excluded(&child, &meta, depth + 1)?;
                 }
             }
         }
+        Some(())
     }
-    Some(())
+
+    fn visit(
+        &mut self,
+        root: &std::path::Path,
+        path: &std::path::Path,
+        depth: usize,
+    ) -> Option<()> {
+        if self.cancel.load(Ordering::Relaxed) {
+            return None;
+        }
+        if depth > rpm_storage::UnpackLimits::default().max_path_depth {
+            return Some(());
+        }
+        let meta = fs::symlink_metadata(path);
+        if self
+            .filter
+            .excludes(root, path, meta.as_ref().is_ok_and(fs::Metadata::is_dir))
+        {
+            if self.excluded_visited >= MAX_EXCLUDED_SCAN_ENTRIES {
+                return Some(());
+            }
+            self.excluded_visited += 1;
+            if let Ok(meta) = meta {
+                return self.count_excluded(path, &meta, depth);
+            }
+            return Some(());
+        }
+        if self.visited >= MAX_SCAN_ENTRIES {
+            self.summary.truncated = true;
+            return Some(());
+        }
+        self.visited += 1;
+        let Ok(meta) = meta else {
+            self.summary.unreadable_entries += 1;
+            return Some(());
+        };
+        if meta.file_type().is_symlink() || (meta.is_dir() && !rpm_storage::is_real_directory(path))
+        {
+            self.summary.skipped_symlinks += 1;
+            return Some(());
+        }
+        if meta.is_file() {
+            self.summary.file_count += 1;
+            self.summary.raw_bytes = self.summary.raw_bytes.saturating_add(meta.len());
+        } else if meta.is_dir() {
+            self.summary.dir_count += 1;
+            if depth == rpm_storage::UnpackLimits::default().max_path_depth {
+                return Some(());
+            }
+            if self.filter.load_directory(root, path).is_err() {
+                self.summary.unreadable_entries += 1;
+                self.summary.truncated = true;
+                return Some(());
+            }
+            let Ok(entries) = fs::read_dir(path) else {
+                self.summary.unreadable_entries += 1;
+                return Some(());
+            };
+            for entry in entries {
+                if self.cancel.load(Ordering::Relaxed) {
+                    return None;
+                }
+                match entry {
+                    Ok(entry) => self.visit(root, &entry.path(), depth + 1)?,
+                    Err(_) => {
+                        if self.visited >= MAX_SCAN_ENTRIES {
+                            self.summary.truncated = true;
+                            break;
+                        }
+                        self.visited += 1;
+                        self.summary.unreadable_entries += 1;
+                    }
+                }
+                if self.summary.truncated {
+                    break;
+                }
+            }
+        }
+        Some(())
+    }
 }
 
-/// Recursively measure files and directories without following symlinks (matching `packager.rs`).
-/// Returns `None` if cancelled before completion.
 pub fn scan_sources_sync(paths: &[PathBuf], cancel: &AtomicBool) -> Option<SourceSizeSummary> {
-    let mut summary = SourceSizeSummary::default();
+    scan_sources_sync_with_filter(paths, &rpm_storage::PathFilterConfig::none(), cancel)
+}
+pub fn scan_sources_sync_with_filter(
+    paths: &[PathBuf],
+    filter: &rpm_storage::PathFilterConfig,
+    cancel: &AtomicBool,
+) -> Option<SourceSizeSummary> {
+    let Ok(filter) = rpm_storage::PathFilterBuilder::new(filter) else {
+        return Some(SourceSizeSummary {
+            truncated: true,
+            unreadable_entries: 1,
+            ..Default::default()
+        });
+    };
+    let mut scan = Scan {
+        summary: Default::default(),
+        filter,
+        cancel,
+        visited: 0,
+        excluded_visited: 0,
+    };
     for path in paths {
-        scan_path_recursive(path, &mut summary, cancel)?;
-        if summary.truncated {
+        scan.visit(path, path, 1)?;
+        if scan.summary.truncated {
             break;
         }
     }
-    Some(summary)
+    Some(scan.summary)
 }
 
 /// Exact Reed-Solomon envelope size in bytes for an inner Vault v5 byte stream of `inner_bytes`.
@@ -327,4 +407,104 @@ pub fn estimate_encrypt_preflight_with_split(
         fit,
         split,
     }
+}
+
+#[test]
+fn excluded_budget_and_depth_limits_do_not_truncate_other_branches() {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path();
+    let target = root.join("target");
+    let deep = root.join("deep");
+    for dir in [&target, &deep] {
+        fs::create_dir(dir).unwrap();
+        fs::write(dir.join("a"), b"x").unwrap();
+        fs::write(dir.join("b"), b"x").unwrap();
+    }
+    let sibling = root.join("included");
+    let next = root.join("next");
+    fs::write(&sibling, b"123").unwrap();
+    fs::write(&next, b"45").unwrap();
+    let mut scan = Scan {
+        summary: Default::default(),
+        filter: rpm_storage::PathFilterBuilder::new(&rpm_storage::PathFilterConfig {
+            use_dev_preset: true,
+            ..Default::default()
+        })
+        .unwrap(),
+        cancel: &AtomicBool::new(false),
+        visited: 0,
+        // Exercise the boundary without creating 50,000 files.
+        excluded_visited: MAX_EXCLUDED_SCAN_ENTRIES - 2,
+    };
+    scan.visit(root, &target, 2).unwrap();
+    assert_eq!(scan.excluded_visited, MAX_EXCLUDED_SCAN_ENTRIES);
+    assert_eq!(scan.visited, 0);
+    assert_eq!(scan.summary.excluded_files, 1);
+    scan.visit(
+        root,
+        &deep,
+        rpm_storage::UnpackLimits::default().max_path_depth,
+    )
+    .unwrap();
+    scan.visit(root, &sibling, 2).unwrap();
+    scan.visit(&next, &next, 1).unwrap();
+    assert!(!scan.summary.truncated);
+    assert_eq!((scan.summary.file_count, scan.summary.raw_bytes), (2, 5));
+}
+
+#[cfg(any(unix, windows))]
+#[test]
+fn excluded_links_do_not_raise_scan_warnings() {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path();
+    let excluded = root.join("node_modules");
+    fs::create_dir(&excluded).unwrap();
+    fs::write(root.join("included"), b"data").unwrap();
+    for name in ["one", "two"] {
+        let link = excluded.join(name);
+        #[cfg(unix)]
+        std::os::unix::fs::symlink("../included", link).unwrap();
+        #[cfg(windows)]
+        if let Err(err) = std::os::windows::fs::symlink_file(root.join("included"), link) {
+            if err.raw_os_error() == Some(1314) {
+                return; // Windows without symlink privileges
+            }
+            panic!("{err}");
+        }
+    }
+    let filter = rpm_storage::PathFilterConfig {
+        use_dev_preset: true,
+        ..Default::default()
+    };
+    let summary =
+        scan_sources_sync_with_filter(&[root.to_owned()], &filter, &AtomicBool::new(false))
+            .unwrap();
+    assert_eq!(summary.skipped_symlinks, 0);
+    assert_eq!(summary.unreadable_entries, 0);
+    assert_eq!(summary.excluded_files, 0);
+    assert_eq!(summary.file_count, 1);
+}
+
+#[test]
+fn filtered_scan_counts_excluded_files_and_bytes() {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path();
+    fs::create_dir(root.join("target")).unwrap();
+    fs::write(root.join("target/x"), b"1234").unwrap();
+    fs::write(root.join("a.log"), b"123").unwrap();
+    fs::write(root.join(".rpmignore"), b"*.log").unwrap();
+    let f = rpm_storage::PathFilterConfig {
+        use_dev_preset: true,
+        ..Default::default()
+    };
+    let s = scan_sources_sync_with_filter(&[root.to_owned()], &f, &AtomicBool::new(false)).unwrap();
+    assert_eq!(
+        (
+            s.file_count,
+            s.raw_bytes,
+            s.excluded_files,
+            s.excluded_bytes
+        ),
+        (1, 5, 2, 7)
+    );
 }

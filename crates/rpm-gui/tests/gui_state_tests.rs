@@ -1848,6 +1848,7 @@ fn reveal_command_spec_and_queue_operations_work_safely() {
     // Queue ordering, removal, clear, and Debug redaction
     let mut st = fresh_state();
     let id1 = st.enqueue_job(QueuedJobKind::Decrypt {
+        only: Default::default(),
         vaults: vec![file.clone()],
         use_recovery: false,
         secret: zeroize::Zeroizing::new("TopSecretQueuePw!9".into()),
@@ -2650,6 +2651,7 @@ fn gui_split_audit_regressions_drop_guards_wipe_overlap_reports_and_canonical_do
         id: 1,
         label: "overlap".into(),
         kind: QueuedJobKind::EncryptHidden {
+            filter: Default::default(),
             decoy_sources: vec![guard_dir.clone()],
             hidden_sources: vec![hidden_file.clone()],
             decoy_password: Zeroizing::new("OuterPw!1".into()),
@@ -2689,6 +2691,7 @@ fn gui_split_audit_regressions_drop_guards_wipe_overlap_reports_and_canonical_do
         id: 2,
         label: "wipe_kf".into(),
         kind: QueuedJobKind::Encrypt {
+            filter: Default::default(),
             sources: vec![guard_dir.clone()],
             password: Zeroizing::new("WipePw!1".into()),
             recovery_entropy: SecretKey::new([0x33; 32]),

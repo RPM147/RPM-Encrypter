@@ -588,6 +588,7 @@ impl RpmApp {
         let lang = self.state.config.language;
         match retry {
             ExpensiveKdfRetry::Decrypt {
+                only,
                 vaults,
                 use_recovery,
                 secret,
@@ -599,6 +600,7 @@ impl RpmApp {
                     .state
                     .begin_transfer_job(s.status_dec_running, &self.cancel);
                 worker::spawn_decrypt_scoped_with_options(
+                    only,
                     ctx.clone(),
                     self.tx.clone(),
                     job_cancel,
@@ -1362,6 +1364,81 @@ mod preview_tests {
     }
 
     #[test]
+    fn multi_vault_filter_rejection_keeps_the_request_editable() {
+        let mut app = isolated_app();
+        let state = &mut app.state;
+        state.decrypt.vaults = vec!["a.vault".into(), "b.vault".into()];
+        state.decrypt.password = "pw".into();
+        state.decrypt.only_filter_text = "*.pdf".into();
+        tabs::decrypt::enqueue_decrypt(state);
+        assert_eq!(state.status, state.strings().err_only_multi);
+        assert!(state.job_queue.is_empty());
+        assert_eq!(state.decrypt.only_filter_text, "*.pdf");
+        assert_eq!(state.decrypt.password, "pw");
+    }
+
+    #[test]
+    fn queued_decrypt_scrubs_filter_and_keeps_selection_through_kdf_retry() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path();
+        let source = root.join("docs");
+        let output = root.join("out");
+        let vault = root.join("test.vault");
+        std::fs::create_dir(&source).unwrap();
+        std::fs::create_dir(&output).unwrap();
+        std::fs::write(source.join("a,b.txt"), b"keep").unwrap();
+        std::fs::write(source.join("other.txt"), b"omit").unwrap();
+        rpm_storage::encrypt_sources_v5(
+            &[source],
+            &vault,
+            b"pw",
+            &rpm_core::EncryptOptions {
+                kdf: rpm_core::KdfParams {
+                    iterations: 17,
+                    ..rpm_core::KdfParams::fast_test()
+                },
+                ..Default::default()
+            },
+            Arc::new(|_, _| {}),
+            Arc::default(),
+            |_| {},
+        )
+        .unwrap();
+        let mut app = isolated_app();
+        app.state.config.notify_on_complete = false;
+        app.state.decrypt.vaults.push(vault);
+        app.state.decrypt.password = "pw".into();
+        app.state.decrypt.output_dir = output.display().to_string();
+        app.state.decrypt.only_filter_text = " docs/a,b.txt\n\n*.pdf ".into();
+        tabs::decrypt::enqueue_decrypt(&mut app.state);
+        assert!(app.state.decrypt.vaults.is_empty());
+        assert!(app.state.decrypt.only_filter_text.is_empty());
+
+        let ctx = egui::Context::default();
+        let wait = |app: &mut RpmApp| {
+            let deadline = Instant::now() + Duration::from_secs(20);
+            while app.state.busy {
+                assert!(Instant::now() < deadline);
+                std::thread::sleep(Duration::from_millis(5));
+                app.drain_updates(&ctx);
+            }
+        };
+        assert!(app.maybe_start_next_queued_job(&ctx));
+        wait(&mut app);
+        let mut prompt = app.state.expensive_kdf_prompt.take().unwrap();
+        let ExpensiveKdfRetry::Decrypt { only, .. } = &prompt.retry else {
+            panic!("expected decrypt retry");
+        };
+        assert_eq!(only.as_slice(), ["docs/a,b.txt", "*.pdf"]);
+        prompt.approvals[0].confirm();
+        app.launch_expensive_kdf_retry(&ctx, prompt.retry, prompt.approvals);
+        wait(&mut app);
+        assert!(!app.state.is_error, "{}", app.state.status);
+        assert_eq!(std::fs::read(output.join("docs/a,b.txt")).unwrap(), b"keep");
+        assert!(!output.join("docs/other.txt").exists());
+    }
+
+    #[test]
     fn audit_and_folder_diff_survive_scoped_delivery_and_kdf_retry() {
         let tmp = tempfile::tempdir().unwrap();
         let root = tmp.path();
@@ -1771,6 +1848,7 @@ mod preview_tests {
         ) {
             self.state
                 .enqueue_job(crate::queue::QueuedJobKind::Encrypt {
+                    filter: Default::default(),
                     sources: vec![src],
                     password: Zeroizing::new("QueuePass!1".into()),
                     recovery_entropy: rpm_core::generate_recovery_entropy(),
@@ -1886,6 +1964,7 @@ mod preview_tests {
         // so even a racing EncryptDone cannot auto-start the next queued job.
         let mut app = isolated_app();
         app.state.enqueue_job(crate::queue::QueuedJobKind::Encrypt {
+            filter: Default::default(),
             sources: vec![precious.clone()],
             password: Zeroizing::new("WipePass!1".into()),
             recovery_entropy: rpm_core::generate_recovery_entropy(),
@@ -2058,6 +2137,7 @@ mod preview_tests {
         // 4. Encrypt with secure_wipe=true honors cancel without wiping source
         let (tx, rx) = mpsc::channel();
         worker::spawn_encrypt_scoped(
+            Default::default(),
             ctx,
             tx,
             Arc::clone(&pre_cancel),
@@ -2412,6 +2492,7 @@ mod preview_tests {
         let mut app2 = isolated_app();
         app2.state
             .enqueue_job(crate::queue::QueuedJobKind::Encrypt {
+                filter: Default::default(),
                 sources: vec![precious.clone()],
                 password: Zeroizing::new("WipePass!1".into()),
                 recovery_entropy: rpm_core::generate_recovery_entropy(),
@@ -2513,6 +2594,7 @@ mod preview_tests {
         let mut app = isolated_app();
         app.state.config.language = AppLanguage::En;
         app.state.enqueue_job(crate::queue::QueuedJobKind::Encrypt {
+            filter: Default::default(),
             sources: vec![src.clone()],
             password: Zeroizing::new("WaitWipe!1".into()),
             recovery_entropy: rpm_core::generate_recovery_entropy(),
@@ -2739,6 +2821,7 @@ mod preview_tests {
         app.state.config.language = AppLanguage::En;
         let (scope, job_cancel) = app.state.begin_transfer_job("encrypting", &app.cancel);
         worker::spawn_encrypt_scoped(
+            Default::default(),
             ctx.clone(),
             app.tx.clone(),
             job_cancel,
@@ -3350,6 +3433,10 @@ mod preview_tests {
             app.state.diff.vault_b_path = long_unbreakable_path.display().to_string();
             app.state.split_join.force_open_for_test = true;
             app.state.shamir.force_open_for_test = true;
+            app.state.encrypt.exclude_force_open_for_test = true;
+            app.state.decrypt.filter_force_open_for_test = true;
+            app.state.encrypt.exclude_patterns_text = "*.log,cache/".repeat(45);
+            app.state.decrypt.only_filter_text = "docs/**/*.md".repeat(45);
             if folder_mode {
                 app.state.pwgen.mode = crate::state::PasswordGenMode::Diceware;
                 app.state.pwgen.last_keyfile_path = Some(long_unbreakable_path.clone());
@@ -3687,6 +3774,7 @@ mod preview_tests {
         let job_id = app
             .state
             .try_enqueue_job(crate::queue::QueuedJobKind::Encrypt {
+                filter: Default::default(),
                 sources: vec![safe_src.clone()],
                 password: Zeroizing::new("PreHash!1".into()),
                 recovery_entropy: rpm_core::generate_recovery_entropy(),
@@ -3754,6 +3842,7 @@ mod preview_tests {
         let mut app2 = isolated_app();
         app2.state
             .try_enqueue_job(crate::queue::QueuedJobKind::Encrypt {
+                filter: Default::default(),
                 sources: vec![wipe_dir.clone()],
                 password: Zeroizing::new("WipeJob!1".into()),
                 recovery_entropy: rpm_core::generate_recovery_entropy(),
@@ -3775,6 +3864,7 @@ mod preview_tests {
         let conflict_kf = app2
             .state
             .try_enqueue_job(crate::queue::QueuedJobKind::Encrypt {
+                filter: Default::default(),
                 sources: vec![safe_src.clone()],
                 password: Zeroizing::new("Job2!1".into()),
                 recovery_entropy: rpm_core::generate_recovery_entropy(),
@@ -3799,6 +3889,7 @@ mod preview_tests {
         let conflict_out = app2
             .state
             .try_enqueue_job(crate::queue::QueuedJobKind::Decrypt {
+                only: Default::default(),
                 vaults: vec![vault_path.clone()],
                 output_dir: Some(wipe_dir.clone()),
                 secret: Zeroizing::new("PreHash!1".into()),
@@ -3815,6 +3906,7 @@ mod preview_tests {
         let mut app3 = isolated_app();
         app3.state
             .try_enqueue_job(crate::queue::QueuedJobKind::Encrypt {
+                filter: Default::default(),
                 sources: vec![src_in_wipe.clone()],
                 password: Zeroizing::new("NoWipe!1".into()),
                 recovery_entropy: rpm_core::generate_recovery_entropy(),
@@ -3834,6 +3926,7 @@ mod preview_tests {
         let reverse_conflict = app3
             .state
             .try_enqueue_job(crate::queue::QueuedJobKind::Encrypt {
+                filter: Default::default(),
                 sources: vec![wipe_dir.clone()],
                 password: Zeroizing::new("WipeLater!1".into()),
                 recovery_entropy: rpm_core::generate_recovery_entropy(),

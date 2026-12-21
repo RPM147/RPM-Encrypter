@@ -841,6 +841,9 @@ fn storage_config_launch_and_shell_integration_matrix() {
                         save_next_to_source: true,
                         output_dir: String::new(),
                         keyfile_path: None,
+                        exclude_patterns: vec!["*.log".into()],
+                        use_dev_exclude_preset: idx == 0,
+                        respect_rpmignore: idx != 1,
                     }],
                 };
                 save_config_to(&cfg_path, &cfg).unwrap();

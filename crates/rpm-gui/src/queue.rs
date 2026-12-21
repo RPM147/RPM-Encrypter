@@ -12,6 +12,7 @@ use zeroize::Zeroizing;
 #[derive(Clone)]
 pub enum QueuedJobKind {
     Encrypt {
+        filter: rpm_storage::PathFilterConfig,
         sources: Vec<PathBuf>,
         password: Zeroizing<String>,
         recovery_entropy: SecretKey,
@@ -28,6 +29,7 @@ pub enum QueuedJobKind {
         kdf: KdfParams,
     },
     EncryptHidden {
+        filter: rpm_storage::PathFilterConfig,
         decoy_sources: Vec<PathBuf>,
         hidden_sources: Vec<PathBuf>,
         decoy_password: Zeroizing<String>,
@@ -49,6 +51,7 @@ pub enum QueuedJobKind {
         kdf: KdfParams,
     },
     Decrypt {
+        only: Zeroizing<Vec<String>>,
         vaults: Vec<PathBuf>,
         use_recovery: bool,
         secret: Zeroizing<String>,

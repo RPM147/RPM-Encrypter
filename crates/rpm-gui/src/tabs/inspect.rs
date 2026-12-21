@@ -948,13 +948,24 @@ pub fn ui(
             ui.add_space(4.0);
 
             let can_extract = !state.busy && !state.inspect.selected_paths.is_empty();
-            if ui
-                .add_enabled(
-                    can_extract,
-                    theme::primary_button(s.btn_extract_selected, ui.visuals()),
-                )
-                .clicked()
-            {
+            let extract = ui
+                .horizontal_wrapped(|ui| {
+                    let clicked = ui
+                        .add_enabled(
+                            can_extract,
+                            theme::primary_button(s.btn_extract_selected, ui.visuals()),
+                        )
+                        .clicked();
+                    if ui
+                        .add_enabled(can_extract, egui::Button::new(s.upd_send))
+                        .clicked()
+                    {
+                        super::update::send_selected(state);
+                    }
+                    clicked
+                })
+                .inner;
+            if extract {
                 let vault = state
                     .inspect
                     .manifest_vault
@@ -1026,6 +1037,8 @@ pub fn ui(
         });
     }
 
+    ui.add_space(12.0);
+    super::update::ui(ui, ctx, state, tx, cancel);
     ui.add_space(12.0);
     theme::section_card(ui, |ui| {
         theme::section_title(ui, s.diff_heading);

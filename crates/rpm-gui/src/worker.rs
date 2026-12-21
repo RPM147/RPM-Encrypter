@@ -4381,3 +4381,147 @@ mod key_policy_tests {
         assert_eq!(fs::read_dir(root).unwrap().count(), 2);
     }
 }
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn spawn_update_scoped(
+    ctx: egui::Context,
+    tx: mpsc::Sender<WorkerUpdate>,
+    cancel: Arc<AtomicBool>,
+    scope: WorkerScope,
+    request: crate::state::UpdateRetryRequest,
+    threads: usize,
+    approvals: crate::state::KdfApprovals,
+    lang: AppLanguage,
+) {
+    let scope = Some(scope);
+    spawn_guarded_worker(tx.clone(), ctx.clone(), scope, lang, move || {
+        let send = |msg| send_scoped(&tx, &ctx, scope, msg);
+        let s = crate::i18n::strings(lang);
+        let keyfile = match load_optional_keyfile(request.keyfile.as_deref()) {
+            Ok(key) => key,
+            Err(e) => return send(WorkerUpdate::Error(keyfile_error_msg(&e, lang))),
+        };
+        let auth = if request.use_recovery {
+            Auth::RecoveryKey(&request.recovery)
+        } else {
+            Auth::Password {
+                password: request.password.as_bytes(),
+                keyfile_hash: keyfile.as_ref(),
+            }
+        };
+        let mut opts = rpm_storage::VaultUpdateOptions::new(&request.vault, auth);
+        opts.output_path = request.output.as_deref();
+        opts.output_password = Some(request.password.as_bytes());
+        opts.recovery_mode = if request.fresh {
+            rpm_storage::UpdateRecoveryMode::UseExplicitFresh(request.recovery.clone())
+        } else if request.use_recovery {
+            // Recovery unlock keeps the authenticated key by default.
+            rpm_storage::UpdateRecoveryMode::GenerateFresh
+        } else {
+            rpm_storage::UpdateRecoveryMode::ReuseProvided(request.recovery.clone())
+        };
+        opts.add_sources = &request.additions;
+        opts.remove_selectors = &request.removals;
+        opts.dest_prefix = (!request.prefix.is_empty()).then_some(request.prefix.as_str());
+        opts.replace_existing = request.replace;
+        opts.filter = request.filter.clone();
+        opts.wipe_added_sources = request.wipe;
+        opts.wipe_passes = request.passes;
+        opts.allow_expensive_kdf = rpm_core::header::KdfPolicy::Interactive(&approvals[0]);
+        opts.threads = threads;
+        opts.progress = make_progress_cb(tx.clone(), ctx.clone(), scope, None);
+        opts.cancel = cancel.clone();
+        let result = match rpm_storage::update_vault_v5(opts) {
+            Ok(result) => result,
+            Err(e) if is_storage_cancelled(&e) || cancel.load(Ordering::Relaxed) => {
+                return send(WorkerUpdate::Error(cancelled_status_msg(lang)))
+            }
+            Err(StorageError::Crypto(CryptoError::ExpensiveKdf {
+                memory_kib,
+                iterations,
+                parallelism,
+                is_padded,
+            })) => {
+                return send(WorkerUpdate::ExpensiveKdfRequired(ExpensiveKdfPrompt {
+                    approvals,
+                    memory_kib,
+                    iterations,
+                    parallelism,
+                    is_padded,
+                    retry: ExpensiveKdfRetry::Update(Box::new(request)),
+                }))
+            }
+            Err(err) => return send(WorkerUpdate::Error(err.to_string())),
+        };
+        // The vault is committed. Even a failed readback or cancelled wipe must
+        // invalidate the old Explorer manifest and identify the new output.
+        let mut status = s.upd_done.to_owned();
+        let mut warning = false;
+        if let Some(plan) = &result.wipe_plan {
+            if let Err(e) = result.verify_for_wipe(threads, Some(&cancel)) {
+                if is_storage_cancelled(&e) || cancel.load(Ordering::Relaxed) {
+                    status.push_str(&format!(". {}", s.upd_wipe_cancelled));
+                } else {
+                    warning = true;
+                    status.push_str(&format!(". {} ({e})", s.upd_verify_failed));
+                }
+            } else if !rpm_storage::workflow::keyfile_matches(
+                request.keyfile.as_deref(),
+                keyfile.as_ref(),
+            ) {
+                warning = true;
+                status.push_str(&format!(". {}", keyfile_changed(lang)));
+            } else {
+                let (cancelled, report) = wipe_packed_plan_for_gui(
+                    plan,
+                    result.wipe_passes,
+                    &tx,
+                    &ctx,
+                    scope,
+                    &cancel,
+                    lang,
+                );
+                warning = cancelled || report.as_ref().is_none_or(|r| r.has_notices());
+                if cancelled {
+                    status.push_str(&format!(". {}", s.status_cancelled));
+                }
+                append_wipe_notice_suffix(&mut status, report.as_ref(), lang);
+            }
+        }
+        if result.skipped_entries > 0 {
+            warning = true;
+            status.push_str(&format!(". {}: {}", s.upd_skipped, result.skipped_entries));
+        }
+        let counts = match lang {
+            AppLanguage::En => format!(
+                "{} kept, {} added, {} replaced, {} removed, {} total",
+                result.kept_files,
+                result.added_files,
+                result.replaced_files,
+                result.removed_files,
+                result.total_files
+            ),
+            AppLanguage::Tr => format!(
+                "{} korundu, {} eklendi, {} değiştirildi, {} kaldırıldı, toplam {}",
+                result.kept_files,
+                result.added_files,
+                result.replaced_files,
+                result.removed_files,
+                result.total_files
+            ),
+        };
+        let summary = format!("{status}\n{counts}\n{}", result.output_path.display());
+        send(WorkerUpdate::UpdateDone {
+            summary,
+            last_action: crate::state::LastCompletedAction {
+                summary: status.clone(),
+                reveal_path: result.output_path.clone(),
+                verify_vault: Some(result.output_path),
+            },
+            in_place: request.output.is_none().then(|| request.vault.clone()),
+            status,
+            warning,
+            skipped_entries: result.skipped_entries,
+        });
+    });
+}

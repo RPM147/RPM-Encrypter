@@ -1,6 +1,6 @@
 //! Main `eframe::App` shell: branded sidebar, shortcuts, OS drag-and-drop, progress bar, logs.
 
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{mpsc, Arc};
 use std::time::{Duration, Instant};
@@ -181,6 +181,62 @@ impl RpmApp {
                     }
                 }
                 WorkerUpdate::Log(line) => self.state.push_log(line),
+                WorkerUpdate::UpdateDone {
+                    summary,
+                    status,
+                    last_action,
+                    warning,
+                    in_place,
+                    ..
+                } => {
+                    let was_cancelled = self.is_active_job_cancelled();
+                    self.state.finish_active_job();
+                    if !was_cancelled {
+                        self.state.progress = 1.0;
+                        completed_transfer = true;
+                    }
+                    self.cancel.store(false, Ordering::Relaxed);
+                    if let Some(source) = in_place {
+                        // The selected part may no longer exist after a split set shrinks.
+                        let same_vault = |path: &Path| {
+                            rpm_storage::path_dedup_key(&source)
+                                == rpm_storage::path_dedup_key(path)
+                                || rpm_storage::parse_split_part_path(&source)
+                                    .zip(rpm_storage::parse_split_part_path(path))
+                                    .is_some_and(|((a, _), (b, _))| {
+                                        rpm_storage::path_dedup_key(&a)
+                                            == rpm_storage::path_dedup_key(&b)
+                                    })
+                        };
+                        if same_vault(Path::new(self.state.update.vault_path.trim())) {
+                            zeroize::Zeroize::zeroize(&mut self.state.update.vault_path);
+                            self.state.update.vault_path =
+                                last_action.reveal_path.display().to_string();
+                        }
+                        if self
+                            .state
+                            .inspect
+                            .manifest_vault
+                            .as_deref()
+                            .is_some_and(same_vault)
+                        {
+                            self.state.inspect.reset_manifest();
+                            zeroize::Zeroize::zeroize(&mut self.state.inspect.results);
+                            self.state.inspect.results =
+                                self.state.strings().ins_default_results.into();
+                            self.state.inspect.vault_path =
+                                last_action.reveal_path.display().to_string();
+                        }
+                    }
+                    self.state.last_action = Some(last_action);
+                    zeroize::Zeroize::zeroize(&mut self.state.update.last_summary);
+                    self.state.update.last_summary = summary;
+                    self.state.update.add_sources.clear();
+                    self.state.update.wipe_added_sources = false;
+                    self.state.update.replace_existing = false;
+                    zeroize::Zeroize::zeroize(&mut self.state.update.remove_paths_text);
+                    self.state.set_status(status, warning);
+                }
                 WorkerUpdate::EncryptDone {
                     status,
                     output_path,
@@ -511,7 +567,11 @@ impl RpmApp {
     }
 
     pub fn maybe_start_next_queued_job(&mut self, ctx: &egui::Context) -> bool {
-        if self.state.busy || self.state.queue_paused || self.state.expensive_kdf_prompt.is_some() {
+        if self.state.busy
+            || self.state.queue_paused
+            || self.state.update.recovery_prompt.is_some()
+            || self.state.expensive_kdf_prompt.is_some()
+        {
             return false;
         }
         let Some(job) = self.state.pop_next_queued_job() else {
@@ -587,6 +647,19 @@ impl RpmApp {
         let threads = usize::from(self.state.config.pipeline_threads);
         let lang = self.state.config.language;
         match retry {
+            ExpensiveKdfRetry::Update(request) => {
+                let (scope, cancel) = self.state.begin_transfer_job(s.upd_running, &self.cancel);
+                worker::spawn_update_scoped(
+                    ctx.clone(),
+                    self.tx.clone(),
+                    cancel,
+                    scope,
+                    *request,
+                    threads,
+                    approvals,
+                    lang,
+                );
+            }
             ExpensiveKdfRetry::Decrypt {
                 only,
                 vaults,
@@ -1228,6 +1301,7 @@ impl RpmApp {
 
         // Confirmation dialog when an untrusted vault header requests > 1 GiB / > 16 iter / > 16 lanes.
         let mut proceed_expensive_kdf = false;
+        tabs::update::recovery_modal(ctx, &mut self.state, &self.tx, &self.cancel);
         let mut cancel_expensive_kdf = false;
         if let Some(prompt) = self.state.expensive_kdf_prompt.as_ref() {
             let s = self.state.strings();
@@ -1334,6 +1408,225 @@ mod preview_tests {
             last_central_width: 0.0,
             last_content_width: 0.0,
             last_status_bar_width: 0.0,
+        }
+    }
+
+    #[test]
+    fn explorer_update_selection_is_sorted_and_glob_safe() {
+        let mut app = isolated_app();
+        app.state.inspect.vault_path = "unrelated.vault".into();
+        app.state.inspect.manifest_vault = Some("selected.vault".into());
+        app.state
+            .inspect
+            .selected_paths
+            .extend(["z.txt".into(), "a.txt".into()]);
+        tabs::update::send_selected(&mut app.state);
+        assert!(app.state.update.open_requested);
+        assert_eq!(app.state.update.vault_path, "selected.vault");
+        assert_eq!(app.state.update.remove_paths_text, "a.txt\nz.txt");
+        app.state.inspect.selected_paths.clear();
+        app.state
+            .inspect
+            .selected_paths
+            .insert("[draft]*?.txt".into());
+        tabs::update::send_selected(&mut app.state);
+        let selector = rpm_storage::ArchiveSelector::new(&app.state.update.remove_paths_text);
+        assert!(selector.matches("[draft]*?.txt"));
+        assert!(!selector.matches("d-other.txt"));
+        assert!(!selector.matches("other/[draft]*?.txt"));
+    }
+
+    #[test]
+    fn cancelled_update_refreshes_committed_split_paths_without_completing_progress() {
+        let ctx = egui::Context::default();
+        for loaded in [false, true] {
+            let mut app = isolated_app();
+            let first = PathBuf::from("backup.vault.001");
+            app.state.update.vault_path = "backup.vault.002".into();
+            if loaded {
+                app.state.inspect.manifest_vault = Some(first.clone());
+            }
+            let (scope, cancel) = app.state.begin_transfer_job("update", &app.cancel);
+            app.state.progress = 0.75;
+            cancel.store(true, Ordering::Relaxed);
+            app.tx
+                .send(WorkerUpdate::Scoped {
+                    epoch: scope.epoch,
+                    job_id: scope.job_id,
+                    update: Box::new(WorkerUpdate::UpdateDone {
+                        summary: "updated".into(),
+                        status: app.state.strings().upd_wipe_cancelled.into(),
+                        last_action: LastCompletedAction {
+                            summary: "updated".into(),
+                            reveal_path: first.clone(),
+                            verify_vault: Some(first.clone()),
+                        },
+                        skipped_entries: 0,
+                        warning: false,
+                        in_place: Some("backup.vault.002".into()),
+                    }),
+                })
+                .unwrap();
+            app.drain_updates(&ctx);
+            assert!(!app.state.busy);
+            assert_eq!(app.state.progress, 0.75);
+            assert_eq!(Path::new(&app.state.update.vault_path), first);
+            assert!(app.state.inspect.manifest_vault.is_none());
+            if loaded {
+                assert_eq!(Path::new(&app.state.inspect.vault_path), first);
+            }
+            assert_eq!(app.state.last_action.as_ref().unwrap().reveal_path, first);
+        }
+    }
+
+    #[test]
+    fn scoped_update_fresh_keep_and_recovery_retry() {
+        let ctx = egui::Context::default();
+        for mode in ["fresh", "keep", "recovery"] {
+            let dir = tempfile::tempdir().unwrap();
+            let root = dir.path();
+            let vault = root.join("test.vault");
+            let a = root.join("a");
+            let b = root.join("b");
+            std::fs::write(&a, "old").unwrap();
+            std::fs::write(&b, "added").unwrap();
+            let old = rpm_core::generate_recovery_entropy();
+            let phrase = rpm_core::entropy_to_mnemonic(&old).unwrap();
+            let mut kdf = rpm_core::KdfParams::fast_test();
+            if mode == "recovery" {
+                kdf.parallelism = rpm_core::UNCONFIRMED_MAX_KDF_PARALLELISM + 1;
+            }
+            let (_, meta) = rpm_storage::encrypt_sources_v5(
+                &[a],
+                &vault,
+                b"unlock",
+                &rpm_core::EncryptOptions {
+                    kdf,
+                    recovery_key: (mode != "fresh").then(|| old.clone()),
+                    ..Default::default()
+                },
+                Arc::new(|_, _| {}),
+                Arc::default(),
+                |_| {},
+            )
+            .unwrap();
+            let mut app = isolated_app();
+            app.state.config.notify_on_complete = false;
+            app.state.inspect.set_manifest(vault.clone(), meta.files);
+            let fill = |app: &mut RpmApp| {
+                let u = &mut app.state.update;
+                u.vault_path = vault.display().to_string();
+                u.add_sources = vec![b.clone()];
+                u.remove_paths_text = "a".into();
+                if mode == "recovery" {
+                    u.use_recovery = true;
+                    u.recovery_phrase.push_str(&phrase);
+                    u.new_password.push_str("new");
+                    u.confirm_new_password.push_str("new");
+                    u.allow_weak_password = true;
+                    u.wipe_added_sources = true;
+                } else {
+                    u.password.push_str("unlock");
+                    if mode == "keep" {
+                        u.keep_existing_recovery = true;
+                        u.keep_recovery_phrase.push_str(&phrase);
+                    }
+                }
+            };
+            if mode == "fresh" {
+                fill(&mut app);
+                assert!(tabs::update::prepare(&mut app.state).unwrap().is_none());
+                app.state.select_tab(Tab::Inspect);
+                run_frame(&ctx, &mut app, vec![]);
+                assert!(app.state.update.recovery_prompt.is_some());
+                run_frame(
+                    &ctx,
+                    &mut app,
+                    vec![egui::Event::Key {
+                        key: egui::Key::Escape,
+                        physical_key: None,
+                        pressed: true,
+                        repeat: false,
+                        modifiers: egui::Modifiers::NONE,
+                    }],
+                );
+                assert!(app.state.update.recovery_prompt.is_none() && !app.state.busy);
+                fill(&mut app);
+                assert!(tabs::update::prepare(&mut app.state).unwrap().is_none());
+                let pending = app.state.update.recovery_prompt.take();
+                app.clear_sensitive_session(SessionClearReason::ManualPanic);
+                app.state.update.recovery_prompt = pending;
+                assert!(app.state.has_sensitive_session_data());
+                app.clear_sensitive_session(SessionClearReason::ManualPanic);
+                assert!(app.state.update.recovery_prompt.is_none());
+                assert!(!app.state.has_sensitive_session_data());
+                app.state.inspect.manifest_vault = Some(vault.clone());
+            }
+            fill(&mut app);
+            let mut expected = old;
+            let job = match tabs::update::prepare(&mut app.state).unwrap() {
+                Some(req) => req,
+                None => {
+                    assert_eq!(mode, "fresh");
+                    assert!(tabs::update::take_confirmed(&mut app.state).is_none());
+                    assert!(!app.state.busy);
+                    let prompt = &mut app.state.update.recovery_prompt.as_mut().unwrap().prompt;
+                    expected = rpm_core::mnemonic_to_entropy(&prompt.phrase).unwrap();
+                    prompt.confirmed = true;
+                    tabs::update::take_confirmed(&mut app.state).unwrap()
+                }
+            };
+            assert!(app.state.update.recovery_prompt.is_none());
+            assert!(
+                app.state.update.password.is_empty()
+                    && app.state.update.keep_recovery_phrase.is_empty()
+                    && app.state.update.new_password.is_empty()
+            );
+            let wait = |app: &mut RpmApp| {
+                let deadline = Instant::now() + Duration::from_secs(20);
+                while app.state.busy {
+                    assert!(Instant::now() < deadline);
+                    std::thread::sleep(Duration::from_millis(5));
+                    app.drain_updates(&ctx);
+                }
+            };
+            tabs::update::launch(&ctx, &mut app.state, &app.tx, &app.cancel, job);
+            wait(&mut app);
+            if mode == "recovery" {
+                let mut prompt = app.state.expensive_kdf_prompt.take().unwrap();
+                assert!(matches!(&prompt.retry, ExpensiveKdfRetry::Update(_)));
+                assert!(format!("{:?}", prompt.retry).contains("[REDACTED]"));
+                assert!(prompt.approvals[0].pending());
+                assert!(b.exists());
+                prompt.approvals[0].confirm();
+                app.launch_expensive_kdf_retry(&ctx, prompt.retry, prompt.approvals);
+                wait(&mut app);
+            }
+            assert!(!app.state.is_error, "{mode}: {}", app.state.status);
+            assert!(
+                app.state.inspect.manifest_vault.is_none() && app.state.inspect.manifest.is_empty()
+            );
+            assert!(!app.state.update.last_summary.is_empty());
+            assert_eq!(
+                app.state
+                    .last_action
+                    .as_ref()
+                    .unwrap()
+                    .verify_vault
+                    .as_ref(),
+                Some(&vault)
+            );
+            assert_eq!(b.exists(), mode != "recovery");
+            let bytes = rpm_storage::extract_entry_to_memory_v5(
+                &vault,
+                rpm_core::Auth::RecoveryKey(&expected),
+                "b",
+                100,
+                Arc::new(|_, _| {}),
+                Arc::default(),
+            )
+            .unwrap();
+            assert_eq!(bytes.as_slice(), b"added");
         }
     }
 
@@ -3489,6 +3782,13 @@ mod preview_tests {
                     .set_target_b_kind(crate::state::DiffTargetKind::LocalFolder);
                 app.state.diff.folder_b = long_unbreakable_path.display().to_string();
             }
+            app.state.update.force_open_for_test = true;
+            app.state.update.vault_path = long_unbreakable_path.display().to_string();
+            app.state.update.output_path = long_unbreakable_path.display().to_string();
+            app.state.update.add_sources = vec![long_unbreakable_path.clone()];
+            app.state.update.remove_paths_text = long_manifest_path.clone();
+            app.state.update.last_summary = long_manifest_path.clone();
+            app.state.update.use_recovery = folder_mode;
             app.state.shamir.split_phrase =
                 rpm_core::entropy_to_mnemonic(&rpm_core::generate_recovery_entropy())
                     .unwrap()
@@ -3578,6 +3878,12 @@ mod preview_tests {
                 if tab == Tab::Settings {
                     assert_eq!(grouped["settings_controls"].len(), 9);
                 }
+                if tab == Tab::Inspect {
+                    let group = &grouped["inspect_update"];
+                    let rows = if folder_mode { 4 } else { 3 };
+                    assert_eq!(group.iter().filter(|m| !m.is_button).count(), rows);
+                    assert_eq!(group.iter().filter(|m| m.is_button).count(), rows);
+                }
                 if tab == Tab::Inspect && folder_mode {
                     assert_eq!(grouped["inspect_audit"].len(), 2);
                     assert_eq!(grouped["diff_vault_b"].len(), 2);
@@ -3595,6 +3901,7 @@ mod preview_tests {
                     "decrypt_creds",
                     "inspect_top",
                     "inspect_extract",
+                    "inspect_update",
                     "diff_vault_a",
                     "diff_vault_b",
                     "inspect_split_join",

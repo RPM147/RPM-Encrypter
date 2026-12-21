@@ -366,6 +366,15 @@ where
     atomic_write_impl(target, exclusion, false, true, write_fn)
 }
 
+/// Replace only an explicitly authorized destination, tracking staging during packing.
+pub(crate) fn atomic_replace_tracked(
+    target: &Path,
+    exclusion: &OutputExclusion,
+    write_fn: impl FnOnce(&mut BufWriter<File>) -> Result<(), StorageError>,
+) -> Result<(), StorageError> {
+    atomic_write_impl(target, Some(exclusion), false, false, write_fn)
+}
+
 fn atomic_write_impl<F>(
     target: &Path,
     exclusion: Option<&OutputExclusion>,

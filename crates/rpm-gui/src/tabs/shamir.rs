@@ -35,18 +35,9 @@ pub(super) fn save_cards(
     enc: &EncryptFields,
     s: &Strings,
 ) -> Result<String, String> {
-    let first = shares.first().ok_or(s.shamir_input)?;
-    let label = Some(label.trim()).filter(|s| !s.is_empty());
-    let mut paths = Vec::with_capacity(shares.len());
-    for share in shares {
-        let path = folder.join(suggested_recovery_share_filename(
-            label,
-            share.index,
-            share.total,
-            "html",
-        ));
+    save_cards_checked(folder, shares, label, has_keyfile, language, s, |path| {
         check_recovery_sheet_save_path(
-            &path,
+            path,
             &enc.sources,
             if enc.enable_hidden {
                 &enc.hidden_sources
@@ -65,7 +56,31 @@ pub(super) fn save_cards(
             RecoverySheetPathConflict::InsideSourceWillBeWiped => s.err_rec_sheet_in_source_wipe,
             RecoverySheetPathConflict::InsideSource => s.err_rec_sheet_in_source,
             RecoverySheetPathConflict::OverwritesKeyfile => s.err_rec_sheet_conflicts_keyfile,
-        })?;
+        })
+        .map_err(str::to_owned)
+    })
+}
+
+pub(super) fn save_cards_checked(
+    folder: &Path,
+    shares: &[RecoveryShare],
+    label: &str,
+    has_keyfile: bool,
+    language: AppLanguage,
+    s: &Strings,
+    validate: impl Fn(&Path) -> Result<(), String>,
+) -> Result<String, String> {
+    let first = shares.first().ok_or(s.shamir_input)?;
+    let label = Some(label.trim()).filter(|s| !s.is_empty());
+    let mut paths = Vec::with_capacity(shares.len());
+    for share in shares {
+        let path = folder.join(suggested_recovery_share_filename(
+            label,
+            share.index,
+            share.total,
+            "html",
+        ));
+        validate(&path)?;
         if path.symlink_metadata().is_ok() {
             return Err(s.shamir_exists.into());
         }
@@ -101,7 +116,7 @@ pub(super) fn show_status(ui: &mut egui::Ui, msg: &str, error: bool) {
     ui.colored_label(color, msg);
 }
 
-fn secret_box(
+pub(super) fn secret_box(
     ui: &mut egui::Ui,
     id: &'static str,
     text: &mut dyn egui::TextBuffer,

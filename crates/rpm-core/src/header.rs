@@ -553,6 +553,14 @@ impl From<bool> for KdfPolicy<'_> {
     }
 }
 impl KdfPolicy<'_> {
+    /// Check the authenticated source header before deriving a password key
+    /// after recovery unlock. Interactive consent is bound to this header.
+    pub fn check_header(self, header: &VaultHeader) -> Result<(), CryptoError> {
+        header
+            .kdf_params()
+            .check_unconfirmed_limits(header.container_size.is_some(), self.allows(header)?)
+    }
+
     fn allows(self, header: &VaultHeader) -> Result<bool, CryptoError> {
         match self {
             Self::Explicit(allowed) => Ok(allowed),
@@ -590,10 +598,7 @@ pub fn unlock_dek_with_policy<'a>(
             keyfile_hash,
         } => {
             let kdf = header.kdf_params();
-            kdf.check_unconfirmed_limits(
-                header.container_size.is_some(),
-                allow_expensive_kdf.into().allows(header)?,
-            )?;
+            allow_expensive_kdf.into().check_header(header)?;
             if header.has_keyfile() && keyfile_hash.is_none() {
                 return Err(CryptoError::KeyfileRequired);
             }

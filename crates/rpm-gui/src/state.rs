@@ -332,7 +332,7 @@ pub struct PasswordStrengthCache {
 impl PasswordStrengthCache {
     pub fn score(&mut self, password: &str) -> Option<zxcvbn::Score> {
         if password.is_empty() {
-            self.cached = None;
+            self.clear();
             return None;
         }
         let digest = *secret_digest(password);
@@ -353,6 +353,10 @@ impl PasswordStrengthCache {
     }
 
     pub fn clear(&mut self) {
+        if let Some((digest, len, _)) = &mut self.cached {
+            digest.zeroize();
+            len.zeroize();
+        }
         self.cached = None;
     }
 }
@@ -423,6 +427,14 @@ pub enum WorkerUpdate {
     },
     Progress(TransferSnapshot),
     Log(String),
+    UpdateDone {
+        summary: String,
+        status: String,
+        last_action: LastCompletedAction,
+        skipped_entries: usize,
+        warning: bool,
+        in_place: Option<PathBuf>,
+    },
     EncryptDone {
         status: String,
         output_path: PathBuf,
@@ -485,6 +497,7 @@ pub enum WorkerUpdate {
 }
 
 pub enum ExpensiveKdfRetry {
+    Update(Box<UpdateRetryRequest>),
     Decrypt {
         only: Zeroizing<Vec<String>>,
         vaults: Vec<PathBuf>,
@@ -533,6 +546,7 @@ pub enum ExpensiveKdfRetry {
 impl std::fmt::Debug for ExpensiveKdfRetry {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
+            Self::Update(request) => request.fmt(f),
             Self::Decrypt { vaults, .. } => f
                 .debug_struct("Decrypt")
                 .field("vaults", vaults)
@@ -584,6 +598,7 @@ pub(crate) type KdfApprovals = Box<[rpm_core::header::KdfConsent; 2]>;
 impl ExpensiveKdfPrompt {
     pub fn target(&self) -> String {
         match &self.retry {
+            ExpensiveKdfRetry::Update(request) => request.vault.display().to_string(),
             ExpensiveKdfRetry::Decrypt { vaults, .. } => vaults
                 .first()
                 .map(|v| v.display().to_string())
@@ -705,6 +720,156 @@ impl Drop for RecoveryPrompt {
     fn drop(&mut self) {
         self.phrase.zeroize();
         self.share_status.zeroize();
+    }
+}
+
+/// Owned job snapshot shared by recovery confirmation and header-bound KDF retry.
+/// Passwords and removal paths use Zeroizing. SecretKey scrubs its own storage.
+pub struct UpdateRetryRequest {
+    pub(crate) vault: PathBuf,
+    pub(crate) output: Option<PathBuf>,
+    pub(crate) password: Zeroizing<String>,
+    pub(crate) keyfile: Option<PathBuf>,
+    pub(crate) recovery: SecretKey,
+    pub(crate) use_recovery: bool,
+    pub(crate) fresh: bool,
+    pub(crate) additions: Vec<PathBuf>,
+    pub(crate) prefix: String,
+    pub(crate) removals: Zeroizing<Vec<String>>,
+    pub(crate) replace: bool,
+    pub(crate) filter: rpm_storage::PathFilterConfig,
+    pub(crate) wipe: bool,
+    pub(crate) passes: u8,
+}
+
+impl Drop for UpdateRetryRequest {
+    fn drop(&mut self) {
+        self.prefix.zeroize();
+        self.filter.exclude_patterns.zeroize();
+    }
+}
+
+impl std::fmt::Debug for UpdateRetryRequest {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("UpdateRetryRequest([REDACTED])")
+    }
+}
+
+pub struct UpdateRecoveryPrompt {
+    pub prompt: RecoveryPrompt,
+    pub(crate) request: UpdateRetryRequest,
+}
+
+pub struct UpdateFields {
+    pub vault_path: String,
+    pub output_path: String,
+    pub use_recovery: bool,
+    pub password: String,
+    pub show_password: bool,
+    pub recovery_phrase: String,
+    pub keyfile: Option<PathBuf>,
+    pub new_password: String,
+    pub confirm_new_password: String,
+    pub show_new_password: bool,
+    pub allow_weak_password: bool,
+    pub pw_strength_cache: PasswordStrengthCache,
+    pub keep_existing_recovery: bool,
+    pub keep_recovery_phrase: String,
+    pub add_sources: Vec<PathBuf>,
+    pub dest_prefix: String,
+    pub replace_existing: bool,
+    pub respect_rpmignore: bool,
+    pub use_dev_exclude_preset: bool,
+    pub exclude_patterns_text: String,
+    pub remove_paths_text: String,
+    pub wipe_added_sources: bool,
+    pub last_summary: String,
+    pub recovery_prompt: Option<UpdateRecoveryPrompt>,
+    pub(crate) open_requested: bool,
+    #[cfg(test)]
+    pub(crate) force_open_for_test: bool,
+}
+
+impl Default for UpdateFields {
+    fn default() -> Self {
+        Self {
+            vault_path: String::new(),
+            output_path: String::new(),
+            use_recovery: false,
+            password: new_secret_string(),
+            show_password: false,
+            recovery_phrase: new_recovery_string(),
+            keyfile: None,
+            new_password: new_secret_string(),
+            confirm_new_password: new_secret_string(),
+            show_new_password: false,
+            allow_weak_password: false,
+            pw_strength_cache: Default::default(),
+            keep_existing_recovery: false,
+            keep_recovery_phrase: new_recovery_string(),
+            add_sources: vec![],
+            dest_prefix: String::new(),
+            replace_existing: false,
+            respect_rpmignore: true,
+            use_dev_exclude_preset: false,
+            exclude_patterns_text: String::new(),
+            remove_paths_text: String::new(),
+            wipe_added_sources: false,
+            last_summary: String::new(),
+            recovery_prompt: None,
+            open_requested: false,
+            #[cfg(test)]
+            force_open_for_test: false,
+        }
+    }
+}
+
+impl UpdateFields {
+    pub(crate) fn scrub_credentials(&mut self) {
+        scrub_secret_string(&mut self.password);
+        scrub_secret_string(&mut self.new_password);
+        scrub_secret_string(&mut self.confirm_new_password);
+        scrub_recovery_string(&mut self.recovery_phrase);
+        scrub_recovery_string(&mut self.keep_recovery_phrase);
+        self.show_password = false;
+        self.show_new_password = false;
+        self.allow_weak_password = false;
+        self.pw_strength_cache.clear();
+        self.recovery_prompt = None;
+    }
+
+    fn sensitive(&self) -> bool {
+        self.recovery_prompt.is_some()
+            || self.pw_strength_cache.cached.is_some()
+            || !self.add_sources.is_empty()
+            || self.keyfile.is_some()
+            || [
+                &self.password,
+                &self.new_password,
+                &self.confirm_new_password,
+                &self.recovery_phrase,
+                &self.keep_recovery_phrase,
+                &self.remove_paths_text,
+                &self.last_summary,
+                &self.dest_prefix,
+                &self.exclude_patterns_text,
+                &self.vault_path,
+                &self.output_path,
+            ]
+            .iter()
+            .any(|v| !v.is_empty())
+    }
+}
+
+impl Drop for UpdateFields {
+    fn drop(&mut self) {
+        self.scrub_credentials();
+        self.remove_paths_text.zeroize();
+        self.last_summary.zeroize();
+        self.dest_prefix.zeroize();
+        self.exclude_patterns_text.zeroize();
+        self.vault_path.zeroize();
+        self.output_path.zeroize();
     }
 }
 
@@ -1406,6 +1571,7 @@ pub struct AppState {
     pub encrypt: EncryptFields,
     pub decrypt: DecryptFields,
     pub inspect: InspectFields,
+    pub update: UpdateFields,
     pub audit: AuditFields,
     pub diff: DiffFields,
     pub shamir: ShamirToolFields,
@@ -1547,6 +1713,7 @@ impl AppState {
                 output_dir: String::new(),
             },
             inspect: InspectFields::new(s),
+            update: UpdateFields::default(),
             audit: AuditFields::default(),
             diff: DiffFields {
                 last_diff: None,
@@ -1843,6 +2010,7 @@ impl AppState {
             || !self.encrypt.confirm_password.is_empty()
             || !self.encrypt.hidden_password.is_empty()
             || !self.encrypt.hidden_confirm_password.is_empty()
+            || self.update.sensitive()
             || self.shamir.sensitive()
             || self.encrypt.recovery_prompt.is_some()
             || self.expensive_kdf_prompt.is_some()
@@ -1888,6 +2056,7 @@ impl AppState {
         self.kdf_benchmark = KdfBenchmarkFields::default();
         self.pwgen.clear_keyfile_path();
         self.shamir = ShamirToolFields::default();
+        self.update = UpdateFields::default();
         if let Some(active_cancel) = self.active_job_cancel.take() {
             active_cancel.store(true, Ordering::Relaxed);
         }
@@ -2296,6 +2465,10 @@ impl AppState {
         if self.expensive_kdf_prompt.take().is_some() {
             let msg = self.strings().status_cancelled;
             self.set_status(msg, false);
+            closed = true;
+        }
+        if self.update.recovery_prompt.take().is_some() {
+            self.set_status(self.strings().status_cancelled, false);
             closed = true;
         }
         if self.encrypt.recovery_prompt.take().is_some() {

@@ -17,6 +17,11 @@ pub use keyfile::{
 pub mod launch;
 pub mod packager;
 pub mod pipe;
+pub mod repack;
+pub use repack::{
+    update_vault_v5, update_vault_v5_with_stealth_kdf, UpdateRecoveryMode, VaultUpdateOptions,
+    VaultUpdateResult,
+};
 mod preview;
 pub use preview::{
     extract_entry_chunks_to_memory_v5_with_options, extract_entry_to_memory_v5,

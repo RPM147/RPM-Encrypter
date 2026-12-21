@@ -65,7 +65,7 @@ pub fn default_pipeline_threads() -> usize {
 /// Partition a user thread budget between nested AEAD and Reed-Solomon stages so
 /// total live threads (`1 coordinator + aead_workers + (rs_threads - 1)`) never
 /// exceed `resolve_pipeline_threads(requested_threads)`.
-pub(crate) fn split_nested_threads(requested_threads: usize, chunk_size: u32) -> (usize, usize) {
+pub fn split_nested_threads(requested_threads: usize, chunk_size: u32) -> (usize, usize) {
     let budget = resolve_pipeline_threads(requested_threads);
     if budget <= 1 {
         return (1, 1);

@@ -3601,3 +3601,36 @@ fn diceware_and_security_ux_session_cleanup() {
     st.clear_sensitive_session(SessionClearReason::IdleTimeout);
     assert!(st.diff.last_diff.is_none());
 }
+
+#[test]
+fn update_session_scrubs_credentials_and_private_paths() {
+    let mut state = fresh_state();
+    assert!(!state.has_sensitive_session_data());
+    let u = &mut state.update;
+    assert!(u.respect_rpmignore);
+    assert!(u.password.capacity() >= rpm_gui::state::SECRET_STRING_CAPACITY);
+    assert!(u.keep_recovery_phrase.capacity() >= rpm_gui::state::RECOVERY_STRING_CAPACITY);
+    u.password.push_str("unlock");
+    u.recovery_phrase.push_str("recovery");
+    u.keep_recovery_phrase.push_str("keep");
+    u.new_password.push_str("new");
+    u.confirm_new_password.push_str("new");
+    u.pw_strength_cache.score(&u.new_password);
+    assert!(state.has_sensitive_session_data());
+    state.clear_sensitive_session(SessionClearReason::ManualPanic);
+    let u = &state.update;
+    assert!(
+        u.password.is_empty() && u.new_password.is_empty() && u.confirm_new_password.is_empty()
+    );
+    assert!(u.recovery_phrase.is_empty() && u.keep_recovery_phrase.is_empty());
+    assert!(!state.has_sensitive_session_data());
+    state.update.remove_paths_text.push_str("private/path");
+    assert!(state.has_sensitive_session_data());
+    state.clear_sensitive_session(SessionClearReason::IdleTimeout);
+    assert!(state.update.remove_paths_text.is_empty());
+    state.update.last_summary.push_str("private summary");
+    assert!(state.has_sensitive_session_data());
+    state.clear_sensitive_session(SessionClearReason::ManualPanic);
+    assert!(state.update.last_summary.is_empty());
+    assert!(!state.has_sensitive_session_data());
+}

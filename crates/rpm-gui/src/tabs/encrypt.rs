@@ -261,6 +261,80 @@ fn render_source_list(
     }
 }
 
+#[derive(Default)]
+pub(super) struct RecoveryActions {
+    pub launch: bool,
+    pub cancel: bool,
+    pub copy: Option<Zeroizing<String>>,
+    pub sheet: Option<Zeroizing<String>>,
+    pub folder: Option<PathBuf>,
+}
+
+pub(super) fn recovery_controls(
+    ui: &mut egui::Ui,
+    ctx: &egui::Context,
+    s: &Strings,
+    prompt: &mut RecoveryPrompt,
+    enable_hidden_now: bool,
+    busy_now: bool,
+    continue_label: &str,
+) -> RecoveryActions {
+    let mut actions = RecoveryActions::default();
+    let max_width = (ctx.content_rect().width() - 64.0).clamp(240.0, 520.0);
+    ui.set_max_width(max_width);
+    ui.label(s.modal_rec_body);
+    if enable_hidden_now {
+        ui.add_space(4.0);
+        ui.weak(s.hidden_recovery_note);
+    }
+    ui.add_space(6.0);
+    let mut view = prompt.phrase.as_str();
+    let modal_w = max_width.min(500.0);
+    let rec_resp = ui.add(
+        egui::TextEdit::multiline(&mut view)
+            .desired_width(modal_w)
+            .desired_rows(3)
+            .font(egui::TextStyle::Monospace),
+    );
+    theme::clear_text_edit_undoer(ui.ctx(), rec_resp.id);
+    ui.add_space(4.0);
+    ui.weak(s.modal_rec_sheet_note);
+    ui.add_space(6.0);
+    if super::shamir::counts(ui, s, &mut prompt.share_threshold, &mut prompt.share_total) {
+        prompt.share_status.zeroize();
+    }
+    if ui.button(s.shamir_cards).clicked() {
+        actions.folder = rfd::FileDialog::new().pick_folder();
+    }
+    ui.weak(s.shamir_warning);
+    if let Some(msg) = &prompt.share_status {
+        super::shamir::show_status(ui, msg, prompt.share_status_error);
+    }
+    ui.checkbox(&mut prompt.confirmed, s.modal_rec_confirm);
+    ui.add_space(8.0);
+    ui.horizontal_wrapped(|ui| {
+        if ui.button(s.btn_cancel).clicked() {
+            actions.cancel = true;
+        }
+        if ui.button(s.btn_copy_phrase).clicked() {
+            actions.copy = Some(Zeroizing::new(prompt.phrase.clone()));
+        }
+        if ui.button(s.btn_save_recovery_sheet).clicked() {
+            actions.sheet = Some(Zeroizing::new(prompt.phrase.clone()));
+        }
+        if ui
+            .add_enabled(
+                can_launch_recovery_prompt(prompt, busy_now),
+                theme::primary_button(continue_label, ui.visuals()),
+            )
+            .clicked()
+        {
+            actions.launch = true;
+        }
+    });
+    actions
+}
+
 fn open_recovery_prompt(state: &mut AppState, s: &'static Strings, queue_after_confirm: bool) {
     if let Err(err_msg) = validate_encrypt_inputs(state, s) {
         state.set_status(err_msg, true);
@@ -1106,63 +1180,20 @@ pub fn ui(
             .resizable(false)
             .anchor(egui::Align2::CENTER_CENTER, [0.0, 0.0])
             .show(ctx, |ui| {
-                let max_width = (ctx.content_rect().width() - 64.0).clamp(240.0, 520.0);
-                ui.set_max_width(max_width);
-                ui.label(s.modal_rec_body);
-                if enable_hidden_now {
-                    ui.add_space(4.0);
-                    ui.weak(s.hidden_recovery_note);
-                }
-                ui.add_space(6.0);
-                let mut view = prompt.phrase.as_str();
-                let modal_w = max_width.min(500.0);
-                let rec_resp = ui.add(
-                    egui::TextEdit::multiline(&mut view)
-                        .desired_width(modal_w)
-                        .desired_rows(3)
-                        .font(egui::TextStyle::Monospace),
-                );
-                theme::clear_text_edit_undoer(ui.ctx(), rec_resp.id);
-                ui.add_space(4.0);
-                ui.weak(s.modal_rec_sheet_note);
-                ui.add_space(6.0);
-                if super::shamir::counts(
+                let actions = recovery_controls(
                     ui,
+                    ctx,
                     s,
-                    &mut prompt.share_threshold,
-                    &mut prompt.share_total,
-                ) {
-                    prompt.share_status.zeroize();
-                }
-                if ui.button(s.shamir_cards).clicked() {
-                    share_folder = rfd::FileDialog::new().pick_folder();
-                }
-                ui.weak(s.shamir_warning);
-                if let Some(msg) = &prompt.share_status {
-                    super::shamir::show_status(ui, msg, prompt.share_status_error);
-                }
-                ui.checkbox(&mut prompt.confirmed, s.modal_rec_confirm);
-                ui.add_space(8.0);
-                ui.horizontal_wrapped(|ui| {
-                    if ui.button(s.btn_cancel).clicked() {
-                        close_modal = true;
-                    }
-                    if ui.button(s.btn_copy_phrase).clicked() {
-                        copy_phrase_now = Some(Zeroizing::new(prompt.phrase.clone()));
-                    }
-                    if ui.button(s.btn_save_recovery_sheet).clicked() {
-                        save_sheet_phrase = Some(Zeroizing::new(prompt.phrase.clone()));
-                    }
-                    if ui
-                        .add_enabled(
-                            can_launch_recovery_prompt(prompt, busy_now),
-                            theme::primary_button(s.btn_continue_encrypt, ui.visuals()),
-                        )
-                        .clicked()
-                    {
-                        launch = true;
-                    }
-                });
+                    prompt,
+                    enable_hidden_now,
+                    busy_now,
+                    s.btn_continue_encrypt,
+                );
+                launch = actions.launch;
+                close_modal = actions.cancel;
+                copy_phrase_now = actions.copy;
+                share_folder = actions.folder;
+                save_sheet_phrase = actions.sheet;
             });
     }
 

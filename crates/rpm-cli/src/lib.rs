@@ -3,6 +3,7 @@
 mod audit;
 mod diff;
 mod shares;
+mod update;
 pub use shares::RecoveryShares;
 pub mod progress;
 
@@ -95,6 +96,8 @@ impl ExclusionArgs {
 
 #[derive(Subcommand, Debug)]
 pub enum Commands {
+    /// Add, replace or remove entries without extracting plaintext to disk.
+    Update(update::UpdateArgs),
     /// Check vault health without a password (read-only unless --auto-repair).
     Audit(audit::AuditArgs),
     /// Compare metadata of two vaults or a vault and a local folder (A to B).
@@ -813,6 +816,21 @@ where
     let kdf = kdf_override.unwrap_or(rpm_core::STEALTH_KDF_PARAMS);
 
     match parsed.command {
+        Commands::Update(args) => match args.run(
+            stdin,
+            stdout,
+            stderr,
+            &kdf,
+            stderr_is_tty,
+            pre_recovery_hook,
+            pre_wipe_hook,
+        ) {
+            Ok(()) => 0,
+            Err(err) => {
+                let _ = writeln!(stderr, "Error: {err}");
+                exit_code_for_storage_error(&err)
+            }
+        },
         Commands::RecoveryShares(args) => match args.run(stdin, stdout) {
             Ok(()) => 0,
             Err(err) => {

@@ -33,6 +33,8 @@ use crate::wiper::{
 /// user files.
 #[derive(Default)]
 pub(crate) struct OutputExclusion {
+    // In a repack, a different directory entry can still alias the input vault.
+    pub(crate) protected_files: HashSet<crate::FileIdentity>,
     revision: std::sync::atomic::AtomicUsize,
     entries: Mutex<HashMap<PathDedupKey, HashSet<OsNameKey>>>,
 }
@@ -155,7 +157,7 @@ pub(crate) fn create_dir_all_collecting(dir: &Path) -> io::Result<Vec<PathBuf>> 
     Ok(created)
 }
 
-fn check_cancelled(cancel: Option<&AtomicBool>) -> Result<(), StorageError> {
+pub(crate) fn check_cancelled(cancel: Option<&AtomicBool>) -> Result<(), StorageError> {
     if cancel.is_some_and(|c| c.load(Ordering::Relaxed)) {
         return Err(StorageError::Cancelled);
     }
@@ -185,7 +187,7 @@ pub fn format_unix_rfc3339(secs: u64) -> String {
     format!("{year:04}-{m:02}-{d:02}T{hour:02}:{min:02}:{sec:02}Z")
 }
 
-fn utc_now_rfc3339() -> String {
+pub(crate) fn utc_now_rfc3339() -> String {
     let secs = SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map(|d| d.as_secs())
@@ -678,6 +680,7 @@ impl Read for PackFileReader<'_> {
 }
 
 struct PackState<'a, 'm> {
+    emit_directory: &'a mut dyn FnMut(&str) -> Result<bool, StorageError>,
     filter: &'a FrozenPathFilter,
     read_buf: Zeroizing<Vec<u8>>,
     limits: UnpackLimits,
@@ -782,8 +785,18 @@ fn append_recursive<W: Write>(
         }
 
         let capture_wipe = state.wipe_plan.is_some();
-        let identity = if capture_wipe {
-            Some(file_handle_info(&f)?.identity)
+        let protected = state
+            .excluded
+            .map(|e| &e.protected_files)
+            .filter(|files| !files.is_empty());
+        let identity = if capture_wipe || protected.is_some() {
+            let id = file_handle_info(&f)?.identity;
+            if protected.is_some_and(|files| files.contains(&id)) {
+                return Err(StorageError::InvalidPath(
+                    "added file aliases a protected vault".into(),
+                ));
+            }
+            Some(id)
         } else {
             None
         };
@@ -853,14 +866,16 @@ fn append_recursive<W: Write>(
             return Ok(());
         }
         validate_archive_path(Path::new(arc_path), state.limits.max_path_depth)?;
-        state.entries_seen = state.entries_seen.saturating_add(1);
-        if state.entries_seen > state.limits.max_file_count {
-            return Err(StorageError::LimitExceeded(format!(
-                "archive exceeds maximum entry count {}",
-                state.limits.max_file_count
-            )));
+        if (state.emit_directory)(arc_path)? {
+            state.entries_seen = state.entries_seen.saturating_add(1);
+            if state.entries_seen > state.limits.max_file_count {
+                return Err(StorageError::LimitExceeded(format!(
+                    "archive exceeds maximum entry count {}",
+                    state.limits.max_file_count
+                )));
+            }
+            builder.append_dir(arc_path, &fs_access)?;
         }
-        builder.append_dir(arc_path, &fs_access)?;
         if let Some(plan) = state.wipe_plan.as_deref_mut() {
             plan.dirs.push(fs_path.to_path_buf());
         }
@@ -989,6 +1004,67 @@ pub(crate) fn pack_sources_filtered<W: Write>(
     excluded: Option<&OutputExclusion>,
     expected_manifest: Option<&[FileManifestEntry]>,
     capture_wipe_plan: bool,
+    on_skip: impl FnMut(&str),
+    on_source_bytes: impl FnMut(u64),
+) -> Result<PackedWipePlan, StorageError> {
+    let append = |builder: &mut Builder<&mut dyn Write>| {
+        append_sources_filtered(
+            filter,
+            sources,
+            builder,
+            "",
+            limits,
+            cancel,
+            excluded,
+            expected_manifest,
+            capture_wipe_plan,
+            |_| Ok(true),
+            on_skip,
+            on_source_bytes,
+        )
+    };
+    with_tar_builder(writer, compress, append)
+}
+
+pub(crate) fn with_tar_builder<T>(
+    writer: impl Write,
+    compress: bool,
+    append: impl FnOnce(&mut Builder<&mut dyn Write>) -> Result<T, StorageError>,
+) -> Result<T, StorageError> {
+    let build = |sink: &mut dyn Write| {
+        let mut builder = Builder::new(sink);
+        let result = append(&mut builder)?;
+        builder.finish()?;
+        Ok::<_, StorageError>(result)
+    };
+    if compress {
+        let mut enc = GzEncoder::new(writer, Compression::default());
+        let result = build(&mut enc)?;
+        enc.finish()?.flush()?;
+        Ok(result)
+    } else {
+        let mut buf = BufferedOutput {
+            inner: writer,
+            buf: Zeroizing::new(Vec::with_capacity(PIPE_MAX_CHUNK_BYTES)),
+        };
+        let result = build(&mut buf)?;
+        buf.flush()?;
+        Ok(result)
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn append_sources_filtered<W: Write>(
+    filter: &FrozenPathFilter,
+    sources: &[PathBuf],
+    builder: &mut Builder<W>,
+    prefix: &str,
+    limits: UnpackLimits,
+    cancel: Option<&AtomicBool>,
+    excluded: Option<&OutputExclusion>,
+    expected_manifest: Option<&[FileManifestEntry]>,
+    capture_wipe_plan: bool,
+    mut emit_directory: impl FnMut(&str) -> Result<bool, StorageError>,
     mut on_skip: impl FnMut(&str),
     mut on_source_bytes: impl FnMut(u64),
 ) -> Result<PackedWipePlan, StorageError> {
@@ -1001,6 +1077,7 @@ pub(crate) fn pack_sources_filtered<W: Write>(
             .collect::<HashMap<_, _>>()
     });
     let mut state = PackState {
+        emit_directory: &mut emit_directory,
         filter,
         read_buf: Zeroizing::new(vec![0; 256 * 1024]),
         limits,
@@ -1014,38 +1091,9 @@ pub(crate) fn pack_sources_filtered<W: Write>(
         on_source_bytes: &mut on_source_bytes,
     };
 
-    if compress {
-        let enc = GzEncoder::new(writer, Compression::default());
-        let mut builder = Builder::new(enc);
-        for (fs_path, arc_root) in roots {
-            append_recursive(
-                &fs_path,
-                &mut builder,
-                &fs_path,
-                &arc_root,
-                None,
-                &mut state,
-            )?;
-        }
-        let enc = builder.into_inner()?;
-        let inner = enc.finish()?;
-        drop(inner);
-    } else {
-        let mut builder = Builder::new(BufferedOutput {
-            inner: writer,
-            buf: Zeroizing::new(Vec::with_capacity(PIPE_MAX_CHUNK_BYTES)),
-        });
-        for (fs_path, arc_root) in roots {
-            append_recursive(
-                &fs_path,
-                &mut builder,
-                &fs_path,
-                &arc_root,
-                None,
-                &mut state,
-            )?;
-        }
-        builder.into_inner()?.flush()?;
+    for (fs_path, arc_root) in roots {
+        let arc_root = format!("{prefix}{arc_root}");
+        append_recursive(&fs_path, builder, &fs_path, &arc_root, None, &mut state)?;
     }
     if let Some(remaining) = expected_map {
         if let Some((missing_path, _)) = remaining.into_iter().next() {
@@ -1407,7 +1455,9 @@ pub(crate) fn visit_tar_entries<R: Read>(
         // Drain skipped data under its own size budget, never the next header's.
         while remaining.get() != 0 {
             check_cancelled(cancel)?;
-            if entry.read(&mut scratch[..])? == 0 {
+            let read = entry.read(&mut scratch[..]);
+            check_cancelled(cancel)?;
+            if read? == 0 {
                 return Err(io::Error::from(io::ErrorKind::UnexpectedEof).into());
             }
         }

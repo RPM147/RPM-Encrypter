@@ -26,7 +26,7 @@ pub fn generate_keyfile(
             "keyfile size must be {MIN_KEYFILE_BYTES}..={MAX_KEYFILE_BYTES} bytes"
         )));
     }
-    if path.as_os_str().is_empty() || path.is_dir() {
+    if path.as_os_str().is_empty() || path.file_name().is_none() || path.is_dir() {
         return Err(StorageError::InvalidPath(
             "keyfile requires a file path".into(),
         ));
@@ -52,6 +52,19 @@ pub fn generate_keyfile(
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn keyfile_without_filename_does_not_create_parent() {
+        let dir = tempfile::tempdir().unwrap();
+        let missing = dir.path().join("nonexistent");
+        for force in [false, true] {
+            assert!(matches!(
+                generate_keyfile(&missing.join(".."), 32, force),
+                Err(StorageError::InvalidPath(_))
+            ));
+            assert!(!missing.exists());
+        }
+    }
+
     #[test]
     fn keyfile_bounds_and_exclusive_creation() {
         let dir = tempfile::tempdir().unwrap();

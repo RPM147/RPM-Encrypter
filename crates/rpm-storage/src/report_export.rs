@@ -50,9 +50,12 @@ fn csv_row(out: &mut String, fields: &[&str]) {
         out.push('"');
         // Quoting alone does not prevent spreadsheet formula evaluation.
         if value
-            .bytes()
-            .find(|b| !matches!(b, b' ' | b'\n' | 0x0b | 0x0c))
-            .is_some_and(|b| matches!(b, b'=' | b'+' | b'-' | b'@' | b'\t' | b'\r'))
+            .chars()
+            .find(|&c| {
+                matches!(c, '\t' | '\r')
+                    || !(c.is_whitespace() || c.is_control() || c == '\u{feff}')
+            })
+            .is_some_and(|c| matches!(c, '=' | '+' | '-' | '@' | '\t' | '\r'))
         {
             out.push('\'');
         }
@@ -361,7 +364,16 @@ pub fn render_diff_report(
     Ok(out)
 }
 
-fn save(path: &Path, text: Zeroizing<String>) -> Result<(), StorageError> {
+fn save(
+    path: &Path,
+    render: impl FnOnce() -> Result<Zeroizing<String>, StorageError>,
+) -> Result<(), StorageError> {
+    if path.as_os_str().is_empty() || path.file_name().is_none() || path.is_dir() {
+        return Err(StorageError::InvalidInput(
+            "report requires a file path".into(),
+        ));
+    }
+    let text = render()?;
     atomic_write_private(path, |writer| {
         // Write once to the fresh file without copying private paths into the buffer.
         writer.get_mut().write_all(text.as_bytes())?;
@@ -375,7 +387,7 @@ pub fn write_audit_report(
     format: ReportFormat,
     language: AppLanguage,
 ) -> Result<(), StorageError> {
-    save(path, render_audit_report(report, format, language)?)
+    save(path, || render_audit_report(report, format, language))
 }
 
 pub fn write_diff_report(
@@ -384,7 +396,7 @@ pub fn write_diff_report(
     ctx: &DiffExportContext,
     format: ReportFormat,
 ) -> Result<(), StorageError> {
-    save(path, render_diff_report(diff, ctx, format)?)
+    save(path, || render_diff_report(diff, ctx, format))
 }
 
 #[cfg(test)]
@@ -396,13 +408,38 @@ mod tests {
     #[test]
     fn csv_escapes_quotes_newlines_and_formulas() {
         for value in [
-            "=CMD()", "+1+1", "-2", "@SUM", "\t=1", "\rvalue", "  =2", " \tdata", "\n -2",
+            "=CMD()",
+            "+1+1",
+            "-2",
+            "@SUM",
+            "\t=1",
+            "\rvalue",
+            "  =2",
+            " \tdata",
+            "\n -2",
             "\x0b@SUM",
+            "\u{feff}=CMD()",
+            "\u{00a0}=HYPERLINK()",
+            "\x01=1+1",
+            "\u{feff}\u{2002}\x01@SUM",
         ] {
             let mut line = String::new();
             csv_row(&mut line, &[value, "a,\"b\"\r\nc"]);
             assert_eq!(line, format!("\"'{value}\",\"a,\"\"b\"\"\r\nc\"\r\n"));
         }
+    }
+
+    #[test]
+    fn invalid_paths_fail_before_rendering_or_staging() {
+        let dir = tempfile::tempdir().unwrap();
+        let missing = dir.path().join("nonexistent");
+        for path in [Path::new(""), dir.path(), &missing.join("..")] {
+            assert!(matches!(
+                save(path, || panic!("unexpected render")),
+                Err(StorageError::InvalidInput(_))
+            ));
+        }
+        assert_eq!(dir.path().read_dir().unwrap().count(), 0);
     }
 
     #[test]

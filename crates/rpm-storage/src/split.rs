@@ -1452,7 +1452,7 @@ impl SplitVolumeWriter {
         let jp = self
             .parent
             .join(format!(".rpm_split_journal_{}.json", self.run_hex));
-        let journal = Publication {
+        let publication = Publication {
             plan: SplitCommitJournal {
                 pairs: planned_backups
                     .iter()
@@ -1471,7 +1471,6 @@ impl SplitVolumeWriter {
                 .map(|path| part_print(path).map_err(crate::vault_lock::input_error))
                 .collect::<io::Result<_>>()?,
         };
-        let prints = &journal.prints;
         // Without a journal, backups of an earlier replacement are only the unfinished end of
         // its cleanup. They would occupy the names needed below.
         let mut obsolete_backups = if to_backup.is_empty() {
@@ -1484,7 +1483,7 @@ impl SplitVolumeWriter {
             path.file_name()
                 .is_some_and(|name| name.to_string_lossy().contains(&tag))
         });
-        let bytes = serde_json::to_vec(&journal)?;
+        let bytes = serde_json::to_vec(&publication)?;
         crate::atomic::atomic_write_private_new(&jp, |w| {
             w.write_all(&bytes)?;
             Ok(())
@@ -1545,8 +1544,7 @@ impl SplitVolumeWriter {
                     &finals,
                     &backed_up,
                     &jp,
-                    &self.ids,
-                    prints,
+                    &publication,
                     &mut rename_fn,
                     &mut remove_fn,
                 ));
@@ -1556,7 +1554,9 @@ impl SplitVolumeWriter {
 
         // Step C: Promote every new staged part into its final destination; on any failure,
         // remove already-promoted new parts and restore every backed-up original part.
-        for (((staging, final_path), id), print) in staged.iter().zip(&self.ids).zip(prints) {
+        for (((staging, final_path), id), print) in
+            staged.iter().zip(&self.ids).zip(&publication.prints)
+        {
             let promote = is_same_part(staging, *id, Some(print)).and_then(|same| {
                 if same {
                     rename_fn(staging, final_path)
@@ -1570,8 +1570,7 @@ impl SplitVolumeWriter {
                     &finals,
                     &backed_up,
                     &jp,
-                    &self.ids,
-                    prints,
+                    &publication,
                     &mut rename_fn,
                     &mut remove_fn,
                 ));
@@ -1587,8 +1586,7 @@ impl SplitVolumeWriter {
                 &finals,
                 &backed_up,
                 &jp,
-                &self.ids,
-                prints,
+                &publication,
                 &mut rename_fn,
                 &mut remove_fn,
             ));
@@ -1646,14 +1644,15 @@ fn rollback_error(
     published: &[PathBuf],
     backups: &[(PathBuf, PathBuf)],
     journal: &Path,
-    ids: &[PartId],
-    prints: &[String],
+    new_parts: &Publication,
     rename: &mut impl FnMut(&Path, &Path) -> io::Result<()>,
     remove: &mut impl FnMut(&Path) -> io::Result<()>,
 ) -> StorageError {
     // Stop before consuming further backups if cleanup fails. Recovery is idempotent.
     let rollback = (|| -> io::Result<()> {
-        for ((path, id), print) in published.iter().zip(ids).zip(prints).rev() {
+        let ids = new_parts.ids.iter().flatten();
+        let known: Vec<_> = published.iter().zip(ids).zip(&new_parts.prints).collect();
+        for ((path, id), print) in known.into_iter().rev() {
             if !is_same_part(path, *id, Some(print))? {
                 return Err(conflict());
             }

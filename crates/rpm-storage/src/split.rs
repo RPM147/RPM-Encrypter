@@ -1993,6 +1993,13 @@ pub fn recover_split_volume(journal_path: &Path) -> Result<(usize, Option<PathBu
             }
         }
     }
+    // A network server can finish a rename of the stopped program only now. Keep the journal
+    // until every previous part is back.
+    for (orig, _) in &j.pairs {
+        if !regular_or_missing(orig)? {
+            return Err(conflict().into());
+        }
+    }
     drop(file);
     fs::remove_file(journal_path)?;
     #[cfg(unix)]

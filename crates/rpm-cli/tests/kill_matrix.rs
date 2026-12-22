@@ -129,9 +129,22 @@ fn no_stray_plaintext(c: &Case) {
 /// What a user does after an interrupted replacement.
 fn recover(c: &Case) {
     if c.has(".rpm_split_journal_") {
-        c.run(&["split-recover", "s.vault.001"], &[]).ok();
+        split_recover(c, "s.vault.001");
         assert!(!c.has(".rpm_split_journal_"));
     }
+}
+
+fn split_recover(c: &Case, part: &str) {
+    let first = c.run(&["split-recover", part], &[]);
+    if first.code == Some(0) {
+        return;
+    }
+    // A server can finish the last rename after the kill. The failed attempt must have kept
+    // everything, so that a second one works.
+    assert!(std::env::var_os("RPM_TEST_NETWORK").is_some(), "{first}");
+    println!("first recovery on the network drive: {first}");
+    std::thread::sleep(Duration::from_secs(2));
+    c.run(&["split-recover", part], &[]).ok();
 }
 
 fn checked_file(c: &Case, name: &str) -> String {
@@ -339,7 +352,7 @@ fn split() {
         check: |c, _| {
             assert_original_data(c, "s.vault", PW);
             if c.files("parts").iter().any(|f| f.contains("journal")) {
-                c.run(&["split-recover", "parts/s.vault.001"], &[]).ok();
+                split_recover(c, "parts/s.vault.001");
             }
             if !c.exists("parts/s.vault.001") {
                 let again = ["split", "s.vault", "--part-mb", "1", "-o", "parts"];

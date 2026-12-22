@@ -70,6 +70,8 @@ jobs:
       - name: Network share
         if: ${{ !cancelled() }}
         shell: pwsh
+        env:
+          RPM_TEST_NETWORK: '1'
         run: ./scripts/test-on-disk.ps1 -Root '\\localhost\rpmtest' -Name 'Windows SMB'
 
       - name: Unplug a disk during a replacement
@@ -146,6 +148,8 @@ jobs:
       - name: Network share
         if: ${{ !cancelled() }}
         shell: pwsh
+        env:
+          RPM_TEST_NETWORK: '1'
         run: ./scripts/test-on-disk.ps1 -Root /disks/cifs -Name 'Linux CIFS'
       - name: FUSE without hard links
         if: ${{ !cancelled() }}

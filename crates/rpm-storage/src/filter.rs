@@ -386,6 +386,16 @@ fn decision(rules: &[Rule], path: &str, is_dir: bool) -> Option<bool> {
         .map(|r| !r.include)
 }
 
+/// A backslash is an ordinary character in Unix file names.
+fn with_slashes(path: &Path) -> String {
+    let text = path.to_string_lossy();
+    if cfg!(windows) {
+        text.replace('\\', "/")
+    } else {
+        text.into_owned()
+    }
+}
+
 /// Like [`decision`], and remembers every rule that matched, even if a later one decided.
 fn explicit_decision(rules: &[Rule], path: &str, is_dir: bool) -> Option<bool> {
     let mut result = None;
@@ -428,18 +438,14 @@ impl FrozenPathFilter {
         let Ok(rel) = path.strip_prefix(root) else {
             return false;
         };
-        let normalized = rel.to_string_lossy().replace('\\', "/");
+        let normalized = with_slashes(rel);
         if let Some(v) = explicit_decision(&self.explicit, &normalized, is_dir) {
             return v;
         }
         if let Some(tree) = self.trees.get(root) {
             for parent in path.ancestors().skip(1).take_while(|p| p.starts_with(root)) {
                 if let Some(rules) = tree.get(parent) {
-                    let local = path
-                        .strip_prefix(parent)
-                        .unwrap()
-                        .to_string_lossy()
-                        .replace('\\', "/");
+                    let local = with_slashes(path.strip_prefix(parent).unwrap());
                     if let Some(v) = decision(rules, &local, is_dir) {
                         return v;
                     }

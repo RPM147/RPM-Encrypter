@@ -50,11 +50,12 @@ This document records the **non-negotiable architectural, cryptographic, and gov
 
 ### `INV-09` — CI Gates, Dependency Auditing & Solo-Dev `main` Safe Mode
 - CI runs `cargo fmt --all -- --check`, `cargo clippy --locked --workspace --all-targets -- -D warnings`, `cargo test --locked --workspace --lib`, `cargo test --locked --workspace` (Windows + Linux), and `cargo-deny`.
+- Before every release, `hardening.yml` **must** pass on the candidate commit: process failures and kills on exFAT, FAT32, SMB and FUSE disks, a disk detached during a replacement, coverage-guided fuzzing and the Linux window. The `fuzz/` crate stays outside the workspace, so the program gets no fuzzing dependency.
 - Dependency updates are applied explicitly on `main` via `cargo update` (no automated Dependabot PR branches), with `cargo-deny` enforcing RustSec advisory, license, and source checks on every push.
 - **GitHub `main` Branch Ruleset (Solo-Dev Safe Mode):** Configured under **Repository Settings -> Rules -> Rulesets** targeting the **Default branch (`main`)** with **Restrict deletions** and **Block force pushes** enabled (enforcement **Active**), keeping direct fast-forward pushes ergonomic for solo releases while preventing accidental history loss.
 
 ### `INV-10` — In-Place Replacement, Wiping & Interruption
 - In-place `update`, `rekey` and `repair` **must** lock the vault file itself (no sidecar file), publish only if every input is still the same unchanged file, keep its permissions, and follow a final symlink to the real file.
-- Once a new vault is published, later cleanup problems **must not** turn the result into an error or hide its recovery words. Until then, the split journal **must** be able to restore the previous parts.
+- Once a new vault is published, later cleanup problems **must not** turn the result into an error or hide its recovery words. Until then, the split journal **must** be able to restore the previous parts, also when the disk was reconnected or its file system changed the file identities.
 - Once overwriting a source file has begun, cancellation **must** finish the current pass and delete that file. A source is either intact or gone. `--wipe` starts only after the recovery output was written.
 - Ctrl+C and closing the window **must** let staging directories be removed before the process ends. Only a second request may exit immediately.

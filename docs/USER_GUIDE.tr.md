@@ -6,7 +6,7 @@ RPM Encrypter, dosya ve klasörlerinizi bilgisayarınızda şifreleyip `.vault` 
 
 ## Uygulamayı açma
 
-Windows’ta indirdiğiniz ZIP paketini bir klasöre çıkarın ve `rpm-encrypter.exe` dosyasına çift tıklayın. Linux’ta `.tar.gz` paketini çıkarın, o klasörde bir terminal açın ve `./rpm-encrypter` komutunu çalıştırın.
+Windows’ta indirdiğiniz ZIP paketini bir klasöre çıkarın ve `rpm-encrypter.exe` dosyasına çift tıklayın. Linux’ta `.tar.gz` paketini çıkarın, o klasörde bir terminal açın ve `./rpm-encrypter` komutunu çalıştırın. `libxkbcommon-x11.so` yüklenemedi hatası alırsanız `libxkbcommon-x11-0` (Debian, Ubuntu) veya `libxkbcommon-x11` (Fedora, Arch) paketini kurun.
 
 Uygulama varsayılan olarak Türkçe arayüzle açılır; sol menünün altından veya **Ayarlar** sekmesinden dili (`TR / EN`) ve temayı (**Açık / Koyu**) değiştirebilirsiniz. Windows kullanıcıları **Ayarlar** sekmesinden yönetici izni gerektirmeden (yalnızca kendi oturumu için) Explorer sağ tık **Encrypt with RPM Encrypter** menüsünü ve `.vault` çift tık açma ilişkisini ekleyip kaldırabilir.
 
@@ -180,11 +180,11 @@ Windows’ta `--exclude` hem `alt/dosya.txt` hem `alt\dosya.txt` yazımını kab
 
 ## Windows için WinGet manifesti oluşturma
 
-Windows ZIP paketini ve `SHA256SUMS.txt` dosyasını `dist/` klasörüne koyun. Proje kökünde PowerShell ile aşağıdaki komutları çalıştırın. Betik, manifestleri `dist/winget/RPM147.RPMEncrypter/4.10.1/` klasörüne yazar.
+Windows ZIP paketini ve `SHA256SUMS.txt` dosyasını `dist/` klasörüne koyun. Proje kökünde PowerShell ile aşağıdaki komutları çalıştırın. Betik, manifestleri `dist/winget/RPM147.RPMEncrypter/4.10.2/` klasörüne yazar.
 
 ```powershell
-.\packaging\winget\generate-manifests.ps1 -Version 4.10.1
-winget validate --manifest .\dist\winget\RPM147.RPMEncrypter\4.10.1
+.\packaging\winget\generate-manifests.ps1 -Version 4.10.2
+winget validate --manifest .\dist\winget\RPM147.RPMEncrypter\4.10.2
 ```
 
 WinGet’e gönderim adımları için paketleme belgesine bakın. [WinGet paketleme belgesi](../packaging/winget/README.tr.md)

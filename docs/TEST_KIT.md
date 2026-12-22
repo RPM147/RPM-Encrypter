@@ -58,6 +58,14 @@ The RPM Encrypter combinatorial test kit systematically validates every **valid 
   Reads 8 immutable `v4.4.0` fixtures in [crates/rpm-core/tests/fixtures/v4_4_0/](../crates/rpm-core/tests/fixtures/v4_4_0/) (`304,231` bytes total including `golden.key` and `fixtures_manifest.json`), verifying SHA-256 fixture integrity, password + 24-word recovery unlock, hidden compartments, RAM preview, cross-vault `diff`, and 512-byte RS damage repair.
 - **Deterministic Malformed-Input Fuzzing & Tar/Gzip Rollback ([fuzz_malformed_inputs.rs](../crates/rpm-core/tests/fuzz_malformed_inputs.rs), [fuzz_storage_inputs.rs](../crates/rpm-storage/tests/fuzz_storage_inputs.rs)):**
   Reproducible `SplitMix64` fuzzing (`RPM_FUZZ_SEED`, `RPM_FUZZ_ITERS`) over core header/stealth/RS/diff parsers and storage unpack/preview/repair flows, plus authenticated malicious archive rollback tests (Tar-Slip `..`/`\`/drive prefixes, symlinks/hardlinks, corrupted gzip CRC32 trailers).
+- **Real Process Failures ([process_failures.rs](../crates/rpm-cli/tests/process_failures.rs)):**
+  16 scenarios with the real executable: Ctrl+C, closing the console, concurrent updates, files locked by other programs, links and permissions. `RPM_TEST_CLI` tests another executable, `RPM_TEST_ROOT` another disk. A scenario that a file system cannot support is reported as `SKIPPED`.
+- **Kill Matrix ([kill_matrix.rs](../crates/rpm-cli/tests/kill_matrix.rs)):**
+  Ends every writing command at many moments. Afterwards the vault must open, every source must be whole or stored, and plaintext may only be in folders that `audit` reports. `RPM_KILL_POINTS` sets the number of kills, `RPM_KILL_SEED` the moments.
+- **Coverage-Guided Fuzzing ([fuzz/](../fuzz/src/lib.rs)):**
+  Five `cargo-fuzz` targets: vault containers, decrypted archives, split journals, listings and text inputs. Fuzzing needs Linux and nightly Rust. `cargo test --manifest-path fuzz/Cargo.toml` runs the same bodies on their seeds anywhere.
+- **Hardening Workflow ([hardening.yml](../.github/workflows/hardening.yml)):**
+  Weekly and before every release: the process tests on exFAT, FAT32, SMB/CIFS and FUSE disks, a disk detached during a replacement ([remount.rs](../crates/rpm-cli/tests/remount.rs)), long fuzzing, and the desktop window on a virtual Linux screen.
 - **Peak Heap & Single-Pass I/O Regression Guard ([perf_and_memory_guard.rs](../crates/rpm-core/tests/perf_and_memory_guard.rs)):**
   Validates O(1) bounded streaming heap usage and `~1x` single-pass read I/O across `16 MiB` Standard, RS, and Stealth operations, plus an `#[ignore]` release benchmark invoked via `.\scripts\run-benchmarks.ps1`.
 

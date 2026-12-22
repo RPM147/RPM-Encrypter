@@ -2,6 +2,22 @@
 
 > **English** (default) · [Türkçe](CHANGELOG.tr.md)
 
+## v4.10.2
+
+This release fixes split vault recovery on removable and network drives and a display error in the app. Vault Format v5 is unchanged and existing vaults keep opening.
+
+**Split vaults**
+
+- `split-recover` and **Recover parts** now work on FAT32, exFAT and network drives, and after a disk was disconnected. They used to refuse with "Split set changed", because these drives can give a renamed file a new identity. An interrupted `update`, `rekey` or `repair` then left the vault closed. This does not help with a replacement that v4.10.1 or older already left unfinished on such a drive.
+- Backup parts left by an interrupted cleanup no longer block every later `update`, `rekey` and `repair` of that vault. The next replacement deletes them, and `audit` mentions them, because they still open with the previous password.
+- A vault copy whose name ends in a date, such as `a.vault.20241231`, opens again. It was taken for a missing part, and also blocked a split vault with the same name in that folder.
+
+**App and extraction**
+
+- The status bar no longer grows until it covers the whole window after a job finishes.
+- A file with an impossible modification date inside a vault no longer stops the extraction.
+- A failed in-place `repair` no longer suggests `--force`, which does not apply there.
+
 ## v4.10.1
 
 This release fixes data loss, recovery and privacy problems. Vault Format v5 is unchanged and existing vaults keep opening.

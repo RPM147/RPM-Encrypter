@@ -58,6 +58,14 @@ RPM Encrypter kombinasyonel test kiti, dört workspace paketindeki (`rpm-core`, 
   [crates/rpm-core/tests/fixtures/v4_4_0/](../crates/rpm-core/tests/fixtures/v4_4_0/) altındaki 8 değiştirilmez `v4.4.0` müze kasasını (`golden.key` ve `fixtures_manifest.json` dahil toplam `304.231` bayt) okuyarak SHA-256 doğruluğunu, parola + 24 kelimelik kurtarma açılışını, gizli bölmeleri, RAM önizlemeyi, kasalar arası `diff` ve `512 B` RS onarımını doğrular.
 - **Deterministik Bozuk Girdi Fuzzing ve Tar/Gzip Geri Alma ([fuzz_malformed_inputs.rs](../crates/rpm-core/tests/fuzz_malformed_inputs.rs), [fuzz_storage_inputs.rs](../crates/rpm-storage/tests/fuzz_storage_inputs.rs)):**
   `RPM_FUZZ_SEED` / `RPM_FUZZ_ITERS` ile tekrar üretilebilir `SplitMix64` mutasyon testleri çekirdek başlık/Stealth/RS/diff ve depolama açma/önizleme/onarım yollarını bombalar; ayrıca kötü niyetli arşivlerin (Tar-Slip `..`/`\`/sürücü önekleri, symlink/hardlink, bozuk gzip CRC32 sonluğu) temizce reddedildiğini doğrular.
+- **Gerçek Süreç Hataları ([process_failures.rs](../crates/rpm-cli/tests/process_failures.rs)):**
+  Gerçek programla 16 senaryo: Ctrl+C, konsolu kapatma, eşzamanlı güncelleme, başka programların kilitlediği dosyalar, bağlantılar ve izinler. `RPM_TEST_CLI` başka bir programı, `RPM_TEST_ROOT` başka bir diski dener. Dosya sisteminin desteklemediği senaryo `SKIPPED` olarak yazılır.
+- **Zorla Kapatma Matrisi ([kill_matrix.rs](../crates/rpm-cli/tests/kill_matrix.rs)):**
+  Yazan her komutu birçok farklı anda zorla kapatır. Sonrasında kasa açılmalı, her kaynak ya sağlam ya da kasada olmalı, açık veri yalnızca `audit`’in bildirdiği klasörlerde bulunmalıdır. `RPM_KILL_POINTS` sayıyı, `RPM_KILL_SEED` anları belirler.
+- **Kapsam İzleyen Fuzz Testi ([fuzz/](../fuzz/src/lib.rs)):**
+  Beş `cargo-fuzz` hedefi: kasa dosyaları, çözülmüş arşivler, parça günlükleri, dosya listeleri ve metin girdileri. Fuzz için Linux ve nightly Rust gerekir. `cargo test --manifest-path fuzz/Cargo.toml` aynı kodu her sistemde başlangıç örnekleriyle çalıştırır.
+- **Sağlamlaştırma İş Akışı ([hardening.yml](../.github/workflows/hardening.yml)):**
+  Her hafta ve her sürümden önce: exFAT, FAT32, SMB/CIFS ve FUSE disklerinde süreç testleri, yazma sırasında ayrılan disk ([remount.rs](../crates/rpm-cli/tests/remount.rs)), uzun fuzz turu ve sanal Linux ekranında masaüstü penceresi.
 - **Tepe RAM ve Tek-Geçiş I/O Regresyon Kilidi ([perf_and_memory_guard.rs](../crates/rpm-core/tests/perf_and_memory_guard.rs)):**
   `16 MiB` Standart, RS ve Stealth akışlarında sınırlı O(1) heap belleği ile `~1×` tek okuma geçişi I/O sınırını korur; ayrıca `.\scripts\run-benchmarks.ps1` üzerinden `--release` hız tablosunu üretir.
 

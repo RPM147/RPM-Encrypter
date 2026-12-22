@@ -6,7 +6,7 @@ RPM Encrypter encrypts files and folders locally on your computer and saves them
 
 ## Launching the application
 
-On Windows, extract the downloaded ZIP archive into a folder and double-click `rpm-encrypter.exe`. On Linux, extract the `.tar.gz` archive, open a terminal in that folder, and run `./rpm-encrypter`.
+On Windows, extract the downloaded ZIP archive into a folder and double-click `rpm-encrypter.exe`. On Linux, extract the `.tar.gz` archive, open a terminal in that folder, and run `./rpm-encrypter`. If it reports that `libxkbcommon-x11.so` could not be loaded, install `libxkbcommon-x11-0` (Debian, Ubuntu) or `libxkbcommon-x11` (Fedora, Arch).
 
 The application opens in Turkish by default; switch language (`TR / EN`) and theme (**Dark / Light**) anytime from the bottom of the left sidebar or in **Settings**. On Windows, **Settings** also lets standard (non-admin) users install or remove user-scoped (`HKCU`) Explorer right-click **Encrypt with RPM Encrypter** integration and `.vault` double-click association.
 
@@ -177,11 +177,11 @@ On Windows, `--exclude` accepts both `sub/file.txt` and `sub\file.txt`. In `.rpm
 
 ## Generating WinGet manifests (Windows)
 
-Place the Windows ZIP package and `SHA256SUMS.txt` into `dist/`, then run from the repository root in PowerShell to emit manifests under `dist/winget/RPM147.RPMEncrypter/4.10.1/`:
+Place the Windows ZIP package and `SHA256SUMS.txt` into `dist/`, then run from the repository root in PowerShell to emit manifests under `dist/winget/RPM147.RPMEncrypter/4.10.2/`:
 
 ```powershell
-.\packaging\winget\generate-manifests.ps1 -Version 4.10.1
-winget validate --manifest .\dist\winget\RPM147.RPMEncrypter\4.10.1
+.\packaging\winget\generate-manifests.ps1 -Version 4.10.2
+winget validate --manifest .\dist\winget\RPM147.RPMEncrypter\4.10.2
 ```
 
 See [WinGet packaging guide](../packaging/winget/README.md) for submission details.

@@ -35,7 +35,7 @@ Her şey tamamen yerel çalışır; sıfır telemetri, bulut hesabı veya ağ ba
 
 ## Derleme ve Çalıştırma (Saf Rust)
 
-Önkoşullar: Rust kararlı araç zinciri (`rustc` + `cargo`). Linux üzerinde GTK3/X11/OpenGL geliştirme paketlerini (`libgtk-3-dev`, `libxcb-*`, `libxkbcommon-dev`, `libgl1-mesa-dev`) kurun.
+Önkoşullar: Rust kararlı araç zinciri (`rustc` + `cargo`). Linux üzerinde GTK3/X11/OpenGL geliştirme paketlerini (`libgtk-3-dev`, `libxcb-*`, `libxkbcommon-dev`, `libxkbcommon-x11-0`, `libgl1-mesa-dev`) kurun.
 
 ```bash
 # Testleri ve lint denetimlerini çalıştır

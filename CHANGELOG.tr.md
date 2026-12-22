@@ -2,6 +2,22 @@
 
 > [English](CHANGELOG.md) (varsayılan) · **Türkçe**
 
+## v4.10.2
+
+Bu sürüm, çıkarılabilir disklerde ve ağ sürücülerinde parçalı kasa kurtarmayı ve uygulamadaki bir görüntü hatasını düzeltir. Kasa Biçimi v5 değişmedi, eski kasalar açılmaya devam eder.
+
+**Parçalı kasalar**
+
+- `split-recover` ve **Parçaları kurtar** artık FAT32, exFAT ve ağ sürücülerinde, ayrıca disk çıkarılıp yeniden takıldıktan sonra da çalışır. Bu sürücüler adı değişen dosyaya yeni bir kimlik verebildiği için önceden “Parçalı kasa değişti” hatası alınıyordu. Yarım kalan `update`, `rekey` veya `repair` sonrasında kasa açılmıyordu. Bu düzeltme, v4.10.1 ve öncesinin böyle bir sürücüde zaten yarım bıraktığı işlemler için geçerli değildir.
+- Yarım kalan temizlikten artan yedek parçalar, o kasadaki sonraki `update`, `rekey` ve `repair` işlemlerini engellemez. Sonraki işlem bunları siler. Önceki parolayla hâlâ açılabildikleri için `audit` bunları bildirir.
+- Adı tarihle biten `a.vault.20241231` gibi kasa kopyaları yeniden açılır. Önceden eksik parça sanılıyor, aynı klasördeki aynı adlı parçalı kasayı da engelliyordu.
+
+**Uygulama ve çözme**
+
+- Bir iş bitince durum çubuğu artık büyüyüp bütün pencereyi kaplamaz.
+- Kasadaki bir dosyanın değiştirme tarihi geçersizse çözme işlemi durmaz.
+- Yerinde yapılan `repair` başarısız olunca, orada geçerli olmayan `--force` önerilmez.
+
 ## v4.10.1
 
 Bu sürüm veri kaybı, kurtarma ve gizlilik sorunlarını giderir. Kasa Biçimi v5 değişmedi, eski kasalar açılmaya devam eder.

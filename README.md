@@ -35,7 +35,7 @@ Everything runs locally with zero telemetry, cloud accounts, or network dependen
 
 ## Building & Running (Pure Rust)
 
-Prerequisites: Rust stable toolchain (`rustc` + `cargo`). On Linux, install GTK3/X11/OpenGL development packages (`libgtk-3-dev`, `libxcb-*`, `libxkbcommon-dev`, `libgl1-mesa-dev`).
+Prerequisites: Rust stable toolchain (`rustc` + `cargo`). On Linux, install GTK3/X11/OpenGL development packages (`libgtk-3-dev`, `libxcb-*`, `libxkbcommon-dev`, `libxkbcommon-x11-0`, `libgl1-mesa-dev`).
 
 ```bash
 # Run tests & lints

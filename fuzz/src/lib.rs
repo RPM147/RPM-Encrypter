@@ -152,6 +152,7 @@ fn archive_seeds() -> Vec<Vec<u8>> {
         header.set_entry_type(kind);
         header.set_mode(0o600);
         header.set_size(data.len() as u64);
+        header.set_mtime(1 << 34);
         if matches!(kind, tar::EntryType::Symlink | tar::EntryType::Link) {
             header.set_link_name("../outside").unwrap();
         }
@@ -234,6 +235,7 @@ pub fn split_journal(data: &[u8]) {
     let outside = root.path().join("s.vault.001");
     let outside = files.remove(&*outside.to_string_lossy());
     assert_eq!(outside.as_deref(), Some(&b"keep"[..]));
+    files.remove(&*dir.join(JOURNAL).to_string_lossy());
     // Backups are restored or stay. They are never deleted.
     let old = files.values().filter(|d| *d == b"old").count();
     assert_eq!(old, (layout >> 4 & 7).count_ones() as usize);
@@ -394,7 +396,7 @@ pub fn text_inputs(data: &[u8]) {
         4 => {
             let _ = is_vault_or_split_filename(Path::new(first));
             if let Some((base, n)) = parse_split_part_path(Path::new(first)) {
-                assert!((1..=MAX_SPLIT_PARTS).contains(&n));
+                assert!((1..=99_999).contains(&n));
                 let path = split_part_path(&base, n);
                 assert_eq!(parse_split_part_path(&path), Some((base, n)));
             }
@@ -438,6 +440,7 @@ fn text_seeds() -> Vec<Vec<u8>> {
         seed(3, &words),
         seed(3, &shares),
         seed(4, "C:\\x\\s.vault.001"),
+        seed(4, "s.vault.20241231"),
         seed(5, "--encrypt\n/tmp/a b\nx.vault"),
     ]
 }

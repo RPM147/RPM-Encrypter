@@ -110,7 +110,7 @@ struct RuntimeArgs {
 impl UpdateArgs {
     #[allow(clippy::too_many_arguments)]
     pub(super) fn run(
-        &self,
+        mut self,
         stdin: &mut impl BufRead,
         stdout: &mut impl Write,
         stderr: &mut impl Write,
@@ -120,6 +120,9 @@ impl UpdateArgs {
         pre_wipe: Option<impl FnOnce()>,
     ) -> Result<(), StorageError> {
         let split = self.files.split_mb.map(|n| n * MIB);
+        if self.files.output.is_none() {
+            self.files.vault = rpm_storage::replacement_path(&self.files.vault)?;
+        }
         let set = rpm_storage::repack::validate_update_paths(
             &self.files.vault,
             self.files.output.as_deref(),

@@ -624,7 +624,10 @@ pub fn ui(
                         state.config.language,
                     );
                 } else {
-                    state.set_status(s.err_select_vault, true);
+                    state.set_status(
+                        crate::i18n::missing_vault(&path, state.config.language),
+                        true,
+                    );
                 }
             }
             if ui
@@ -635,7 +638,10 @@ pub fn ui(
                 if path.is_file() {
                     let _ = state.try_enqueue_job(QueuedJobKind::Repair { path });
                 } else {
-                    state.set_status(s.err_select_vault, true);
+                    state.set_status(
+                        crate::i18n::missing_vault(&path, state.config.language),
+                        true,
+                    );
                 }
             }
         });

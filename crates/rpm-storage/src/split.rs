@@ -7,7 +7,9 @@
 
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::ffi::{OsStr, OsString};
-use std::fs::{self, File, OpenOptions};
+#[cfg(windows)]
+use std::fs::OpenOptions;
+use std::fs::{self, File};
 use std::io::{self, BufReader, BufWriter, Read, Seek, SeekFrom, Write};
 use std::path::{Component, Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -21,6 +23,7 @@ use serde::{Deserialize, Serialize};
 use crate::atomic::atomic_write;
 use crate::error::StorageError;
 use crate::packager::{create_dir_all_tracked, OutputExclusion};
+use crate::vault_lock::{Stamp, VaultLock};
 use crate::wiper::{is_link_or_junction, long_fs_path};
 use crate::workflow::unique_path;
 
@@ -909,6 +912,7 @@ pub fn discover_split_parts(path: &Path) -> Result<Option<SplitVolumeSet>, Stora
 /// at a time and zero temporary merged files written to disk.
 pub struct SplitVolumeReader {
     set: SplitVolumeSet,
+    stamps: Option<Arc<[Stamp]>>,
     cum_ends: Vec<u64>,
     pos: u64,
     active_idx: Option<usize>,
@@ -929,6 +933,7 @@ impl SplitVolumeReader {
         Self {
             set,
             cum_ends,
+            stamps: None,
             pos: 0,
             active_idx: None,
             active_file: None,
@@ -956,7 +961,11 @@ impl SplitVolumeReader {
         if self.active_idx != Some(idx) {
             self.active_file = None;
             self.active_idx = None;
-            let file = File::open(&self.set.parts[idx].path)?;
+            let path = &self.set.parts[idx].path;
+            let file = match &self.stamps {
+                Some(stamps) => stamps[idx].open(path)?,
+                None => File::open(path)?,
+            };
             let mut reader = BufReader::with_capacity(IO_BUF_CAPACITY, file);
             if offset_in_part > 0 {
                 reader.seek(SeekFrom::Start(offset_in_part))?;
@@ -1086,6 +1095,22 @@ pub fn open_vault_reader(path: &Path) -> Result<VaultReader, StorageError> {
     )))
 }
 
+pub(crate) fn checked_reader(
+    path: &Path,
+    set: Option<&SplitVolumeSet>,
+    stamps: Arc<[Stamp]>,
+) -> io::Result<VaultReader> {
+    if let Some(set) = set {
+        let mut reader = SplitVolumeReader::new(set.clone());
+        reader.stamps = Some(stamps);
+        return Ok(VaultReader::Split(reader));
+    }
+    Ok(VaultReader::Single(BufReader::with_capacity(
+        IO_BUF_CAPACITY,
+        stamps[0].open(path)?,
+    )))
+}
+
 /// Passwordless structural integrity check (or Stealth SHA-256) working transparently
 /// across both single files and multi-part split volumes, also returning the discovered
 /// split part count without a second directory scan.
@@ -1157,8 +1182,8 @@ fn publication_id(base: &Path) -> String {
 fn publication_path(base: &Path) -> PathBuf {
     parent_or_dot(base).join(format!(".rpm_split_journal_{}.json", publication_id(base)))
 }
-type PartId = [u64; 3];
-fn part_id(file: &File) -> io::Result<PartId> {
+pub(crate) type PartId = [u64; 3];
+pub(crate) fn part_id(file: &File) -> io::Result<PartId> {
     let id = crate::wiper::file_handle_info(file)?.identity;
     Ok([id.volume_id, id.file_id, id.file_id_high])
 }
@@ -1191,6 +1216,7 @@ pub struct SplitVolumeWriter {
     staged_parts: Vec<(PathBuf, PathBuf)>,
     ids: Vec<PartId>,
     originals: Vec<PartId>,
+    lock: Option<VaultLock>,
     exclusion: Option<Arc<OutputExclusion>>,
 }
 
@@ -1223,6 +1249,7 @@ impl SplitVolumeWriter {
             staged_parts: Vec::new(),
             ids: Vec::new(),
             originals: Vec::new(),
+            lock: None,
             exclusion,
         })
     }
@@ -1235,6 +1262,13 @@ impl SplitVolumeWriter {
         if let Some(mut writer) = self.current_writer.take() {
             writer.flush()?;
             let file = writer.into_inner().map_err(|e| e.into_error())?;
+            #[cfg(unix)]
+            if let Some(lock) = &self.lock {
+                crate::atomic::copy_mode(
+                    lock.permission_source(self.staged_parts.len() - 1),
+                    &file,
+                )?;
+            }
             file.sync_all()?;
             drop(file);
         }
@@ -1262,10 +1296,11 @@ impl SplitVolumeWriter {
             ex.register_path(&staging_path);
         }
 
-        let file = OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .open(&staging_path)?;
+        let source = self
+            .lock
+            .as_ref()
+            .map(|lock| lock.permission_source(idx - 1));
+        let file = crate::atomic::open_stage(&staging_path, false, source)?;
         let id = match part_id(&file) {
             Ok(id) => id,
             Err(e) => {
@@ -1352,7 +1387,11 @@ impl SplitVolumeWriter {
                 .collect::<io::Result<_>>()?;
         }
         for target in to_backup {
-            if fs::symlink_metadata(target)?.permissions().readonly() {
+            if fs::symlink_metadata(target)
+                .map_err(crate::vault_lock::input_error)?
+                .permissions()
+                .readonly()
+            {
                 return Err(io::Error::new(
                     io::ErrorKind::PermissionDenied,
                     format!("Read-only part / Salt okunur parça: {}", target.display()),
@@ -1396,7 +1435,7 @@ impl SplitVolumeWriter {
         // Revalidate after taking the exclusive journal, before moving any part.
         let ready = (|| -> io::Result<()> {
             for ((orig, bak), id) in planned_backups.iter().zip(&self.originals) {
-                if current_id(orig)? != *id || bak.try_exists()? {
+                if (self.lock.is_none() && current_id(orig)? != *id) || bak.try_exists()? {
                     return Err(conflict());
                 }
             }
@@ -1404,6 +1443,9 @@ impl SplitVolumeWriter {
                 if path.try_exists()? {
                     return Err(conflict());
                 }
+            }
+            if let Some(lock) = self.lock.take() {
+                lock.release_and_check()?;
             }
             Ok(())
         })();
@@ -1869,7 +1911,7 @@ where
 {
     write_split_vault_replacing(
         base_target,
-        &[],
+        None,
         part_size_bytes,
         stealth,
         exclusion,
@@ -1881,7 +1923,7 @@ where
 /// after all new parts succeed.
 pub(crate) fn write_split_vault_replacing<F>(
     base_target: &Path,
-    obsolete_old_parts: &[PathBuf],
+    lock: Option<VaultLock>,
     part_size_bytes: u64,
     stealth: bool,
     exclusion: Option<Arc<OutputExclusion>>,
@@ -1891,16 +1933,20 @@ where
     F: FnOnce(&mut SplitVolumeWriter) -> Result<(), StorageError>,
 {
     let mut writer = SplitVolumeWriter::new(base_target, part_size_bytes, stealth, exclusion)?;
-    writer.originals = obsolete_old_parts
-        .iter()
-        .map(|p| current_id(p))
-        .collect::<io::Result<_>>()?;
+    let mut old_parts = Vec::new();
+    if let Some(lock) = lock {
+        for (i, stamp) in lock.stamps.iter().enumerate() {
+            old_parts.push(lock.permission_source(i).to_owned());
+            writer.originals.push(stamp.id);
+        }
+        writer.lock = Some(lock);
+    }
     if let Err(err) = write_fn(&mut writer) {
         writer.cleanup_staged();
         return Err(err);
     }
     writer.run_hex = publication_id(base_target);
-    writer.commit(obsolete_old_parts)
+    writer.commit(&old_parts)
 }
 
 /// Split an existing single `.vault` file into `<name>.001`, `<name>.002`, ... parts atomically.

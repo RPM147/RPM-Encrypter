@@ -26,10 +26,7 @@ use crate::packager::{
     visit_tar_entries, with_tar_builder, with_tar_reader, OutputExclusion,
 };
 use crate::pipe::bounded_pipe;
-use crate::split::{
-    path_conflicts_with_split_set, paths_refer_to_same_target, write_split_vault,
-    write_split_vault_replacing,
-};
+use crate::split::{path_conflicts_with_split_set, paths_refer_to_same_target, write_split_vault};
 use crate::{
     collect_manifest_with_filter, discover_split_parts, open_vault_reader, path_is_within_dir,
     validate_split_bounds, ArchiveSelector, FrozenPathFilter, PackedWipePlan, PathFilterConfig,
@@ -867,6 +864,16 @@ pub fn update_vault_v5_with_stealth_kdf(opts: VaultUpdateOptions<'_>) -> Result<
     if opts.cancel.load(Relaxed) {
         return Err(StorageError::Cancelled);
     }
+    let real;
+    let opts = if opts.output_path.is_none() {
+        real = crate::replacement_path(opts.vault_path)?;
+        VaultUpdateOptions {
+            vault_path: &real,
+            ..opts
+        }
+    } else {
+        opts
+    };
     let set = validate_update_paths(
         opts.vault_path,
         opts.output_path,
@@ -876,7 +883,21 @@ pub fn update_vault_v5_with_stealth_kdf(opts: VaultUpdateOptions<'_>) -> Result<
         opts.remove_selectors,
         opts.dest_prefix,
     )?;
-    let mut reader = open_vault_reader(opts.vault_path)?;
+    let lock = if opts.output_path.is_none() {
+        Some(crate::vault_lock::VaultLock::acquire(
+            opts.vault_path,
+            set.clone(),
+        )?)
+    } else {
+        None
+    };
+    let open = || -> Result<VaultReader> {
+        match &lock {
+            Some(lock) => Ok(lock.reader()?),
+            None => open_vault_reader(opts.vault_path),
+        }
+    };
+    let mut reader = open()?;
     let unlock = |reader: &mut VaultReader, auth| {
         rpm_core::unlock_seekable_with_options(
             reader,
@@ -948,10 +969,7 @@ pub fn update_vault_v5_with_stealth_kdf(opts: VaultUpdateOptions<'_>) -> Result<
                     "source vault has no recovery slot".into(),
                 ));
             }
-            let check = unlock(
-                &mut open_vault_reader(opts.vault_path)?,
-                Auth::RecoveryKey(key),
-            )?;
+            let check = unlock(&mut open()?, Auth::RecoveryKey(key))?;
             if check.vault_info().vault_id != info.vault_id {
                 return Err(CryptoError::AuthenticationFailed.into());
             }
@@ -1005,33 +1023,26 @@ pub fn update_vault_v5_with_stealth_kdf(opts: VaultUpdateOptions<'_>) -> Result<
         .or_else(|| set.as_ref().map(SplitVolumeSet::first_part))
         .unwrap_or(opts.vault_path)
         .to_owned();
-    let split_parts = match (opts.output_path, opts.split_part_size, set.as_ref()) {
-        (None, _, Some(set)) if set.part_count() > 1 => write_split_vault_replacing(
-            &set.base,
-            &set.part_paths(),
-            set.part_size_hint(),
-            false,
-            Some(exclusion.clone()),
-            |out| run(out),
-        )?,
-        (Some(path), Some(size), _) => write_split_vault(
-            path,
+    let split_parts = match (lock, opts.split_part_size) {
+        (Some(lock), _) => lock.replace(Some(exclusion.clone()), run)?,
+        (None, Some(size)) => write_split_vault(
+            &output_path,
             size,
             info.is_stealth,
             Some(exclusion.clone()),
             |out| run(out),
         )?,
-        (Some(path), _, _) if info.is_stealth || !opts.force_overwrite_output => {
-            crate::atomic::write_vault(path, info.is_stealth, Some(&exclusion), |out| run(out))?;
+        (None, _) if info.is_stealth || !opts.force_overwrite_output => {
+            crate::atomic::write_vault(&output_path, info.is_stealth, Some(&exclusion), |out| {
+                run(out)
+            })?;
             vec![]
         }
         _ => {
-            crate::atomic::atomic_replace_tracked(&output_path, &exclusion, |out| run(out))?;
-            if opts.output_path.is_none() && set.is_some() {
-                vec![output_path.clone()]
-            } else {
-                vec![]
-            }
+            crate::atomic::atomic_replace_tracked(&output_path, Some(&exclusion), None, |out| {
+                run(out)
+            })?;
+            vec![]
         }
     };
     if let Some(first) = split_parts.first() {

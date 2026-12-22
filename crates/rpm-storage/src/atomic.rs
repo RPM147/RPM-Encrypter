@@ -9,6 +9,7 @@ use rand::RngCore;
 
 use crate::error::StorageError;
 use crate::packager::{create_dir_all_tracked, OutputExclusion};
+use crate::vault_lock::VaultLock;
 #[cfg(windows)]
 use crate::wiper::long_fs_path;
 
@@ -325,13 +326,249 @@ pub(crate) fn rename_noreplace(src: &Path, dst: &Path) -> io::Result<()> {
     fs::rename(src, dst)
 }
 
+#[cfg(windows)]
+struct SourceDacl {
+    descriptor: windows_sys::Win32::Security::PSECURITY_DESCRIPTOR,
+    acl: *mut windows_sys::Win32::Security::ACL,
+    protected: bool,
+}
+
+#[cfg(windows)]
+impl Drop for SourceDacl {
+    fn drop(&mut self) {
+        // SAFETY: GetSecurityInfo allocates one descriptor containing the DACL.
+        unsafe { windows_sys::Win32::Foundation::LocalFree(self.descriptor) };
+    }
+}
+
+#[cfg(windows)]
+impl SourceDacl {
+    fn read(source: &Path) -> io::Result<Option<Self>> {
+        use std::os::windows::{fs::OpenOptionsExt, io::AsRawHandle};
+        use std::ptr::null_mut;
+        use windows_sys::Win32::{
+            Foundation::{ERROR_INVALID_FUNCTION, ERROR_NOT_SUPPORTED, ERROR_SUCCESS},
+            Security::{
+                Authorization::{GetSecurityInfo, SE_FILE_OBJECT},
+                GetSecurityDescriptorControl, DACL_SECURITY_INFORMATION, SE_DACL_PROTECTED,
+            },
+            Storage::FileSystem::{
+                GetVolumeInformationByHandleW, FILE_FLAG_OPEN_REPARSE_POINT, READ_CONTROL,
+            },
+            System::SystemServices::FILE_PERSISTENT_ACLS,
+        };
+        let original = OpenOptions::new()
+            .access_mode(READ_CONTROL)
+            .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT)
+            .open(long_fs_path(source))
+            .map_err(crate::vault_lock::input_error)?;
+        // Some shares cannot report volume flags. In that case query the DACL directly.
+        let mut flags = 0;
+        // SAFETY: only the flags output is requested and the file stays open.
+        let known = unsafe {
+            GetVolumeInformationByHandleW(
+                original.as_raw_handle(),
+                null_mut(),
+                0,
+                null_mut(),
+                null_mut(),
+                &mut flags,
+                null_mut(),
+                0,
+            )
+        };
+        if known != 0 && flags & FILE_PERSISTENT_ACLS == 0 {
+            return Ok(None);
+        }
+        let mut descriptor = null_mut();
+        let mut acl = null_mut();
+        // SAFETY: the handle stays open and both out-pointers are valid.
+        let status = unsafe {
+            GetSecurityInfo(
+                original.as_raw_handle(),
+                SE_FILE_OBJECT,
+                DACL_SECURITY_INFORMATION,
+                null_mut(),
+                null_mut(),
+                &mut acl,
+                null_mut(),
+                &mut descriptor,
+            )
+        };
+        match status {
+            ERROR_INVALID_FUNCTION | ERROR_NOT_SUPPORTED => return Ok(None),
+            ERROR_SUCCESS => {}
+            _ => return Err(io::Error::from_raw_os_error(status as i32)),
+        }
+        let mut dacl = Self {
+            descriptor,
+            acl,
+            protected: false,
+        };
+        let mut control = 0;
+        let mut revision = 0;
+        // SAFETY: dacl owns the descriptor until after this call.
+        if unsafe { GetSecurityDescriptorControl(descriptor, &mut control, &mut revision) } == 0 {
+            return Err(io::Error::last_os_error());
+        }
+        dacl.protected = control & SE_DACL_PROTECTED != 0;
+        // A sibling already inherits these ACEs, even on shares without WRITE_DAC.
+        if !dacl.protected && !dacl.has_explicit_ace()? {
+            return Ok(None);
+        }
+        Ok(Some(dacl))
+    }
+
+    fn has_explicit_ace(&self) -> io::Result<bool> {
+        use windows_sys::Win32::Security::{GetAce, ACE_HEADER, INHERITED_ACE};
+        if self.acl.is_null() {
+            return Ok(false);
+        }
+        // SAFETY: self owns this ACL. Each successful GetAce returns a pointer
+        // into it and all ACE types start with the same header.
+        unsafe {
+            for i in 0..u32::from((*self.acl).AceCount) {
+                let mut ace = std::ptr::null_mut();
+                if GetAce(self.acl, i, &mut ace) == 0 {
+                    return Err(io::Error::last_os_error());
+                }
+                if u32::from((*ace.cast::<ACE_HEADER>()).AceFlags) & INHERITED_ACE == 0 {
+                    return Ok(true);
+                }
+            }
+        }
+        Ok(false)
+    }
+
+    fn apply(&self, stage: &File) -> io::Result<()> {
+        use std::os::windows::io::AsRawHandle;
+        use std::ptr::null_mut;
+        use windows_sys::Win32::{
+            Foundation::ERROR_SUCCESS,
+            Security::{
+                Authorization::{SetSecurityInfo, SE_FILE_OBJECT},
+                DACL_SECURITY_INFORMATION, PROTECTED_DACL_SECURITY_INFORMATION,
+                UNPROTECTED_DACL_SECURITY_INFORMATION,
+            },
+        };
+        let flags = if self.protected {
+            PROTECTED_DACL_SECURITY_INFORMATION
+        } else {
+            UNPROTECTED_DACL_SECURITY_INFORMATION
+        };
+        // SAFETY: the stage and the descriptor backing self.acl outlive this call.
+        let status = unsafe {
+            SetSecurityInfo(
+                stage.as_raw_handle(),
+                SE_FILE_OBJECT,
+                DACL_SECURITY_INFORMATION | flags,
+                null_mut(),
+                null_mut(),
+                self.acl,
+                null_mut(),
+            )
+        };
+        if status == ERROR_SUCCESS {
+            Ok(())
+        } else {
+            Err(io::Error::from_raw_os_error(status as i32))
+        }
+    }
+}
+
+#[cfg(windows)]
+fn permission_error(err: io::Error) -> io::Error {
+    io::Error::new(
+        err.kind(),
+        format!("File permissions could not be preserved / Dosya izinleri korunamadı: {err}"),
+    )
+}
+
+#[cfg(unix)]
+pub(crate) fn copy_mode(source: &Path, stage: &File) -> io::Result<()> {
+    use std::os::unix::io::AsRawFd;
+    copy_mode_with(source, stage, |mode| {
+        // SAFETY: the stage owns this descriptor for the entire call.
+        if unsafe { libc::fchmod(stage.as_raw_fd(), mode) } != 0 {
+            return Err(io::Error::last_os_error());
+        }
+        Ok(())
+    })
+}
+
+#[cfg(unix)]
+fn copy_mode_with(
+    source: &Path,
+    stage: &File,
+    chmod: impl FnOnce(libc::mode_t) -> io::Result<()>,
+) -> io::Result<()> {
+    use std::os::unix::fs::MetadataExt;
+    let meta = fs::symlink_metadata(source).map_err(crate::vault_lock::input_error)?;
+    if !meta.is_file() {
+        return Err(crate::vault_lock::changed());
+    }
+    // Writes may clear set-ID bits. Restore the full mode after flushing.
+    let mode = meta.mode() & 0o7777;
+    if stage.metadata()?.mode() & 0o7777 == mode {
+        return Ok(());
+    }
+    match chmod((mode as u16).into()) {
+        Err(e) if matches!(e.raw_os_error(), Some(libc::ENOSYS | libc::EOPNOTSUPP)) => Ok(()),
+        result => result,
+    }
+}
+
+pub(crate) fn open_stage(path: &Path, private: bool, source: Option<&Path>) -> io::Result<File> {
+    #[cfg(windows)]
+    let dacl = match source {
+        Some(source) if !private => SourceDacl::read(source).map_err(permission_error)?,
+        _ => None,
+    };
+    let mut opts = OpenOptions::new();
+    opts.write(true).create_new(true);
+    #[cfg(unix)]
+    if private || source.is_some() {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.mode(0o600);
+    }
+    #[cfg(windows)]
+    if private || dacl.is_some() {
+        use std::os::windows::fs::OpenOptionsExt;
+        use windows_sys::Win32::Storage::FileSystem::{FILE_GENERIC_WRITE, WRITE_DAC};
+        opts.access_mode(FILE_GENERIC_WRITE | WRITE_DAC);
+    }
+    let mut cleanup = TempFileGuard { path: None };
+    #[cfg(windows)]
+    let file = if dacl.is_some() {
+        opts.open(path).map_err(permission_error)?
+    } else {
+        opts.open(path)?
+    };
+    #[cfg(not(windows))]
+    let file = opts.open(path)?;
+    cleanup.path = Some(path.to_owned());
+    #[cfg(unix)]
+    if private {
+        use std::os::unix::fs::PermissionsExt;
+        file.set_permissions(fs::Permissions::from_mode(0o600))?;
+    }
+    #[cfg(windows)]
+    if private {
+        restrict_handle_to_current_user(&file)?;
+    } else if let Some(dacl) = dacl {
+        dacl.apply(&file).map_err(permission_error)?;
+    }
+    cleanup.disarm();
+    Ok(file)
+}
+
 /// Write `target` via a sibling `.rpm_tmp_<hex>.part` file, flush + `sync_all`,
 /// close the handle, and atomically rename into place.
 pub fn atomic_write<F>(target: &Path, write_fn: F) -> Result<(), StorageError>
 where
     F: FnOnce(&mut BufWriter<File>) -> Result<(), StorageError>,
 {
-    atomic_write_impl(target, None, false, false, write_fn)
+    atomic_write_impl(target, None, false, false, None, write_fn)
 }
 
 /// Atomically write a sensitive file (e.g. recovery phrase or HTML recovery sheet).
@@ -342,7 +579,7 @@ pub fn atomic_write_private<F>(target: &Path, write_fn: F) -> Result<(), Storage
 where
     F: FnOnce(&mut BufWriter<File>) -> Result<(), StorageError>,
 {
-    atomic_write_impl(target, None, true, false, write_fn)
+    atomic_write_impl(target, None, true, false, None, write_fn)
 }
 
 /// Atomically create a sensitive file without overwriting an existing destination.
@@ -352,7 +589,7 @@ pub fn atomic_write_private_new<F>(target: &Path, write_fn: F) -> Result<(), Sto
 where
     F: FnOnce(&mut BufWriter<File>) -> Result<(), StorageError>,
 {
-    atomic_write_impl(target, None, true, true, write_fn)
+    atomic_write_impl(target, None, true, true, None, write_fn)
 }
 
 pub(crate) fn atomic_write_tracked<F>(
@@ -363,16 +600,17 @@ pub(crate) fn atomic_write_tracked<F>(
 where
     F: FnOnce(&mut BufWriter<File>) -> Result<(), StorageError>,
 {
-    atomic_write_impl(target, exclusion, false, true, write_fn)
+    atomic_write_impl(target, exclusion, false, true, None, write_fn)
 }
 
 /// Replace only an explicitly authorized destination, tracking staging during packing.
 pub(crate) fn atomic_replace_tracked(
     target: &Path,
-    exclusion: &OutputExclusion,
+    exclusion: Option<&OutputExclusion>,
+    lock: Option<VaultLock>,
     write_fn: impl FnOnce(&mut BufWriter<File>) -> Result<(), StorageError>,
 ) -> Result<(), StorageError> {
-    atomic_write_impl(target, Some(exclusion), false, false, write_fn)
+    atomic_write_impl(target, exclusion, false, false, lock, write_fn)
 }
 
 fn atomic_write_impl<F>(
@@ -380,6 +618,7 @@ fn atomic_write_impl<F>(
     exclusion: Option<&OutputExclusion>,
     private: bool,
     no_replace: bool,
+    lock: Option<VaultLock>,
     write_fn: F,
 ) -> Result<(), StorageError>
 where
@@ -410,45 +649,35 @@ where
         ex.register_path(&temp_path);
     }
 
-    // Declare guard BEFORE opening the file so on error or panic unwind, the file handle
-    // closes first and the guard then removes the temp file cleanly (required on Windows).
+    let source = if private || no_replace {
+        None
+    } else {
+        match fs::symlink_metadata(target) {
+            Ok(meta) => meta.is_file().then_some(target),
+            Err(e) if e.kind() == io::ErrorKind::NotFound => None,
+            Err(e) => return Err(e.into()),
+        }
+    };
+    let file = open_stage(&temp_path, private, source)?;
     let mut guard = TempFileGuard::new(temp_path.clone());
     {
-        let mut opts = OpenOptions::new();
-        opts.write(true).create_new(true);
-        #[cfg(unix)]
-        if private {
-            use std::os::unix::fs::OpenOptionsExt;
-            opts.mode(0o600);
-        }
-        #[cfg(windows)]
-        if private {
-            use std::os::windows::fs::OpenOptionsExt;
-            use windows_sys::Win32::Storage::FileSystem::{FILE_GENERIC_WRITE, WRITE_DAC};
-            opts.access_mode(FILE_GENERIC_WRITE | WRITE_DAC);
-        }
-        #[cfg(not(any(unix, windows)))]
-        let _ = private;
-        let file = opts.open(&temp_path)?;
-        #[cfg(unix)]
-        if private {
-            use std::os::unix::fs::PermissionsExt;
-            file.set_permissions(fs::Permissions::from_mode(0o600))?;
-        }
-        #[cfg(windows)]
-        if private {
-            restrict_handle_to_current_user(&file)?;
-        }
         let mut writer = BufWriter::with_capacity(256 * 1024, file);
         write_fn(&mut writer)?;
         writer.flush()?;
         let inner = writer.into_inner().map_err(|e| e.into_error())?;
+        #[cfg(unix)]
+        if let Some(source) = source {
+            copy_mode(source, &inner)?;
+        }
         inner.sync_all()?;
         drop(inner); // Must drop before rename on Windows.
     }
     if no_replace {
         rename_noreplace(&temp_path, target)?;
     } else {
+        if let Some(lock) = lock {
+            lock.release_and_check()?;
+        }
         fs::rename(&temp_path, target)?;
     }
     #[cfg(unix)]
@@ -495,6 +724,46 @@ pub(crate) fn write_vault(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(windows)]
+    #[test]
+    fn inherited_only_dacl_does_not_require_write_dac() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("inherited");
+        fs::write(&path, b"data").unwrap();
+        assert!(SourceDacl::read(&path).unwrap().is_none());
+        atomic_write_private(&path, |_| Ok(())).unwrap();
+        assert!(SourceDacl::read(&path).unwrap().is_some());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn mode_copy_skips_equal_modes_and_only_ignores_unsupported_chmod() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("original");
+        let source = File::create(&path).unwrap();
+        let stage = File::create(dir.path().join("stage")).unwrap();
+        for file in [&source, &stage] {
+            file.set_permissions(fs::Permissions::from_mode(0o600))
+                .unwrap();
+        }
+        copy_mode_with(&path, &stage, |_| panic!("unnecessary fchmod")).unwrap();
+        source
+            .set_permissions(fs::Permissions::from_mode(0o640))
+            .unwrap();
+        for code in [libc::ENOSYS, libc::EOPNOTSUPP, libc::EACCES] {
+            let result = copy_mode_with(&path, &stage, |mode| {
+                assert_eq!(mode, 0o640);
+                Err(io::Error::from_raw_os_error(code))
+            });
+            if code == libc::EACCES {
+                assert_eq!(result.unwrap_err().raw_os_error(), Some(code));
+            } else {
+                result.unwrap();
+            }
+        }
+    }
 
     #[test]
     fn atomic_write_private_new_refuses_existing_file_and_cleans_up_on_panic() {

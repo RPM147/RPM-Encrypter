@@ -1858,6 +1858,17 @@ where
                 let _ = writeln!(stderr, "Error: vault not found: {}", vault.display());
                 return 1;
             }
+            let vault = if output.is_none() {
+                match rpm_storage::replacement_path(&vault) {
+                    Ok(path) => path,
+                    Err(e) => {
+                        let _ = writeln!(stderr, "Repair failed: {e}");
+                        return 1;
+                    }
+                }
+            } else {
+                vault
+            };
             match repair_vault_v5_with_threads(
                 &vault,
                 output.as_deref(),
@@ -1900,6 +1911,13 @@ where
                 return 1;
             }
             // Validate split volume completeness before prompting for passwords.
+            let vault = match rpm_storage::replacement_path(&vault) {
+                Ok(path) => path,
+                Err(err) => {
+                    let _ = writeln!(stderr, "Error re-keying: {err}");
+                    return 1;
+                }
+            };
             if let Err(err) = discover_split_parts(&vault) {
                 let _ = writeln!(stderr, "Error re-keying: {err}");
                 return exit_code_for_storage_error(&err);

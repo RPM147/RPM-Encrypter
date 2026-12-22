@@ -160,7 +160,7 @@ pub fn ui(
     {
         let p = PathBuf::from(state.rekey.vault_path.trim());
         if !p.is_file() {
-            state.set_status(s.err_select_vault, true);
+            state.set_status(crate::i18n::missing_vault(&p, state.config.language), true);
             return;
         }
         if state.rekey.current_password.is_empty() || state.rekey.new_password.is_empty() {

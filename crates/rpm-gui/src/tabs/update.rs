@@ -308,7 +308,15 @@ pub(crate) fn prepare(state: &mut AppState) -> Result<Option<UpdateRetryRequest>
     let s = state.strings();
     let u = &mut state.update;
     let vault = PathBuf::from(u.vault_path.trim());
+    if !vault.is_file() {
+        return Err(crate::i18n::missing_vault(&vault, state.config.language));
+    }
     let output = (!u.output_path.trim().is_empty()).then(|| PathBuf::from(u.output_path.trim()));
+    let vault = if output.is_none() {
+        rpm_storage::replacement_path(&vault).map_err(|e| e.to_string())?
+    } else {
+        vault
+    };
     let removals = Zeroizing::new(
         u.remove_paths_text
             .lines()
@@ -555,5 +563,24 @@ pub(crate) fn recovery_modal(
         if let Some(request) = take_confirmed(state) {
             launch(ctx, state, tx, cancel, request);
         }
+    }
+}
+
+#[test]
+fn missing_vault_errors_show_the_selected_path_in_both_languages() {
+    use rpm_storage::config::AppLanguage;
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("missing.vault");
+    for (language, message) in [
+        (AppLanguage::En, "Vault file not found"),
+        (AppLanguage::Tr, "Kasa dosyası bulunamadı"),
+    ] {
+        let mut state = AppState::from_config(Default::default(), None);
+        state.config.language = language;
+        state.update.vault_path = path.to_string_lossy().into_owned();
+        let Err(err) = prepare(&mut state) else {
+            panic!("missing vault accepted")
+        };
+        assert_eq!(err, format!("{message}: {}", path.display()));
     }
 }

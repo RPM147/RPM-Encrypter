@@ -3195,9 +3195,8 @@ pub(crate) fn spawn_rekey_scoped_with_options(
             return;
         }
 
-        let primary_vault = match discover_split_parts(&vault) {
-            Ok(Some(set)) => set.first_part().to_path_buf(),
-            Ok(None) => vault,
+        let primary_vault = match primary_replacement_path(&vault) {
+            Ok(path) => path,
             Err(e) => {
                 send_scoped(
                     &tx,
@@ -3486,6 +3485,14 @@ pub(crate) fn spawn_preview_scoped_with_options(
     });
 }
 
+fn primary_replacement_path(path: &Path) -> Result<PathBuf, StorageError> {
+    let real = rpm_storage::replacement_path(path)?;
+    Ok(match discover_split_parts(&real)? {
+        Some(set) => set.first_part().to_path_buf(),
+        None => real,
+    })
+}
+
 pub fn spawn_repair(
     ctx: egui::Context,
     tx: mpsc::Sender<WorkerUpdate>,
@@ -3528,9 +3535,8 @@ pub(crate) fn spawn_repair_scoped(
             return;
         }
         let primary_path = if path.is_file() {
-            match discover_split_parts(&path) {
-                Ok(Some(set)) => set.first_part().to_path_buf(),
-                Ok(None) => path,
+            match primary_replacement_path(&path) {
+                Ok(primary) => primary,
                 Err(e) => {
                     send_scoped(
                         &tx,

@@ -1,7 +1,7 @@
 //! High-level zero-temp-plaintext workflows uniting `rpm-core` v5 and `rpm-storage`.
 
 use std::fs::{self, File};
-use std::io::{self, BufReader, Read, Write};
+use std::io::{self, Read, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
@@ -29,8 +29,7 @@ use crate::packager::{
 use crate::pipe::bounded_pipe;
 use crate::split::{
     discover_split_parts, open_vault_reader, path_conflicts_with_split_set, path_is_within_dir,
-    validate_split_bounds, vault_display_stem, write_split_vault, write_split_vault_replacing,
-    SplitVolumeReader,
+    validate_split_bounds, vault_display_stem, write_split_vault,
 };
 use crate::wiper::{long_fs_path, PackedWipePlan, SecureWiper};
 use crate::{error::StorageError, PathFilterConfig};
@@ -168,7 +167,8 @@ pub fn check_rekey_keyfile(vault: &Path, keyfile: &Path) -> Result<(), StorageEr
         Ok(crate::wiper::file_handle_info(&File::open(long_fs_path(path))?)?.identity)
     };
     let key = identity(keyfile)?;
-    let parts = discover_split_parts(vault)?
+    let real = crate::replacement_path(vault)?;
+    let parts = discover_split_parts(&real)?
         .map(|set| set.part_paths())
         .unwrap_or_else(|| vec![vault.to_owned()]);
     for path in parts {
@@ -1941,53 +1941,20 @@ pub fn rekey_vault_v5_with_policy<'a>(
         new_keyfile_hash: new_keyfile,
         new_kdf,
     };
-    if let Some(set) = discover_split_parts(vault_path)? {
-        if set.part_count() > 1 {
-            let old_parts = set.part_paths();
-            let part_size = set.part_size_hint();
-            let base = set.base.clone();
-            write_split_vault_replacing(&base, &old_parts, part_size, false, None, |out_writer| {
-                let mut src_reader = SplitVolumeReader::new(set.clone());
-                rekey_stream_with_policy(
-                    &mut src_reader,
-                    out_writer,
-                    &rekey_opts,
-                    allow_expensive_kdf,
-                    cancel,
-                )?;
-                drop(src_reader); // Crucial on Windows before promoting over existing part files.
-                Ok(())
-            })?;
-            return Ok(());
-        }
-        // Single-part `.vault.001` has no established split boundary; rewrite in place
-        // atomically so a larger KDF header never splits it into a spurious `.002`.
-        let single_part = set.first_part().to_path_buf();
-        return atomic_write(&single_part, |out_writer| {
-            let mut src_reader = BufReader::with_capacity(256 * 1024, File::open(&single_part)?);
-            rekey_stream_with_policy(
-                &mut src_reader,
-                out_writer,
-                &rekey_opts,
-                allow_expensive_kdf,
-                cancel,
-            )?;
-            drop(src_reader);
-            Ok(())
-        });
-    }
-    atomic_write(vault_path, |out_writer| {
-        let mut src_reader = BufReader::with_capacity(256 * 1024, File::open(vault_path)?);
+    let path = crate::replacement_path(vault_path)?;
+    let lock = crate::vault_lock::VaultLock::acquire(&path, discover_split_parts(&path)?)?;
+    let mut reader = lock.reader()?;
+    lock.replace(None, move |mut out| {
         rekey_stream_with_policy(
-            &mut src_reader,
-            out_writer,
+            &mut reader,
+            &mut out,
             &rekey_opts,
             allow_expensive_kdf,
             cancel,
         )?;
-        drop(src_reader); // Crucial on Windows before `atomic_write` renames over `vault_path`.
         Ok(())
-    })
+    })?;
+    Ok(())
 }
 
 /// Repair ciphertext into sibling staging file(s), promoting only after the entire envelope
@@ -2025,94 +1992,40 @@ pub fn repair_vault_v5_with_threads(
         }
     }
 
-    let split_set = discover_split_parts(vault_path)?;
     let mut report = None;
-
-    if let Some(out) = output_path {
-        if let Some(set) = split_set {
-            if path_conflicts_with_split_set(out, &set) {
-                return Err(StorageError::InvalidPath(
-                    "repair output path cannot overwrite or extend the input split volume set"
-                        .into(),
-                ));
-            }
-            atomic_write(out, |writer| {
-                let mut input = SplitVolumeReader::new(set.clone());
-                report = Some(rpm_core::repair_vault_stream_with_threads(
-                    &mut input,
-                    writer,
-                    Some(&cancel),
-                    threads,
-                )?);
-                drop(input);
-                Ok(())
-            })?;
-            return report.ok_or_else(|| {
-                StorageError::Io(io::Error::other("repair completed without report"))
-            });
-        }
-
-        atomic_write(out, |writer| {
-            let mut input = BufReader::with_capacity(256 * 1024, File::open(vault_path)?);
-            report = Some(rpm_core::repair_vault_stream_with_threads(
-                &mut input,
-                writer,
-                Some(&cancel),
-                threads,
-            )?);
-            drop(input);
-            Ok(())
-        })?;
-        return report
-            .ok_or_else(|| StorageError::Io(io::Error::other("repair completed without report")));
-    }
-
-    if let Some(set) = split_set {
-        if set.part_count() > 1 {
-            let old_parts = set.part_paths();
-            let part_size = set.part_size_hint();
-            let base = set.base.clone();
-            write_split_vault_replacing(&base, &old_parts, part_size, false, None, |writer| {
-                let mut input = SplitVolumeReader::new(set.clone());
-                report = Some(rpm_core::repair_vault_stream_with_threads(
-                    &mut input,
-                    writer,
-                    Some(&cancel),
-                    threads,
-                )?);
-                drop(input);
-                Ok(())
-            })?;
-            return report.ok_or_else(|| {
-                StorageError::Io(io::Error::other("split repair completed without report"))
-            });
-        }
-        let single_part = set.first_part().to_path_buf();
-        atomic_write(&single_part, |writer| {
-            let mut input = BufReader::with_capacity(256 * 1024, File::open(&single_part)?);
-            report = Some(rpm_core::repair_vault_stream_with_threads(
-                &mut input,
-                writer,
-                Some(&cancel),
-                threads,
-            )?);
-            drop(input);
-            Ok(())
-        })?;
-        return report
-            .ok_or_else(|| StorageError::Io(io::Error::other("repair completed without report")));
-    }
-
-    atomic_write(vault_path, |writer| {
-        let mut input = BufReader::with_capacity(256 * 1024, File::open(vault_path)?);
+    let mut repair = |mut input: crate::VaultReader, mut writer: &mut dyn Write| {
         report = Some(rpm_core::repair_vault_stream_with_threads(
             &mut input,
-            writer,
+            &mut writer,
             Some(&cancel),
             threads,
         )?);
-        drop(input);
         Ok(())
-    })?;
+    };
+    let split_conflict = || {
+        StorageError::InvalidPath(
+            "repair output path cannot overwrite or extend the input split volume set".into(),
+        )
+    };
+    if let Some(out) =
+        output_path.filter(|out| !crate::split::paths_refer_to_same_target(vault_path, out))
+    {
+        let reader = open_vault_reader(vault_path)?;
+        if let crate::VaultReader::Split(input) = &reader {
+            if path_conflicts_with_split_set(out, input.volume_set()) {
+                return Err(split_conflict());
+            }
+        }
+        atomic_write(out, |writer| repair(reader, writer))?;
+    } else {
+        let path = crate::replacement_path(vault_path)?;
+        let set = discover_split_parts(&path)?;
+        if output_path.is_some() && set.is_some() {
+            return Err(split_conflict());
+        }
+        let lock = crate::vault_lock::VaultLock::acquire(&path, set)?;
+        let reader = lock.reader()?;
+        lock.replace(None, |writer| repair(reader, writer))?;
+    }
     report.ok_or_else(|| StorageError::Io(io::Error::other("repair completed without report")))
 }

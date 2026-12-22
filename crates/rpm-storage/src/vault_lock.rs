@@ -1,0 +1,246 @@
+//! In-place writers lock the first input, then recheck every input after closing
+//! the lock handle. Some filesystems do not allow replacing an open file.
+use std::fs::{self, File};
+use std::io::{self, Write};
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::time::SystemTime;
+
+use crate::packager::OutputExclusion;
+use crate::split::{part_id, PartId, SplitVolumeSet, VaultReader};
+use crate::wiper::long_fs_path;
+use crate::StorageError;
+
+/// Resolve only a final symlink. Preserve relative paths and linked parent directories.
+pub fn replacement_path(path: &Path) -> Result<PathBuf, StorageError> {
+    let path_error = |err: io::Error| {
+        if err.kind() == io::ErrorKind::NotFound {
+            StorageError::InvalidPath(format!("vault file not found: {}", path.display()))
+        } else {
+            StorageError::Io(err)
+        }
+    };
+    let fs_path = long_fs_path(path);
+    if !fs::symlink_metadata(&fs_path)
+        .map_err(path_error)?
+        .file_type()
+        .is_symlink()
+    {
+        return Ok(path.to_owned());
+    }
+    let real = fs::canonicalize(fs_path).map_err(path_error)?;
+    #[cfg(windows)]
+    if let Some(s) = real.to_str().and_then(|s| s.strip_prefix(r"\\?\")) {
+        let short = if let Some(unc) = s.strip_prefix(r"UNC\") {
+            PathBuf::from(format!(r"\\{unc}"))
+        } else {
+            PathBuf::from(s)
+        };
+        if short.is_absolute() && fs::canonicalize(&short).is_ok_and(|p| p == real) {
+            return Ok(short);
+        }
+    }
+    Ok(real)
+}
+
+fn busy() -> io::Error {
+    io::Error::new(
+        io::ErrorKind::WouldBlock,
+        "vault is being modified by another operation / Kasa başka bir işlem tarafından değiştiriliyor",
+    )
+}
+
+pub(crate) fn changed() -> io::Error {
+    io::Error::new(
+        io::ErrorKind::AlreadyExists,
+        "vault changed during operation / İşlem sırasında kasa değişti",
+    )
+}
+
+pub(crate) fn input_error(err: io::Error) -> io::Error {
+    if err.kind() == io::ErrorKind::NotFound {
+        changed()
+    } else {
+        err
+    }
+}
+
+#[cfg(windows)]
+fn lock(file: &File) -> io::Result<()> {
+    use std::os::windows::io::AsRawHandle;
+    use windows_sys::Win32::{
+        Foundation::{ERROR_INVALID_FUNCTION, ERROR_LOCK_VIOLATION, ERROR_NOT_SUPPORTED},
+        Storage::FileSystem::{LockFileEx, LOCKFILE_EXCLUSIVE_LOCK, LOCKFILE_FAIL_IMMEDIATELY},
+        System::IO::OVERLAPPED,
+    };
+    // Lock one byte at 2^62, outside the data range. Closing the handle releases it.
+    // SAFETY: this synchronous handle and its zero-initialized offset live through the call.
+    let ok = unsafe {
+        let mut offset: OVERLAPPED = std::mem::zeroed();
+        offset.Anonymous.Anonymous.OffsetHigh = 1 << 30;
+        LockFileEx(
+            file.as_raw_handle(),
+            LOCKFILE_EXCLUSIVE_LOCK | LOCKFILE_FAIL_IMMEDIATELY,
+            0,
+            1,
+            0,
+            &mut offset,
+        )
+    };
+    if ok != 0 {
+        return Ok(());
+    }
+    let e = io::Error::last_os_error();
+    match e.raw_os_error().map(|c| c as u32) {
+        Some(ERROR_LOCK_VIOLATION) => Err(busy()),
+        Some(ERROR_INVALID_FUNCTION | ERROR_NOT_SUPPORTED) => Ok(()),
+        _ => Err(e),
+    }
+}
+
+#[cfg(unix)]
+fn lock(file: &File) -> io::Result<()> {
+    use std::os::fd::AsRawFd;
+    // SAFETY: the borrowed descriptor stays open for the call and owns the lock.
+    if unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) } == 0 {
+        return Ok(());
+    }
+    let e = io::Error::last_os_error();
+    if e.kind() == io::ErrorKind::WouldBlock {
+        return Err(busy());
+    }
+    if e.kind() == io::ErrorKind::Unsupported
+        || matches!(e.raw_os_error(), Some(libc::ENOSYS | libc::EOPNOTSUPP))
+    {
+        return Ok(());
+    }
+    Err(e)
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) struct Stamp {
+    pub(crate) id: PartId,
+    len: u64,
+    modified: SystemTime,
+}
+
+impl Stamp {
+    fn read(file: &File) -> io::Result<Self> {
+        let meta = file.metadata()?;
+        Ok(Self {
+            id: part_id(file)?,
+            len: meta.len(),
+            modified: meta.modified()?,
+        })
+    }
+
+    pub(crate) fn open(&self, path: &Path) -> io::Result<File> {
+        let file = open_input(path).map_err(input_error)?;
+        if Self::read(&file)? != *self {
+            return Err(changed());
+        }
+        Ok(file)
+    }
+}
+
+fn open_input(path: &Path) -> io::Result<File> {
+    let path = long_fs_path(path);
+    if !fs::symlink_metadata(&path)?.is_file() {
+        return Err(changed());
+    }
+    // File::open requests read access and shares read, write and delete on Windows.
+    File::open(path)
+}
+
+pub(crate) struct VaultLock {
+    handle: File,
+    first: PathBuf,
+    set: Option<SplitVolumeSet>,
+    pub(crate) stamps: Arc<[Stamp]>,
+}
+
+impl VaultLock {
+    pub(crate) fn acquire(path: &Path, set: Option<SplitVolumeSet>) -> io::Result<Self> {
+        let first = set
+            .as_ref()
+            .map_or(path, SplitVolumeSet::first_part)
+            .to_owned();
+        let handle = open_input(&first)?;
+        lock(&handle)?;
+        let initial = Stamp::read(&handle)?;
+        initial.open(&first)?;
+        let mut stamps = vec![initial];
+        if let Some(set) = &set {
+            for p in set.parts.iter().skip(1) {
+                stamps.push(Stamp::read(&open_input(&p.path)?)?);
+            }
+            if set.parts.iter().zip(&stamps).any(|(p, s)| p.len != s.len) {
+                return Err(changed());
+            }
+        }
+        Ok(Self {
+            handle,
+            first,
+            set,
+            stamps: stamps.into(),
+        })
+    }
+
+    pub(crate) fn reader(&self) -> io::Result<VaultReader> {
+        crate::split::checked_reader(&self.first, self.set.as_ref(), self.stamps.clone())
+    }
+
+    pub(crate) fn permission_source(&self, index: usize) -> &Path {
+        self.set
+            .as_ref()
+            .and_then(|s| s.parts.get(index))
+            .map_or(&self.first, |p| &p.path)
+    }
+
+    pub(crate) fn release_and_check(self) -> io::Result<()> {
+        if let Some(set) = &self.set {
+            if crate::discover_split_parts(&self.first)
+                .map_err(|_| changed())?
+                .as_ref()
+                != Some(set)
+            {
+                return Err(changed());
+            }
+        }
+        drop(self.handle);
+        if let Some(set) = self.set {
+            // Check the first part last, immediately before its rename.
+            for (p, stamp) in set.parts.iter().zip(self.stamps.iter()).rev() {
+                stamp.open(&p.path)?;
+            }
+        } else {
+            self.stamps[0].open(&self.first)?;
+        }
+        Ok(())
+    }
+
+    pub(crate) fn replace(
+        self,
+        exclusion: Option<Arc<OutputExclusion>>,
+        write: impl FnOnce(&mut dyn Write) -> Result<(), StorageError>,
+    ) -> Result<Vec<PathBuf>, StorageError> {
+        if let Some(set) = self.set.as_ref().filter(|s| s.part_count() > 1) {
+            let base = set.base.clone();
+            let size = set.part_size_hint();
+            return crate::split::write_split_vault_replacing(
+                &base,
+                Some(self),
+                size,
+                false,
+                exclusion,
+                |out| write(out),
+            );
+        }
+        let path = self.first.clone();
+        let split = self.set.is_some();
+        crate::atomic::atomic_replace_tracked(&path, exclusion.as_deref(), Some(self), |out| {
+            write(out)
+        })?;
+        Ok(if split { vec![path] } else { vec![] })
+    }
+}

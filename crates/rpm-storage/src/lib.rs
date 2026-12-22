@@ -39,6 +39,8 @@ pub use report_export::{
 };
 pub mod shell_integration;
 pub mod split;
+mod vault_lock;
+pub use vault_lock::replacement_path;
 pub mod wiper;
 pub mod workflow;
 

@@ -1363,6 +1363,16 @@ pub fn strings(lang: AppLanguage) -> &'static Strings {
     }
 }
 
+pub(crate) fn missing_vault(path: &std::path::Path, lang: AppLanguage) -> String {
+    if path.as_os_str().is_empty() || path.is_dir() {
+        return strings(lang).err_select_vault.into();
+    }
+    match lang {
+        AppLanguage::Tr => format!("Kasa dosyası bulunamadı: {}", path.display()),
+        AppLanguage::En => format!("Vault file not found: {}", path.display()),
+    }
+}
+
 pub fn audit_badge(status: rpm_storage::AuditStatus, lang: AppLanguage) -> &'static str {
     use rpm_storage::AuditStatus::*;
     let (tr, en) = match status {

@@ -68,6 +68,81 @@ fn read(v: &Path, password: &[u8], path: &str) -> Vec<u8> {
 }
 
 #[test]
+fn missing_vault_errors_include_the_input_name_before_credentials() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("none.vault");
+    for command in ["rekey", "repair"] {
+        let mut err = vec![];
+        let code = rpm_cli::run_cli_args(
+            ["cli", command, path.to_str().unwrap()],
+            &mut Cursor::new(""),
+            &mut std::io::sink(),
+            &mut err,
+            Some(KdfParams::fast_test()),
+        );
+        assert_eq!(code, 1);
+        assert!(String::from_utf8(err)
+            .unwrap()
+            .contains(path.to_str().unwrap()));
+    }
+    let (_, err) = run(&path, &["--remove", "a"], "unread", 1);
+    assert_eq!(
+        err.trim(),
+        format!(
+            "Error: invalid path or archive entry: vault file not found: {}",
+            path.display()
+        )
+    );
+}
+
+#[test]
+fn update_and_rekey_discover_the_target_of_a_numbered_symlink() {
+    let dir = tempfile::tempdir().unwrap();
+    let vault = dir.path().join("real.vault");
+    create(&vault, false);
+    let link = dir.path().join("alias.vault.002");
+    #[cfg(windows)]
+    let made = std::os::windows::fs::symlink_file(&vault, &link);
+    #[cfg(unix)]
+    let made = std::os::unix::fs::symlink(&vault, &link);
+    if let Err(err) = made {
+        if err.kind() == std::io::ErrorKind::PermissionDenied || err.raw_os_error() == Some(1314) {
+            return;
+        }
+        panic!("{err}");
+    }
+    let mut out = vec![];
+    let status = rpm_cli::run_cli_args(
+        [
+            "cli",
+            "update",
+            link.to_str().unwrap(),
+            "--remove",
+            "old.log",
+            "--json",
+            "--password-stdin",
+        ],
+        &mut Cursor::new("pw\n"),
+        &mut out,
+        &mut std::io::sink(),
+        Some(KdfParams::fast_test()),
+    );
+    assert_eq!(status, 0);
+    let json: serde_json::Value = serde_json::from_slice(&out).unwrap();
+    assert_eq!(json["output_path"], vault.to_str().unwrap());
+    let status = rpm_cli::run_cli_args(
+        ["cli", "rekey", link.to_str().unwrap(), "--password-stdin"],
+        &mut Cursor::new("pw\nNewKeyPass!123\n"),
+        &mut std::io::sink(),
+        &mut std::io::sink(),
+        Some(KdfParams::fast_test()),
+    );
+    assert_eq!(status, 0);
+    assert!(link.is_symlink());
+    assert_eq!(read(&vault, b"NewKeyPass!123", "a"), b"before");
+}
+
+#[test]
 fn add_replace_remove_filter_keep_and_wipe_json() {
     let d = tempfile::tempdir().unwrap();
     let root = d.path();

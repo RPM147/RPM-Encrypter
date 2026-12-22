@@ -80,52 +80,49 @@ pub(crate) fn create_private_stage(path: &Path) -> io::Result<()> {
     fs::create_dir(path)
 }
 
-/// Restrict an open Windows file handle's DACL to the current user only (`D:P(A;;FA;;;<SID>)`),
-/// preventing other local accounts from reading sensitive recovery outputs (Windows analog of
-/// Unix `0o600`). Gracefully ignores non-ACL filesystems (e.g. FAT32/exFAT).
+/// Create a new file that only the current user can open (`D:P(A;;FA;;;<SID>)`), the Windows
+/// analog of Unix `0o600`. The descriptor is part of the creation, so no other account can
+/// open the file first. Filesystems without ACLs (e.g. FAT32/exFAT) ignore it.
 #[cfg(windows)]
-fn restrict_handle_to_current_user(file: &File) -> io::Result<()> {
-    use std::os::windows::io::AsRawHandle;
-    use std::ptr;
-    use windows_sys::Win32::Foundation::{
-        ERROR_INVALID_FUNCTION, ERROR_NOT_SUPPORTED, ERROR_SUCCESS, HANDLE,
+fn create_private_file(path: &Path) -> io::Result<File> {
+    use std::os::windows::{ffi::OsStrExt, io::FromRawHandle};
+    use windows_sys::Win32::{
+        Foundation::INVALID_HANDLE_VALUE,
+        Security::SECURITY_ATTRIBUTES,
+        Storage::FileSystem::{CreateFileW, CREATE_NEW, FILE_ATTRIBUTE_NORMAL, FILE_GENERIC_WRITE},
     };
-    use windows_sys::Win32::Security::Authorization::{SetSecurityInfo, SE_FILE_OBJECT};
-    use windows_sys::Win32::Security::{
-        GetSecurityDescriptorDacl, ACL, DACL_SECURITY_INFORMATION,
-        PROTECTED_DACL_SECURITY_INFORMATION,
-    };
-    with_user_descriptor("", |sd| {
-        let mut dacl_present = 0i32;
-        let mut dacl: *mut ACL = ptr::null_mut();
-        let mut dacl_defaulted = 0i32;
-        let ok = unsafe {
-            GetSecurityDescriptorDacl(sd, &mut dacl_present, &mut dacl, &mut dacl_defaulted)
+    let mut wide: Vec<u16> = long_fs_path(path).as_os_str().encode_wide().collect();
+    if wide.contains(&0) {
+        return Err(io::ErrorKind::InvalidInput.into());
+    }
+    wide.push(0);
+    let mut file = None;
+    with_user_descriptor("", |descriptor| {
+        let attrs = SECURITY_ATTRIBUTES {
+            nLength: std::mem::size_of::<SECURITY_ATTRIBUTES>() as u32,
+            lpSecurityDescriptor: descriptor,
+            bInheritHandle: 0,
         };
-        if ok == 0 || dacl_present == 0 || dacl.is_null() {
-            return Err(io::Error::last_os_error());
+        // SAFETY: the NUL-terminated path and the descriptor outlive this call. A valid
+        // handle is owned by exactly one File.
+        unsafe {
+            let handle = CreateFileW(
+                wide.as_ptr(),
+                FILE_GENERIC_WRITE,
+                0,
+                &attrs,
+                CREATE_NEW,
+                FILE_ATTRIBUTE_NORMAL,
+                std::ptr::null_mut(),
+            );
+            if handle == INVALID_HANDLE_VALUE {
+                return Err(io::Error::last_os_error());
+            }
+            file = Some(File::from_raw_handle(handle));
         }
-
-        let status = unsafe {
-            SetSecurityInfo(
-                file.as_raw_handle() as HANDLE,
-                SE_FILE_OBJECT,
-                DACL_SECURITY_INFORMATION | PROTECTED_DACL_SECURITY_INFORMATION,
-                ptr::null_mut(),
-                ptr::null_mut(),
-                dacl,
-                ptr::null_mut(),
-            )
-        };
-        if status == ERROR_SUCCESS
-            || status == ERROR_INVALID_FUNCTION
-            || status == ERROR_NOT_SUPPORTED
-        {
-            Ok(())
-        } else {
-            Err(io::Error::from_raw_os_error(status as i32))
-        }
-    })
+        Ok(())
+    })?;
+    file.ok_or_else(|| io::Error::other("private file was not created"))
 }
 
 #[cfg(windows)]
@@ -524,6 +521,10 @@ pub(crate) fn open_stage(path: &Path, private: bool, source: Option<&Path>) -> i
         Some(source) if !private => SourceDacl::read(source).map_err(permission_error)?,
         _ => None,
     };
+    #[cfg(windows)]
+    if private {
+        return create_private_file(path);
+    }
     let mut opts = OpenOptions::new();
     opts.write(true).create_new(true);
     #[cfg(unix)]
@@ -532,7 +533,7 @@ pub(crate) fn open_stage(path: &Path, private: bool, source: Option<&Path>) -> i
         opts.mode(0o600);
     }
     #[cfg(windows)]
-    if private || dacl.is_some() {
+    if dacl.is_some() {
         use std::os::windows::fs::OpenOptionsExt;
         use windows_sys::Win32::Storage::FileSystem::{FILE_GENERIC_WRITE, WRITE_DAC};
         opts.access_mode(FILE_GENERIC_WRITE | WRITE_DAC);
@@ -553,9 +554,7 @@ pub(crate) fn open_stage(path: &Path, private: bool, source: Option<&Path>) -> i
         file.set_permissions(fs::Permissions::from_mode(0o600))?;
     }
     #[cfg(windows)]
-    if private {
-        restrict_handle_to_current_user(&file)?;
-    } else if let Some(dacl) = dacl {
+    if let Some(dacl) = dacl {
         dacl.apply(&file).map_err(permission_error)?;
     }
     cleanup.disarm();
@@ -856,6 +855,20 @@ mod tests {
         assert_private_acl(&nested);
         assert_private_acl(&file);
     }
+    #[cfg(windows)]
+    #[test]
+    fn private_file_is_restricted_before_the_first_byte() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("new.txt");
+        let file = create_private_file(&path).unwrap();
+        assert_private_acl(&path);
+        // The open handle is exclusive as well.
+        assert!(File::open(&path).is_err());
+        drop(file);
+        let err = create_private_file(&path).unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::AlreadyExists);
+    }
+
     #[cfg(windows)]
     fn assert_private_acl(target: &std::path::Path) {
         use std::os::windows::ffi::OsStrExt;

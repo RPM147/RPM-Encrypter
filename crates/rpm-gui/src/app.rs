@@ -612,9 +612,15 @@ impl RpmApp {
         if let Some(deadline) = self.state.clipboard_deadline {
             if now >= deadline {
                 let outcome = self.state.clear_clipboard_if_matches();
+                let s = self.state.strings();
                 if outcome == ClearClipboardOutcome::Cleared {
-                    let msg = self.state.strings().status_clipboard_cleared;
-                    self.state.set_status(msg, false);
+                    self.state.set_status(s.status_clipboard_cleared, false);
+                } else if outcome == ClearClipboardOutcome::Unavailable {
+                    if let Some(retry) = self.state.clipboard_deadline {
+                        ctx.request_repaint_after(retry.saturating_duration_since(now));
+                    } else {
+                        self.state.set_status(s.status_clipboard_failed, true);
+                    }
                 }
             } else {
                 let remaining = deadline.saturating_duration_since(now);
@@ -2262,6 +2268,34 @@ mod preview_tests {
             drop(worker_token);
             assert_eq!(frame(&mut app, false), [egui::ViewportCommand::Close]);
         }
+    }
+
+    #[test]
+    fn clearing_the_session_hides_every_password_field_again() {
+        let mut app = isolated_app();
+        let s = &mut app.state;
+        s.encrypt.show_password = true;
+        s.encrypt.show_hidden_password = true;
+        s.decrypt.show_password = true;
+        s.inspect.show_password = true;
+        s.rekey.show_password = true;
+        s.diff.show_password_a = true;
+        s.diff.show_password_b = true;
+        s.update.show_password = true;
+        s.update.show_new_password = true;
+        s.clear_sensitive_session(crate::state::SessionClearReason::ManualPanic);
+        assert!(![
+            s.encrypt.show_password,
+            s.encrypt.show_hidden_password,
+            s.decrypt.show_password,
+            s.inspect.show_password,
+            s.rekey.show_password,
+            s.diff.show_password_a,
+            s.diff.show_password_b,
+            s.update.show_password,
+            s.update.show_new_password,
+        ]
+        .contains(&true));
     }
 
     #[test]

@@ -1817,7 +1817,8 @@ fn preflight_scan_rs_wire_size_and_fit_estimation() {
 #[test]
 fn reveal_command_spec_and_queue_operations_work_safely() {
     let dir = tempfile::tempdir().unwrap();
-    let file = dir.path().join("archive.vault");
+    // Explorer would treat an unquoted comma as the end of the path.
+    let file = dir.path().join("a,b c.vault");
     fs::write(&file, b"vault").unwrap();
 
     assert!(reveal_command_spec(PathBuf::new().as_path()).is_none());
@@ -1826,15 +1827,10 @@ fn reveal_command_spec_and_queue_operations_work_safely() {
     let (prog_file, args_file) = reveal_command_spec(&file).unwrap();
     if cfg!(target_os = "windows") {
         assert_eq!(prog_dir, "explorer.exe");
-        assert_eq!(args_dir, vec![dir.path().as_os_str()]);
+        let quoted = |path: &std::path::Path| format!("\"{}\"", path.display());
+        assert_eq!(args_dir, [quoted(dir.path()).as_str()]);
         assert_eq!(prog_file, "explorer.exe");
-        assert_eq!(
-            args_file,
-            vec![
-                std::ffi::OsString::from("/select,"),
-                file.as_os_str().to_os_string()
-            ]
-        );
+        assert_eq!(args_file, [format!("/select,{}", quoted(&file)).as_str()]);
     } else if cfg!(target_os = "macos") {
         assert_eq!(prog_dir, "open");
         assert_eq!(prog_file, "open");

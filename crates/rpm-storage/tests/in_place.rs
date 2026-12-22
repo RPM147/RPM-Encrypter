@@ -354,7 +354,9 @@ fn access(path: &Path) -> String {
         let s = String::from_utf16(std::slice::from_raw_parts(text, len)).unwrap();
         LocalFree(text.cast());
         LocalFree(sd);
-        s
+        // Windows adds this bookkeeping flag when a DACL is copied. It grants nothing, and a
+        // protected DACL inherits nothing.
+        s.replacen("D:PAI", "D:P", 1)
     }
 }
 
@@ -470,7 +472,9 @@ fn in_place_preserves_access_on_rekey_repair_and_growing_update() {
             for (i, path) in outputs.iter().enumerate() {
                 assert!(
                     &access(path) == before.get(i).unwrap_or(&before[0]),
-                    "{op}, part {i}"
+                    "{op}, part {i}: {:?} {:?}",
+                    access(path),
+                    before.get(i).unwrap_or(&before[0])
                 );
             }
         }

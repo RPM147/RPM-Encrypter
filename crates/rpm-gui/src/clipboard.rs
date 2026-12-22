@@ -15,7 +15,7 @@ pub enum ClearClipboardOutcome {
     Cleared,
     /// Clipboard content changed (or was already empty/non-text); left untouched.
     ChangedByUser,
-    /// OS clipboard backend could not be opened (e.g. headless CI session).
+    /// The clipboard could not be opened or cleared. It may still hold the secret.
     Unavailable,
 }
 
@@ -74,10 +74,11 @@ pub fn clear_os_clipboard_if_matches(expected_hash: &[u8; 32]) -> ClearClipboard
         Ok(current) => {
             let current = Zeroizing::new(current);
             if should_clear_clipboard(Some(current.as_str()), expected_hash) {
-                if clipboard.clear().is_err() {
-                    let _ = clipboard.set_text(String::new());
+                if clipboard.clear().is_ok() || clipboard.set_text(String::new()).is_ok() {
+                    ClearClipboardOutcome::Cleared
+                } else {
+                    ClearClipboardOutcome::Unavailable
                 }
-                ClearClipboardOutcome::Cleared
             } else {
                 ClearClipboardOutcome::ChangedByUser
             }

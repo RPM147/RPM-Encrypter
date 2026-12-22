@@ -147,6 +147,18 @@ impl QueuedJobKind {
         }
     }
 
+    fn source_trees(&self) -> Vec<&PathBuf> {
+        match self {
+            Self::Encrypt { sources, .. } => sources.iter().collect(),
+            Self::EncryptHidden {
+                decoy_sources,
+                hidden_sources,
+                ..
+            } => decoy_sources.iter().chain(hidden_sources).collect(),
+            _ => Vec::new(),
+        }
+    }
+
     fn dependent_paths(&self) -> Vec<PathBuf> {
         let mut out = Vec::new();
         match self {
@@ -220,6 +232,8 @@ impl QueuedJobKind {
 
 /// Reject batch queue configurations where any job's `secure_wipe` source tree overlaps
 /// or contains another queued/active job's sources, keyfiles, vault inputs, or output directory.
+/// Wiping a folder inside another job's source tree is a conflict too. An output directory that
+/// merely contains the wiped folder is normal.
 pub fn check_cross_job_wipe_conflicts(jobs: &[&QueuedJobKind]) -> Result<(), (PathBuf, PathBuf)> {
     for (i, job_a) in jobs.iter().enumerate() {
         let wipe_roots = job_a.wipe_roots();
@@ -235,6 +249,11 @@ pub fn check_cross_job_wipe_conflicts(jobs: &[&QueuedJobKind]) -> Result<(), (Pa
                 for dep in &dep_paths {
                     if path_is_within_dir(dep, wipe_root) {
                         return Err((wipe_root.to_path_buf(), dep.clone()));
+                    }
+                }
+                for source in job_b.source_trees() {
+                    if path_is_within_dir(wipe_root, source) {
+                        return Err((wipe_root.to_path_buf(), source.clone()));
                     }
                 }
             }
@@ -402,5 +421,53 @@ pub fn format_job_label(kind: &QueuedJobKind, lang: AppLanguage) -> String {
         (QueuedJobKind::IntegrityCheck { path }, AppLanguage::En) => {
             format!("Verify: {}", short_name(path))
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn encrypt(source: &Path, output: &Path, wipe: bool) -> QueuedJobKind {
+        QueuedJobKind::Encrypt {
+            filter: Default::default(),
+            sources: vec![source.to_owned()],
+            password: Default::default(),
+            recovery_entropy: rpm_core::generate_recovery_entropy(),
+            keyfile: None,
+            keyfile_hash: None,
+            output_dir: Some(output.to_owned()),
+            compress: false,
+            container_size_bytes: None,
+            split_part_bytes: None,
+            stealth: false,
+            reed_solomon: false,
+            secure_wipe: wipe,
+            wipe_passes: 1,
+            kdf: rpm_core::KdfParams::fast_test(),
+        }
+    }
+
+    #[test]
+    fn wiping_inside_another_source_tree_conflicts_but_a_parent_output_folder_does_not() {
+        let dir = tempfile::tempdir().unwrap();
+        let docs = dir.path().join("Docs");
+        let private = docs.join("Private");
+        let other = dir.path().join("Other");
+        std::fs::create_dir_all(&private).unwrap();
+        std::fs::create_dir(&other).unwrap();
+        let wipe = encrypt(&private, &other, true);
+        let parent = encrypt(&docs, &other, false);
+        for jobs in [[&wipe, &parent], [&parent, &wipe]] {
+            assert_eq!(
+                check_cross_job_wipe_conflicts(&jobs),
+                Err((private.clone(), docs.clone()))
+            );
+        }
+        let unrelated = encrypt(&other, &docs, false);
+        assert_eq!(check_cross_job_wipe_conflicts(&[&wipe, &unrelated]), Ok(()));
+        // The same trees are fine when nothing is wiped.
+        let keep = encrypt(&private, &other, false);
+        assert_eq!(check_cross_job_wipe_conflicts(&[&keep, &parent]), Ok(()));
     }
 }

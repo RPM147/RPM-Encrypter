@@ -1565,6 +1565,8 @@ pub struct AppState {
     pub show_shell_install_modal: bool,
     pub expensive_kdf_prompt: Option<ExpensiveKdfPrompt>,
     pub clipboard_deadline: Option<Instant>,
+    /// Attempts left when another program keeps the clipboard locked.
+    pub(crate) clipboard_retries: u8,
     pub clipboard_secret_hash: Option<Zeroizing<[u8; 32]>>,
     pub last_activity: Instant,
     pub last_action: Option<LastCompletedAction>,
@@ -1659,6 +1661,7 @@ impl AppState {
             show_shell_install_modal: false,
             expensive_kdf_prompt: None,
             clipboard_deadline: None,
+            clipboard_retries: 0,
             clipboard_secret_hash: None,
             last_activity: Instant::now(),
             last_action: None,
@@ -1923,17 +1926,33 @@ impl AppState {
         }
         self.clipboard_secret_hash = Some(digest);
         self.clipboard_deadline = Some(Instant::now() + Duration::from_secs(30));
+        self.clipboard_retries = 5;
         self.set_status(status_msg, false);
     }
 
     /// Clear the OS clipboard ONLY if its current contents still match the copied secret's
-    /// SHA-256 digest, then disarm the auto-clear timer.
+    /// SHA-256 digest, then disarm the auto-clear timer. A locked clipboard is tried again
+    /// shortly, a limited number of times.
     pub fn clear_clipboard_if_matches(&mut self) -> ClearClipboardOutcome {
         self.clipboard_deadline = None;
         let Some(expected_hash) = self.clipboard_secret_hash.take() else {
             return ClearClipboardOutcome::ChangedByUser;
         };
-        clear_os_clipboard_if_matches(&expected_hash)
+        let outcome = clear_os_clipboard_if_matches(&expected_hash);
+        self.after_clipboard_clear(outcome, expected_hash);
+        outcome
+    }
+
+    fn after_clipboard_clear(
+        &mut self,
+        outcome: ClearClipboardOutcome,
+        expected_hash: Zeroizing<[u8; 32]>,
+    ) {
+        if outcome == ClearClipboardOutcome::Unavailable && self.clipboard_retries > 0 {
+            self.clipboard_retries -= 1;
+            self.clipboard_secret_hash = Some(expected_hash);
+            self.clipboard_deadline = Some(Instant::now() + Duration::from_secs(2));
+        }
     }
 
     pub fn persist_config_best_effort(&self) {
@@ -1994,6 +2013,8 @@ impl AppState {
     }
 
     pub fn clear_encrypt_secrets(&mut self) {
+        self.encrypt.show_password = false;
+        self.encrypt.show_hidden_password = false;
         scrub_secret_string(&mut self.encrypt.password);
         scrub_secret_string(&mut self.encrypt.confirm_password);
         scrub_secret_string(&mut self.encrypt.hidden_password);
@@ -2005,11 +2026,14 @@ impl AppState {
     }
 
     pub fn clear_decrypt_secrets(&mut self) {
+        self.decrypt.show_password = false;
         scrub_secret_string(&mut self.decrypt.password);
         scrub_recovery_string(&mut self.decrypt.recovery_phrase);
     }
 
     pub fn clear_diff_secrets(&mut self) {
+        self.diff.show_password_a = false;
+        self.diff.show_password_b = false;
         scrub_secret_string(&mut self.diff.password_a);
         scrub_recovery_string(&mut self.diff.recovery_phrase_a);
         scrub_secret_string(&mut self.diff.password_b);
@@ -2017,6 +2041,7 @@ impl AppState {
     }
 
     pub fn clear_rekey_secrets(&mut self) {
+        self.rekey.show_password = false;
         scrub_secret_string(&mut self.rekey.current_password);
         scrub_secret_string(&mut self.rekey.new_password);
         scrub_secret_string(&mut self.rekey.confirm_password);
@@ -2025,6 +2050,7 @@ impl AppState {
     }
 
     pub fn clear_inspect_secrets(&mut self) {
+        self.inspect.show_password = false;
         scrub_secret_string(&mut self.inspect.password);
         scrub_recovery_string(&mut self.inspect.recovery_phrase);
     }
@@ -2817,4 +2843,27 @@ fn exclusion_profile_round_trip_and_preflight_invalidation() {
     st.encrypt.respect_rpmignore = true;
     st.trigger_preflight_scan_if_needed(&ctx, &tx);
     assert_eq!(st.encrypt.preflight_scan_gen, gen + 1);
+}
+
+#[test]
+fn a_locked_clipboard_is_retried_a_limited_number_of_times() {
+    let mut st = AppState::from_config(AppConfig::default(), None);
+    st.clipboard_retries = 2;
+    for left in [1, 0] {
+        st.after_clipboard_clear(
+            ClearClipboardOutcome::Unavailable,
+            Zeroizing::new([0xAA; 32]),
+        );
+        assert_eq!(st.clipboard_retries, left);
+        assert_eq!(*st.clipboard_secret_hash.take().unwrap(), [0xAA; 32]);
+        assert!(st.clipboard_deadline.take().is_some());
+    }
+    for outcome in [
+        ClearClipboardOutcome::Unavailable,
+        ClearClipboardOutcome::Cleared,
+        ClearClipboardOutcome::ChangedByUser,
+    ] {
+        st.after_clipboard_clear(outcome, Zeroizing::new([0xAA; 32]));
+        assert!(st.clipboard_secret_hash.is_none() && st.clipboard_deadline.is_none());
+    }
 }

@@ -504,6 +504,26 @@ pub fn validate_header(header: &VaultHeader) -> Result<(), CryptoError> {
     Ok(())
 }
 
+/// Find key slots that can never be unwrapped, without any credentials.
+/// This is not part of [`validate_header`]: one damaged slot must not stop the other from
+/// opening the vault.
+pub(crate) fn check_key_slots(header: &VaultHeader) -> Result<(), CryptoError> {
+    const WRAPPED: usize = AES_KEY_SIZE + AES_TAG_SIZE;
+    decode_fixed::<SALT_SIZE>(&header.kdf.salt, "kdf.salt")?;
+    decode_fixed::<AES_NONCE_SIZE>(&header.password_slot.nonce, "password_slot.nonce")?;
+    decode_fixed::<WRAPPED>(
+        &header.password_slot.wrapped_dek,
+        "password_slot.wrapped_dek",
+    )?;
+    if let Some(slot) = &header.recovery_slot {
+        decode_fixed::<SALT_SIZE>(&slot.salt, "recovery_slot.salt")?;
+        decode_fixed::<AES_NONCE_SIZE>(&slot.nonce, "recovery_slot.nonce")?;
+        decode_fixed::<WRAPPED>(&slot.wrapped_dek, "recovery_slot.wrapped_dek")?;
+    }
+    decode_fixed::<AES_NONCE_SIZE>(&header.meta_nonce, "meta_nonce")?;
+    Ok(())
+}
+
 pub fn random_dek() -> SecretKey {
     let mut raw = Zeroizing::new([0u8; AES_KEY_SIZE]);
     OsRng.fill_bytes(raw.as_mut());

@@ -1147,6 +1147,16 @@ pub(crate) fn scan_structure(
     }
     match read_header_and_meta(reader) {
         Ok((hdr, _, hdr_len)) => {
+            if let Err(err) = crate::header::check_key_slots(&hdr) {
+                return (
+                    false,
+                    hdr.version,
+                    format!("Damaged unlock data: {err}"),
+                    hdr.has_keyfile(),
+                    hdr.has_recovery(),
+                    0,
+                );
+            }
             match scan_chunk_frames(reader, hdr.chunk_size, hdr_len, hdr.container_size, cancel) {
                 Ok(chunks) => {
                     let container_note = match hdr.container_size {

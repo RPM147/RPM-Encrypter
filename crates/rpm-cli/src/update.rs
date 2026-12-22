@@ -255,18 +255,8 @@ impl UpdateArgs {
             opts.stealth_kdf = kdf;
             rpm_storage::update_vault_v5_with_stealth_kdf(opts)
         };
-        reporter.finish(stderr);
-        let result = result?;
-        if result.skipped_entries > 0 {
-            let _ = writeln!(
-                stderr,
-                "Warning: {} added entries skipped (links, special or inaccessible files).",
-                result.skipped_entries
-            );
-        }
-        if let Some(hook) = pre_recovery {
-            hook();
-        }
+        let result = result.inspect_err(|_| reporter.finish(stderr))?;
+        let mut recovery_error = None;
         let outputs = if result.split_parts.is_empty() {
             std::slice::from_ref(&result.output_path)
         } else {
@@ -274,15 +264,22 @@ impl UpdateArgs {
         };
         let print_shares = self.export.recovery_shares.is_some() && shares.paths().next().is_none();
         if let Some(phrase) = &result.recovery_phrase {
-            let mut save = || -> Result<(), StorageError> {
-                check_targets(outputs)?;
+            let save = || -> Result<(), StorageError> {
+                if let Some(hook) = pre_recovery {
+                    hook();
+                }
+                if self.export.recovery_out.is_some()
+                    || self.export.recovery_sheet.is_some()
+                    || shares.paths().next().is_some()
+                {
+                    check_targets(outputs)?;
+                }
                 let mut stream: &mut dyn Write = if self.runtime.json { stderr } else { stdout };
                 self.publish(&result, phrase, &shares, &mut stream)?;
                 stream.flush()?;
                 Ok(())
             };
             if let Err(err) = save() {
-                let _ = writeln!(stderr,"WARNING: Vault updated, but writing recovery output failed. Save the 24-word recovery phrase now. Skipping --wipe.");
                 if writeln!(
                     stdout,
                     "IMPORTANT - Recovery phrase (save these 24 words):\n  {}",
@@ -293,8 +290,23 @@ impl UpdateArgs {
                 {
                     let _ = writeln!(stderr, "{}", phrase.as_str());
                 }
-                return Err(err);
+                let _ = writeln!(stderr,"WARNING: Vault updated, but writing recovery output failed. Save the 24-word recovery phrase now. Skipping --wipe.");
+                recovery_error = Some(err);
             }
+        }
+        reporter.finish(stderr);
+        if self.files.output.is_none() && !result.split_parts.is_empty() {
+            warn_split_backups(&result.output_path, stderr);
+        }
+        if result.skipped_entries > 0 {
+            let _ = writeln!(
+                stderr,
+                "Warning: {} added entries skipped (links, special or inaccessible files).",
+                result.skipped_entries
+            );
+        }
+        if let Some(err) = recovery_error {
+            return Err(err);
         }
         if let Some(hook) = pre_wipe {
             hook();

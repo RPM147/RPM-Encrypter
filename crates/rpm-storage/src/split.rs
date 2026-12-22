@@ -1301,11 +1301,21 @@ impl SplitVolumeWriter {
         })
     }
 
-    fn commit_with_ops<FRename, FRemove>(
+    fn commit_with_ops(
+        self,
+        obsolete_old_parts: &[PathBuf],
+        rename_fn: impl FnMut(&Path, &Path) -> io::Result<()>,
+        remove_fn: impl FnMut(&Path) -> io::Result<()>,
+    ) -> Result<Vec<PathBuf>, StorageError> {
+        self.commit_with_wait(obsolete_old_parts, rename_fn, remove_fn, std::thread::sleep)
+    }
+
+    fn commit_with_wait<FRename, FRemove>(
         mut self,
         obsolete_old_parts: &[PathBuf],
         mut rename_fn: FRename,
         mut remove_fn: FRemove,
+        mut wait: impl FnMut(std::time::Duration),
     ) -> Result<Vec<PathBuf>, StorageError>
     where
         FRename: FnMut(&Path, &Path) -> io::Result<()>,
@@ -1443,28 +1453,63 @@ impl SplitVolumeWriter {
         }
 
         self.staged_parts.clear();
-        // All new parts are now promoted — remove the crash journal before Step D removes
-        // backups so a Step D backup-unlink error can never cause a rollback of committed parts.
-        fs::remove_file(&jp)?;
+        // Until the journal is gone recovery can still restore the originals.
+        if let Err(err) = retry_removal(|| unlink_result(remove_fn(&jp)), &mut wait) {
+            return Err(rollback_error(
+                err,
+                &finals,
+                &backed_up,
+                &jp,
+                &self.ids,
+                &mut rename_fn,
+                &mut remove_fn,
+            ));
+        }
         #[cfg(unix)]
         crate::atomic::sync_parent_dir(parent_or_dot(&self.base_target));
 
-        // Step D: Remove temporary backups of old/obsolete parts; propagate any removal failure
-        // rather than silently swallowing it.
-        let mut remove_err: Option<io::Error> = None;
-        for (_, bak) in backed_up {
-            if let Err(err) = remove_fn(&bak) {
-                if remove_err.is_none() {
-                    remove_err = Some(err);
-                }
-            }
-        }
-        if let Some(err) = remove_err {
-            return Err(StorageError::Io(err));
-        }
+        // Step D is best effort. Share one retry budget across the entire set.
+        let _ = retry_removal(
+            || {
+                backed_up.retain(|(_, bak)| {
+                    #[cfg(all(test, windows))]
+                    if let Some(lock) = tests::BEFORE_UNLINK.take() {
+                        lock(bak);
+                    }
+                    unlink_result(remove_fn(bak)).is_err()
+                });
+                backed_up.is_empty().then_some(()).ok_or(())
+            },
+            &mut wait,
+        );
 
         Ok(finals)
     }
+}
+
+fn unlink_result(result: io::Result<()>) -> io::Result<()> {
+    match result {
+        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(()),
+        other => other,
+    }
+}
+
+fn retry_removal<E>(
+    mut attempt: impl FnMut() -> Result<(), E>,
+    wait: &mut impl FnMut(std::time::Duration),
+) -> Result<(), E> {
+    use std::time::{Duration, Instant};
+    let start = Instant::now();
+    let delay = Duration::from_millis(90);
+    let mut result = attempt();
+    for _ in 1..10 {
+        if result.is_ok() || start.elapsed() + delay > Duration::from_secs(1) {
+            break;
+        }
+        wait(delay);
+        result = attempt();
+    }
+    result
 }
 
 fn rollback_error(
@@ -1487,7 +1532,7 @@ fn rollback_error(
         for (orig, bak) in backups.iter().rev() {
             rename(bak, orig)?;
         }
-        fs::remove_file(journal)?;
+        unlink_result(remove(journal))?;
         Ok(())
     })();
     match rollback {
@@ -1533,6 +1578,84 @@ fn split_backup_path(orig: &Path, run_hex: &str, idx_one_based: usize) -> PathBu
         prefix.truncate(end);
     }
     bak_parent.join(format!("{prefix}{suffix}"))
+}
+
+/// Find retained backups without exposing files still needed by journal recovery.
+pub fn leftover_split_backups(vault_path: &Path) -> Result<Vec<PathBuf>, StorageError> {
+    let part = parse_split_part_path(vault_path);
+    let base = part.as_ref().map_or(vault_path, |(p, _)| p.as_path());
+    let journal = publication_path(base);
+    if journal.try_exists()? {
+        return Ok(Vec::new());
+    }
+    let mut backups = Vec::new();
+    for entry in fs::read_dir(parent_or_dot(base))? {
+        let entry = entry?;
+        let name = entry.file_name();
+        let Some(text) = name.to_str() else { continue };
+        let mut fields = text.rsplitn(4, '.');
+        let (Some(_), Some(number), Some(tag), Some(prefix)) =
+            (fields.next(), fields.next(), fields.next(), fields.next())
+        else {
+            continue;
+        };
+        let Some(id) = tag
+            .get("rpm_bak_".len()..)
+            .filter(|s| s.len() == 12 && s.bytes().all(|b| b.is_ascii_hexdigit()))
+        else {
+            continue;
+        };
+        let Ok(n) = number.parse::<usize>() else {
+            continue;
+        };
+        if !(1..=MAX_SPLIT_PARTS).contains(&n) {
+            continue;
+        }
+        let orig = split_part_path(base, n);
+        let expected = split_backup_path(&orig, id, n);
+        if os_name_key(&name) != os_name_key(expected.file_name().unwrap_or_default()) {
+            continue;
+        }
+        // Legacy IDs were random. A truncated prefix alone cannot identify a set.
+        if os_name_key(OsStr::new(prefix)) != os_name_key(orig.file_name().unwrap_or_default())
+            && !id.eq_ignore_ascii_case(&publication_id(base))
+        {
+            continue;
+        }
+        if journal
+            .with_file_name(format!(".rpm_split_journal_{id}.json"))
+            .try_exists()?
+        {
+            return Ok(Vec::new());
+        }
+        let path = entry.path();
+        let meta = entry.metadata()?;
+        if !meta.is_file() || is_link_or_junction(&path, &meta)? {
+            continue;
+        }
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::MetadataExt;
+            if meta.nlink() != 1 {
+                continue;
+            }
+        }
+        #[cfg(windows)]
+        {
+            use std::os::windows::fs::OpenOptionsExt;
+            // Query link count without requiring read or delete sharing.
+            let file = OpenOptions::new().access_mode(0).open(&path)?;
+            if crate::wiper::file_handle_info(&file)?.nlink != 1 {
+                continue;
+            }
+        }
+        backups.push(join_like_base(base, &name));
+    }
+    if journal.try_exists()? {
+        return Ok(Vec::new());
+    }
+    backups.sort();
+    Ok(backups)
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -1943,6 +2066,74 @@ pub fn join_vault_parts(
 mod tests {
     use super::*;
 
+    #[cfg(windows)]
+    type UnlinkHook = Box<dyn FnOnce(&Path)>;
+    #[cfg(windows)]
+    thread_local! {
+        pub(super) static BEFORE_UNLINK: std::cell::Cell<Option<UnlinkHook>> = const { std::cell::Cell::new(None) };
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn split_update_returns_working_recovery_words_with_locked_backup() {
+        use rpm_core::{Auth, EncryptOptions, KdfParams};
+        use std::os::windows::fs::OpenOptionsExt;
+        use windows_sys::Win32::Storage::FileSystem::{FILE_SHARE_READ, FILE_SHARE_WRITE};
+        let dir = tempfile::tempdir().unwrap();
+        let base = dir.path().join("rotate.vault");
+        let src = dir.path().join("src");
+        fs::write(&src, vec![1; 80000]).unwrap();
+        let opts = EncryptOptions {
+            kdf: KdfParams::fast_test(),
+            compressed: false,
+            recovery_key: Some(rpm_core::generate_recovery_entropy()),
+            ..Default::default()
+        };
+        let (_, _, parts) = crate::encrypt_sources_v5_split(
+            &[src],
+            &base,
+            MIN_SPLIT_PART_SIZE,
+            b"pw",
+            &opts,
+            Arc::new(|_, _| {}),
+            Arc::default(),
+            |_| {},
+        )
+        .unwrap();
+        let add = dir.path().join("added");
+        fs::write(&add, b"after").unwrap();
+        let mut update = crate::VaultUpdateOptions::new(
+            &parts[1],
+            Auth::Password {
+                password: b"pw",
+                keyfile_hash: None,
+            },
+        );
+        update.add_sources = std::slice::from_ref(&add);
+        // Synchronize with the first unlink; polling the directory can miss the rename.
+        let (tx, rx) = std::sync::mpsc::channel();
+        BEFORE_UNLINK.set(Some(Box::new(move |bak| {
+            let lock = OpenOptions::new()
+                .read(true)
+                .share_mode(FILE_SHARE_READ | FILE_SHARE_WRITE)
+                .open(bak)
+                .unwrap();
+            tx.send(lock).unwrap();
+        })));
+        let result = crate::update_vault_v5(update).unwrap();
+        let _lock = rx.try_recv().unwrap();
+        assert_eq!(leftover_split_backups(&base).unwrap().len(), 1);
+        let key = rpm_core::mnemonic_to_entropy(result.recovery_phrase.as_ref().unwrap()).unwrap();
+        let mut reader = open_vault_reader(&parts[0]).unwrap();
+        let unlocked = rpm_core::unlock_seekable(&mut reader, Auth::RecoveryKey(&key)).unwrap();
+        assert_eq!(unlocked.vault_info().vault_id, result.vault_id);
+        assert!(rpm_core::unlock_seekable(
+            &mut open_vault_reader(&parts[0]).unwrap(),
+            Auth::RecoveryKey(opts.recovery_key.as_ref().unwrap())
+        )
+        .is_err());
+    }
+
     #[test]
     fn share_targets_reject_nested_files_in_both_orders() {
         let dir = tempfile::tempdir().unwrap();
@@ -2091,20 +2282,20 @@ mod tests {
         assert_eq!(fs::read(&p3).unwrap(), b"OLD_PART_3");
         assert!(!has_temp_or_bak(dir.path()));
 
-        // 4) Step D failure removing backup #1 MUST still delete remaining backups AND propagate error.
+        // 4) A locked backup cannot invalidate an already published set.
         let mut w_d = SplitVolumeWriter::new(&base, MIN_SPLIT_PART_SIZE, false, None).unwrap();
         let new_bytes = vec![0xDD; (MIN_SPLIT_PART_SIZE as usize) + 64];
         w_d.write_all(&new_bytes).unwrap();
-        let mut remove_calls = 0usize;
-        let mut skipped_bak: Option<PathBuf> = None;
-        let err = w_d
-            .commit_with_ops(
+        let skipped_bak = split_backup_path(&p1, &w_d.run_hex, 1);
+        let mut attempts = 0;
+        let mut waits = Vec::new();
+        let finals = w_d
+            .commit_with_wait(
                 &old_parts,
                 |from, to| fs::rename(from, to),
                 |bak| {
-                    remove_calls += 1;
-                    if remove_calls == 1 {
-                        skipped_bak = Some(bak.to_path_buf());
+                    if bak == skipped_bak {
+                        attempts += 1;
                         return Err(io::Error::new(
                             io::ErrorKind::PermissionDenied,
                             "injected Step D remove failure",
@@ -2112,16 +2303,174 @@ mod tests {
                     }
                     fs::remove_file(bak)
                 },
+                |delay| waits.push(delay),
             )
-            .unwrap_err();
-        assert!(matches!(err, StorageError::Io(_)));
-        assert_eq!(remove_calls, 3, "Step D must attempt all backups");
-        assert_eq!(fs::read(&p1).unwrap().len(), MIN_SPLIT_PART_SIZE as usize);
-        assert_eq!(fs::read(&p2).unwrap().len(), 64);
+            .unwrap();
+        assert_eq!(finals, old_parts[..2]);
+        assert_eq!(attempts, 10);
+        assert_eq!(waits.len(), 9);
+        assert_eq!(
+            [fs::read(&p1).unwrap(), fs::read(&p2).unwrap()].concat(),
+            new_bytes
+        );
         assert!(!p3.exists());
+        assert_eq!(
+            leftover_split_backups(&p2).unwrap(),
+            std::slice::from_ref(&skipped_bak)
+        );
+        assert_eq!(fs::read(&skipped_bak).unwrap(), b"OLD_PART_1");
         // Clean up the single intentionally retained backup and verify no others leaked.
-        fs::remove_file(skipped_bak.unwrap()).unwrap();
+        fs::remove_file(skipped_bak).unwrap();
         assert!(!has_temp_or_bak(dir.path()));
+    }
+
+    #[test]
+    fn split_cleanup_shares_retry_budget_and_retries_only_failures() {
+        let dir = tempfile::tempdir().unwrap();
+        let base = dir.path().join("locks.vault");
+        let parts: Vec<_> = (1..=4).map(|n| split_part_path(&base, n)).collect();
+        for p in &parts {
+            fs::write(p, b"old").unwrap();
+        }
+        let mut w = SplitVolumeWriter::new(&base, MIN_SPLIT_PART_SIZE, false, None).unwrap();
+        w.write_all(b"new").unwrap();
+        let backups: Vec<_> = parts
+            .iter()
+            .enumerate()
+            .map(|(i, p)| split_backup_path(p, &w.run_hex, i + 1))
+            .collect();
+        let mut tries = [0; 4];
+        let mut waits = Vec::new();
+        w.commit_with_wait(
+            &parts,
+            crate::atomic::rename_noreplace,
+            |path| {
+                if let Some(i) = backups.iter().position(|b| b == path) {
+                    tries[i] += 1;
+                    if i < 2 || (i == 2 && tries[i] == 1) {
+                        return Err(io::ErrorKind::PermissionDenied.into());
+                    }
+                }
+                fs::remove_file(path)
+            },
+            |delay| waits.push(delay),
+        )
+        .unwrap();
+        assert_eq!(tries, [10, 10, 2, 1]);
+        assert_eq!(waits.len(), 9);
+        assert!(waits.iter().sum::<std::time::Duration>() <= std::time::Duration::from_secs(1));
+        assert_eq!(leftover_split_backups(&base).unwrap(), backups[..2]);
+    }
+
+    #[test]
+    fn split_journal_unlink_retries_then_rolls_back_even_when_still_locked() {
+        for failures in [0, 1, 10, usize::MAX] {
+            let dir = tempfile::tempdir().unwrap();
+            let base = dir.path().join("journal.vault");
+            let p = split_part_path(&base, 1);
+            fs::write(&p, b"old").unwrap();
+            let mut w = SplitVolumeWriter::new(&base, MIN_SPLIT_PART_SIZE, false, None).unwrap();
+            w.run_hex = publication_id(&base);
+            let jp = publication_path(&base);
+            w.write_all(&vec![42; MIN_SPLIT_PART_SIZE as usize + 1])
+                .unwrap();
+            let mut calls = 0;
+            let mut waits = 0;
+            let result = w.commit_with_wait(
+                std::slice::from_ref(&p),
+                crate::atomic::rename_noreplace,
+                |path| {
+                    if path == jp {
+                        calls += 1;
+                        if failures == 0 && calls == 1 {
+                            // The journal disappeared just before unlink.
+                            fs::remove_file(path)?;
+                        }
+                        if calls <= failures {
+                            return Err(io::ErrorKind::PermissionDenied.into());
+                        }
+                    }
+                    fs::remove_file(path)
+                },
+                |_| waits += 1,
+            );
+            if failures <= 1 {
+                assert_eq!(result.unwrap().len(), 2);
+                assert_eq!((calls, waits), (failures + 1, failures));
+            } else {
+                let err = result.unwrap_err();
+                assert_eq!((calls, waits), (11, 9));
+                assert_eq!(fs::read(&p).unwrap(), b"old");
+                assert!(!split_part_path(&base, 2).exists());
+                assert_eq!(jp.exists(), failures == usize::MAX);
+                if jp.exists() {
+                    assert!(err.to_string().contains(".rpm_split_journal_"));
+                    assert_eq!(recover_split_journal(&jp).unwrap(), 0);
+                    assert_eq!(fs::read(&p).unwrap(), b"old");
+                }
+            }
+            assert!(!has_temp_or_bak(dir.path()));
+        }
+    }
+
+    #[test]
+    fn leftover_split_backups_match_only_canonical_regular_siblings() {
+        let d = tempfile::tempdir().unwrap();
+        let base = d.path().join("a.vault");
+        let id = "deadbeef0001";
+        let bak = |n| split_backup_path(&split_part_path(&base, n), id, n);
+        for p in [
+            bak(1000),
+            bak(2),
+            split_backup_path(&d.path().join("aa.vault.002"), id, 2),
+        ] {
+            fs::write(p, b"old").unwrap();
+        }
+        for name in [
+            "a.vault.001.rpm_bak_deadbeef0001.002.part",
+            "a.vault.001.rpm_bak_deadbeef0001.0001.part",
+            "a.vault.000.rpm_bak_deadbeef0001.000.part",
+            "a.vault.001.rpm_bak_deadbeef000x.001.part",
+            "a.vault.001.rpm_bak_deadbeef000.001.part",
+            "a.vault.001.rpm_bak_deadbeef0001.001.part.tmp",
+            "a.vault.10000.rpm_bak_deadbeef0001.10000.part",
+        ] {
+            fs::write(d.path().join(name), b"foreign").unwrap();
+        }
+        fs::create_dir(bak(3)).unwrap();
+        let other = d.path().join("other");
+        fs::write(&other, b"other").unwrap();
+        fs::hard_link(other, bak(5)).unwrap();
+        #[cfg(unix)]
+        std::os::unix::fs::symlink(bak(2), bak(4)).unwrap();
+        #[cfg(windows)]
+        if let Err(e) = std::os::windows::fs::symlink_file(bak(2), bak(4)) {
+            assert_eq!(e.raw_os_error(), Some(1314));
+        }
+        for p in [&base, &split_part_path(&base, 7)] {
+            assert_eq!(leftover_split_backups(p).unwrap(), [bak(2), bak(1000)]);
+        }
+        #[cfg(windows)]
+        assert_eq!(
+            leftover_split_backups(&d.path().join("A.VAULT.001")).unwrap(),
+            [bak(2), bak(1000)]
+        );
+        for jp in [
+            publication_path(&base),
+            d.path().join(format!(".rpm_split_journal_{id}.json")),
+        ] {
+            fs::write(&jp, b"pending").unwrap();
+            assert!(leftover_split_backups(&base).unwrap().is_empty());
+            fs::remove_file(jp).unwrap();
+        }
+        assert_eq!(fs::read(bak(2)).unwrap(), b"old");
+        let stem = "ş".repeat(110);
+        let long = d.path().join(format!("{stem}a.vault"));
+        let foreign = d.path().join(format!("{stem}b.vault"));
+        let retained = split_backup_path(&split_part_path(&long, 1), &publication_id(&long), 1);
+        fs::write(&retained, b"old").unwrap();
+        assert_eq!(leftover_split_backups(&long).unwrap(), [retained]);
+        assert!(leftover_split_backups(&foreign).unwrap().is_empty());
     }
 
     #[cfg(windows)]

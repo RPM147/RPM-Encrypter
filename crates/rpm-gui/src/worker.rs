@@ -58,6 +58,34 @@ fn send_scoped(
     ctx.request_repaint();
 }
 
+fn log_split_backups(
+    vault: &Path,
+    lang: AppLanguage,
+    tx: &mpsc::Sender<WorkerUpdate>,
+    ctx: &egui::Context,
+    scope: Option<WorkerScope>,
+) {
+    if rpm_storage::parse_split_part_path(vault).is_none() {
+        return;
+    }
+    let Ok(paths) = rpm_storage::leftover_split_backups(vault) else {
+        return;
+    };
+    if paths.is_empty() {
+        return;
+    }
+    let files = paths
+        .iter()
+        .map(|p| p.display().to_string())
+        .collect::<Vec<_>>()
+        .join(", ");
+    let line = match lang {
+        AppLanguage::Tr => format!("Uyarı: Bu dosyalar, önceki parola veya kurtarma sözcükleriyle hâlâ açılabilen eski şifreli kopyanın parçalarıdır. Bu yedekleri silebilirsiniz: {files}"),
+        AppLanguage::En => format!("Warning: These files hold parts of the previous encrypted copy, which still opens with the previous password or recovery words. These backups can be deleted: {files}"),
+    };
+    send_scoped(tx, ctx, scope, WorkerUpdate::Log(line));
+}
+
 pub(crate) fn spawn_kdf_benchmark_scoped(
     target_ms: u64,
     tx: mpsc::Sender<WorkerUpdate>,
@@ -3192,6 +3220,7 @@ pub(crate) fn spawn_rekey_scoped_with_options(
             Some(&cancel),
         ) {
             Ok(()) => {
+                log_split_backups(&primary_vault, lang, &tx, &ctx, scope);
                 if cancel.load(Ordering::Relaxed) {
                     send_scoped(
                         &tx,
@@ -3549,6 +3578,9 @@ pub(crate) fn spawn_repair_scoped(
                 }
                 Err(e) => WorkerUpdate::Error(format!("{}: {e}", s.repair_error)),
             };
+        if let WorkerUpdate::RepairDone { vault_path, .. } = &msg {
+            log_split_backups(vault_path, lang, &tx, &ctx, scope);
+        }
         send_scoped(&tx, &ctx, scope, msg);
     });
 }
@@ -3990,6 +4022,61 @@ pub(crate) fn spawn_queued_job_scoped(
 mod tests {
     use super::*;
     use rpm_storage::encrypt_sources_v5_with_threads_and_wipe_plan;
+
+    #[test]
+    fn split_backup_warning_precedes_rekey_done_in_both_languages() {
+        let dir = tempfile::tempdir().unwrap();
+        let src = dir.path().join("src");
+        std::fs::write(&src, vec![1; 80000]).unwrap();
+        let opts = EncryptOptions {
+            kdf: KdfParams::fast_test(),
+            compressed: false,
+            ..Default::default()
+        };
+        let (_, _, parts) = rpm_storage::encrypt_sources_v5_split(
+            &[src],
+            &dir.path().join("a.vault"),
+            65536,
+            b"pw",
+            &opts,
+            Arc::new(|_, _| {}),
+            Arc::default(),
+            |_| {},
+        )
+        .unwrap();
+        let bak = "a.vault.003.rpm_bak_deadbeef0001.003.part";
+        std::fs::write(dir.path().join(bak), b"old").unwrap();
+        for (lang, expected) in [
+            (AppLanguage::Tr, "önceki parola"),
+            (AppLanguage::En, "previous password"),
+        ] {
+            let (tx, rx) = mpsc::channel();
+            spawn_rekey(
+                egui::Context::default(),
+                tx,
+                Arc::default(),
+                parts[1].clone(),
+                Zeroizing::new("pw".into()),
+                Zeroizing::new("pw".into()),
+                None,
+                None,
+                KdfParams::fast_test(),
+                lang,
+            );
+            let mut warned = false;
+            loop {
+                match rx.recv_timeout(Duration::from_secs(10)).unwrap() {
+                    WorkerUpdate::Log(line) => {
+                        warned |= line.contains(bak) && line.contains(expected)
+                    }
+                    WorkerUpdate::RekeyDone { .. } => break,
+                    WorkerUpdate::Error(_) => panic!("rekey failed"),
+                    _ => {}
+                }
+            }
+            assert!(warned);
+        }
+    }
 
     fn packed_plan_for_test(sources: &[PathBuf], vault: &Path) -> PackedWipePlan {
         encrypt_sources_v5_with_threads_and_wipe_plan(
@@ -4455,6 +4542,9 @@ pub(crate) fn spawn_update_scoped(
         };
         // The vault is committed. Even a failed readback or cancelled wipe must
         // invalidate the old Explorer manifest and identify the new output.
+        if request.output.is_none() && !result.split_parts.is_empty() {
+            log_split_backups(&result.output_path, lang, &tx, &ctx, scope);
+        }
         let mut status = s.upd_done.to_owned();
         let mut warning = false;
         if let Some(plan) = &result.wipe_plan {

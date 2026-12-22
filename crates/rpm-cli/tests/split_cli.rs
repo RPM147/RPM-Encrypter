@@ -35,6 +35,83 @@ fn pseudo_random_bytes(len: usize, seed: u8) -> Vec<u8> {
 }
 
 #[test]
+fn split_backup_warning_stays_on_stderr_after_recovery_output() {
+    let dir = tempfile::tempdir().unwrap();
+    let src = dir.path().join("data");
+    let add = dir.path().join("added");
+    fs::write(&src, vec![1; 80000]).unwrap();
+    fs::write(&add, b"added").unwrap();
+    for rs in [false, true] {
+        let name = if rs { "rs.vault" } else { "a.vault" };
+        let opts = rpm_core::EncryptOptions {
+            kdf: KdfParams::fast_test(),
+            compressed: false,
+            reed_solomon: rs,
+            recovery_key: Some(rpm_core::generate_recovery_entropy()),
+            ..Default::default()
+        };
+        let (_, _, parts) = rpm_storage::encrypt_sources_v5_split(
+            std::slice::from_ref(&src),
+            &dir.path().join(name),
+            65536,
+            b"pw",
+            &opts,
+            std::sync::Arc::new(|_, _| {}),
+            Default::default(),
+            |_| {},
+        )
+        .unwrap();
+        let p = parts[1].to_str().unwrap();
+        let bak = format!("{name}.003.rpm_bak_deadbeef0001.003.part");
+        fs::write(dir.path().join(&bak), b"old").unwrap();
+        let (code, out, err) = if rs {
+            let other = dir.path().join("copy.vault");
+            let (status, _, log) = run(&["cli", "repair", p, "-o", other.to_str().unwrap()], "");
+            assert_eq!(status, 0);
+            assert!(!log.contains(&bak));
+            run(&["cli", "repair", p, "--json"], "")
+        } else {
+            run(
+                &[
+                    "cli",
+                    "update",
+                    p,
+                    "--add",
+                    add.to_str().unwrap(),
+                    "--password-stdin",
+                    "--json",
+                ],
+                "pw\n",
+            )
+        };
+        assert_eq!(code, 0);
+        assert!(serde_json::from_str::<serde_json::Value>(&out).is_ok());
+        assert!(!out.contains(&bak));
+        assert!(err.contains(&bak) && err.contains("previous encrypted copy"));
+        if !rs {
+            assert!(err.find("IMPORTANT").unwrap() < err.find(&bak).unwrap());
+            let phrase = err
+                .lines()
+                .find(|l| l.split_whitespace().count() == 24)
+                .unwrap();
+            let key = rpm_core::mnemonic_to_entropy(phrase).unwrap();
+            rpm_core::unlock_seekable(
+                &mut rpm_storage::open_vault_reader(&parts[0]).unwrap(),
+                rpm_core::Auth::RecoveryKey(&key),
+            )
+            .unwrap();
+            let (code, out, err) = run(
+                &["cli", "rekey", p, "--password-stdin"],
+                "pw\nSplitCliPw!123\n",
+            );
+            assert_eq!(code, 0);
+            assert!(out.starts_with("Re-keyed:") && !out.contains(&bak));
+            assert!(err.contains(&bak));
+        }
+    }
+}
+
+#[test]
 fn cli_split_encrypt_inspect_diff_rekey_decrypt_and_standalone_split_join() {
     let dir = tempfile::tempdir().unwrap();
     let src_dir = dir.path().join("src");

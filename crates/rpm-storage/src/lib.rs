@@ -64,11 +64,11 @@ pub use split::{
     check_vault_integrity, check_vault_integrity_with_parts,
     check_vault_integrity_with_parts_and_threads,
     check_vault_integrity_with_parts_threads_and_cancel, discover_split_parts,
-    is_vault_or_split_filename, join_vault_parts, open_vault_reader, parse_split_part_path,
-    path_dedup_key, path_is_within_dir, recover_split_journal, split_part_path, split_vault_file,
-    unique_split_base, validate_split_bounds, vault_display_stem, PathDedupKey,
-    SplitDiscoveryCache, SplitVolumePart, SplitVolumeReader, SplitVolumeSet, VaultReader,
-    MAX_SPLIT_PARTS, MIN_SPLIT_PART_SIZE,
+    is_vault_or_split_filename, join_vault_parts, leftover_split_backups, open_vault_reader,
+    parse_split_part_path, path_dedup_key, path_is_within_dir, recover_split_journal,
+    split_part_path, split_vault_file, unique_split_base, validate_split_bounds,
+    vault_display_stem, PathDedupKey, SplitDiscoveryCache, SplitVolumePart, SplitVolumeReader,
+    SplitVolumeSet, VaultReader, MAX_SPLIT_PARTS, MIN_SPLIT_PART_SIZE,
 };
 pub use wiper::{
     is_real_directory, FileIdentity, FileWipeOutcome, PackedFileRecord, PackedWipePlan,

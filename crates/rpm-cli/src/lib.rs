@@ -41,6 +41,17 @@ use zeroize::{Zeroize, Zeroizing};
 use progress::CliProgressReporter;
 pub use progress::ProgressMode;
 
+fn warn_split_backups(vault: &Path, stderr: &mut impl Write) {
+    if rpm_storage::parse_split_part_path(vault).is_none() {
+        return;
+    }
+    if let Ok(paths) = rpm_storage::leftover_split_backups(vault) {
+        for path in paths {
+            let _ = writeln!(stderr, "Warning: {} holds part of the previous encrypted copy, which still opens with the previous password or recovery words. This backup can be deleted.", path.display());
+        }
+    }
+}
+
 // BufWriter::flush clears the logical length but may retain plaintext
 // manifest paths in spare capacity. Recover and scrub it even on early exit.
 struct ReportBuffer<W: Write>(Option<std::io::BufWriter<W>>);
@@ -1854,6 +1865,9 @@ where
                 cancel,
             ) {
                 Ok(report) => {
+                    if output.is_none() {
+                        warn_split_backups(&vault, stderr);
+                    }
                     if json {
                         let _ =
                             writeln!(stdout, "{}", serde_json::to_string_pretty(&report).unwrap());
@@ -1954,6 +1968,7 @@ where
                 Some(&cancel),
             ) {
                 Ok(()) => {
+                    warn_split_backups(&vault, stderr);
                     let _ = writeln!(stdout, "Re-keyed: {}", vault.display());
                     let _ = writeln!(
                         stderr,

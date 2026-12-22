@@ -582,7 +582,31 @@ fn print_created_vault_summary<W: Write>(
     }
 }
 
-fn emit_wipe_report<W: Write>(stderr: &mut W, report: &WipeReport) {
+#[test]
+fn cancelled_wipe_reports_committed_vault_and_kept_sources() {
+    for action in ["created", "updated"] {
+        let report = WipeReport {
+            cancelled: true,
+            wiped_files: 2,
+            ..Default::default()
+        };
+        let mut stderr = Vec::new();
+        assert_eq!(emit_wipe_report(&mut stderr, &report, action), 1);
+        let text = String::from_utf8(stderr).unwrap();
+        assert!(text.contains(&format!("Vault {action}")));
+        assert!(
+            text.contains("cancelled")
+                && text.contains("2 source file(s)")
+                && text.contains("kept")
+        );
+    }
+}
+
+fn report_wipe_cancelled(stderr: &mut impl Write, action: &str, wiped: usize) {
+    let _ = writeln!(stderr, "Vault {action}. Secure wipe cancelled after wiping {wiped} source file(s). Remaining source files were kept.");
+}
+
+fn emit_wipe_report<W: Write>(stderr: &mut W, report: &WipeReport, action: &str) -> i32 {
     for notice in &report.hard_link_notices {
         let _ = writeln!(
             stderr,
@@ -605,6 +629,10 @@ fn emit_wipe_report<W: Write>(stderr: &mut W, report: &WipeReport) {
     for (path, err) in &report.errors {
         let _ = writeln!(stderr, "Warning wiping {}: {err}", path.display());
     }
+    if report.cancelled {
+        report_wipe_cancelled(stderr, action, report.wiped_files);
+    }
+    i32::from(report.cancelled)
 }
 
 fn read_secret_line<R: BufRead>(
@@ -836,7 +864,7 @@ where
             pre_recovery_hook,
             pre_wipe_hook,
         ) {
-            Ok(()) => 0,
+            Ok(code) => code,
             Err(err) => {
                 let _ = writeln!(stderr, "Error: {err}");
                 exit_code_for_storage_error(&err)
@@ -1357,7 +1385,7 @@ where
                 hook();
             }
 
-            let mut wipe_refused = false;
+            let mut wipe_exit = 0;
             if let Some((outer, inner)) = wipe_keys {
                 if let Some(material) = verify_material.as_ref() {
                     let primary_vault = created_outputs.first().unwrap_or(&out_vault);
@@ -1367,26 +1395,35 @@ where
                         usize::from(threads),
                         Some(&cancel),
                     ) {
-                        let _ = writeln!(
-                            stderr,
-                            "Error: post-encryption vault verification failed; aborting --wipe to preserve source files: {err}"
-                        );
-                        return exit_code_for_storage_error(&err);
+                        if !matches!(
+                            err,
+                            StorageError::Cancelled | StorageError::Crypto(CryptoError::Cancelled)
+                        ) {
+                            let _ = writeln!(
+                                stderr,
+                                "Error: post-encryption vault verification failed; aborting --wipe to preserve source files: {err}"
+                            );
+                            return exit_code_for_storage_error(&err);
+                        }
+                        wipe_exit = 1;
                     }
                 }
                 drop(verify_material);
-                if !rpm_storage::workflow::keyfile_matches(keyfile.as_deref(), outer.as_ref())
-                    || !rpm_storage::workflow::keyfile_matches(
-                        hidden_keyfile.as_deref(),
-                        inner.as_ref(),
-                    )
-                {
-                    wipe_refused = true;
+                if wipe_exit != 0 {
+                    report_wipe_cancelled(stderr, "created", 0);
+                } else if !rpm_storage::workflow::keyfile_matches(
+                    keyfile.as_deref(),
+                    outer.as_ref(),
+                ) || !rpm_storage::workflow::keyfile_matches(
+                    hidden_keyfile.as_deref(),
+                    inner.as_ref(),
+                ) {
+                    wipe_exit = 1;
                     let _=writeln!(stderr,"Error: vault created, keyfile changed or inaccessible. Sources preserved. / Kasa oluşturuldu, anahtar dosyası değişti veya okunamadı. Kaynaklar korundu.");
                 } else {
                     let wiper = SecureWiper::new(1);
                     match wiper.wipe_packed_plan(&wipe_plan, Some(&cancel)) {
-                        Ok(report) => emit_wipe_report(stderr, &report),
+                        Ok(report) => wipe_exit = emit_wipe_report(stderr, &report, "created"),
                         Err(e) => {
                             let _ = writeln!(stderr, "Warning wiping sources: {e}");
                         }
@@ -1445,7 +1482,7 @@ where
                 );
                 let _ = writeln!(report, "  {}", phrase.as_str());
             }
-            i32::from(wipe_refused)
+            wipe_exit
         }
 
         Commands::Cat {

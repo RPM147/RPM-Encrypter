@@ -438,10 +438,16 @@ pub enum WorkerUpdate {
     EncryptDone {
         status: String,
         output_path: PathBuf,
+        /// The vault exists, but a requested secure wipe did not finish cleanly.
+        warning: bool,
     },
     DecryptDone {
         status: String,
         output_path: Option<PathBuf>,
+    },
+    BatchDecryptCancelled {
+        completed: usize,
+        total: usize,
     },
     InspectDone {
         text: String,
@@ -501,6 +507,7 @@ pub enum ExpensiveKdfRetry {
     Decrypt {
         only: Zeroizing<Vec<String>>,
         vaults: Vec<PathBuf>,
+        completed: usize,
         use_recovery: bool,
         secret: Zeroizing<String>,
         keyfile: Option<PathBuf>,

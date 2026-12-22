@@ -83,6 +83,20 @@ impl RpmApp {
         self.cancel.load(Ordering::Relaxed) || self.state.is_active_job_cancelled()
     }
 
+    fn finish_committed_job(&mut self) -> bool {
+        let was_queued = self.state.active_queue_job.take().is_some();
+        self.state.active_queue_job_kind = None;
+        if self.is_active_job_cancelled() && (was_queued || !self.state.job_queue.is_empty()) {
+            self.state.queue_paused = true;
+        }
+        self.state.finish_active_job();
+        self.cancel.store(false, Ordering::Relaxed);
+        if was_queued {
+            self.state.queue_completed += 1;
+        }
+        was_queued
+    }
+
     fn finish_cancelled_done(&mut self, was_queued: bool) {
         self.state.finish_active_job();
         self.state.progress = 0.0;
@@ -240,53 +254,39 @@ impl RpmApp {
                 WorkerUpdate::EncryptDone {
                     status,
                     output_path,
+                    warning,
                 } => {
-                    let was_queued = self.state.active_queue_job.take().is_some();
-                    self.state.active_queue_job_kind = None;
-                    if self.is_active_job_cancelled() {
-                        self.finish_cancelled_done(was_queued);
-                        continue;
-                    }
-                    self.state.finish_active_job();
+                    let was_queued = self.finish_committed_job();
                     self.state.progress = 1.0;
-                    self.cancel.store(false, Ordering::Relaxed);
                     if !was_queued {
-                        self.state.encrypt.sources.clear();
-                        self.state.encrypt.hidden_sources.clear();
+                        // After an unfinished wipe, keep what is still on disk for a retry.
+                        for list in [
+                            &mut self.state.encrypt.sources,
+                            &mut self.state.encrypt.hidden_sources,
+                        ] {
+                            list.retain(|p| warning && p.exists());
+                        }
                     }
                     self.state.last_action = Some(LastCompletedAction {
                         summary: status.clone(),
                         reveal_path: output_path.clone(),
                         verify_vault: Some(output_path),
                     });
-                    if was_queued {
-                        self.state.queue_completed += 1;
-                    }
-                    self.state.set_status(status, false);
+                    self.state.set_status(status, warning);
                     completed_transfer = true;
                 }
                 WorkerUpdate::DecryptDone {
                     status,
                     output_path,
                 } => {
-                    let was_queued = self.state.active_queue_job.take().is_some();
-                    self.state.active_queue_job_kind = None;
-                    if self.is_active_job_cancelled() {
-                        self.finish_cancelled_done(was_queued);
-                        continue;
-                    }
-                    self.state.finish_active_job();
+                    self.finish_committed_job();
                     self.state.progress = 1.0;
-                    self.cancel.store(false, Ordering::Relaxed);
                     if let Some(reveal_path) = output_path {
                         self.state.last_action = Some(LastCompletedAction {
                             summary: status.clone(),
                             reveal_path,
                             verify_vault: None,
                         });
-                    }
-                    if was_queued {
-                        self.state.queue_completed += 1;
                     }
                     self.state.set_status(status, false);
                     completed_transfer = true;
@@ -319,14 +319,7 @@ impl RpmApp {
                     completed_transfer = true;
                 }
                 WorkerUpdate::RepairDone { text, vault_path } => {
-                    let was_queued = self.state.active_queue_job.take().is_some();
-                    self.state.active_queue_job_kind = None;
-                    if self.is_active_job_cancelled() {
-                        self.finish_cancelled_done(was_queued);
-                        continue;
-                    }
-                    self.state.finish_active_job();
-                    self.cancel.store(false, Ordering::Relaxed);
+                    self.finish_committed_job();
                     self.state.inspect.reset_manifest();
                     self.state.inspect.results = text.clone();
                     self.state.last_action = Some(LastCompletedAction {
@@ -334,9 +327,6 @@ impl RpmApp {
                         reveal_path: vault_path.clone(),
                         verify_vault: Some(vault_path),
                     });
-                    if was_queued {
-                        self.state.queue_completed += 1;
-                    }
                     self.state.set_status(text, false);
                     completed_transfer = true;
                 }
@@ -377,18 +367,20 @@ impl RpmApp {
                     completed_transfer = true;
                 }
                 WorkerUpdate::AuditDone(report) => {
-                    let was_queued = self.state.active_queue_job.take().is_some();
-                    self.state.active_queue_job_kind = None;
-                    if self.is_active_job_cancelled() {
+                    let cancelled = self.is_active_job_cancelled();
+                    if cancelled && report.repaired_count == 0 {
+                        let was_queued = self.state.active_queue_job.take().is_some();
+                        self.state.active_queue_job_kind = None;
                         self.finish_cancelled_done(was_queued);
                         continue;
                     }
-                    self.state.finish_active_job();
-                    self.cancel.store(false, Ordering::Relaxed);
+                    self.finish_committed_job();
                     let skipped_only = report.scanned_count == 0 && report.skipped_symlinks > 0;
                     let issues = report.has_issues() || skipped_only;
                     let s = self.state.strings();
-                    let label = if skipped_only {
+                    let label = if cancelled {
+                        s.audit_stopped_after_repair
+                    } else if skipped_only {
                         s.audit_skipped_only
                     } else if issues {
                         s.audit_issues
@@ -398,9 +390,6 @@ impl RpmApp {
                     self.state.audit.status = Some(label.to_owned());
                     self.state.audit.status_is_error = issues;
                     self.state.audit.report = Some(report);
-                    if was_queued {
-                        self.state.queue_completed += 1;
-                    }
                     self.state.set_status(label, issues);
                     completed_transfer = true;
                 }
@@ -447,43 +436,23 @@ impl RpmApp {
                     completed_transfer = true;
                 }
                 WorkerUpdate::RekeyDone { status, vault_path } => {
-                    let was_queued = self.state.active_queue_job.take().is_some();
-                    self.state.active_queue_job_kind = None;
-                    if self.is_active_job_cancelled() {
-                        self.finish_cancelled_done(was_queued);
-                        continue;
-                    }
-                    self.state.finish_active_job();
-                    self.cancel.store(false, Ordering::Relaxed);
+                    self.finish_committed_job();
                     self.state.last_action = Some(LastCompletedAction {
                         summary: status.clone(),
                         reveal_path: vault_path.clone(),
                         verify_vault: Some(vault_path),
                     });
-                    if was_queued {
-                        self.state.queue_completed += 1;
-                    }
                     self.state.set_status(status, false);
                     completed_transfer = true;
                 }
                 WorkerUpdate::SplitDone { status, first_part } => {
-                    let was_queued = self.state.active_queue_job.take().is_some();
-                    self.state.active_queue_job_kind = None;
-                    if self.is_active_job_cancelled() {
-                        self.finish_cancelled_done(was_queued);
-                        continue;
-                    }
-                    self.state.finish_active_job();
+                    self.finish_committed_job();
                     self.state.progress = 1.0;
-                    self.cancel.store(false, Ordering::Relaxed);
                     self.state.last_action = Some(LastCompletedAction {
                         summary: status.clone(),
                         reveal_path: first_part.clone(),
                         verify_vault: Some(first_part),
                     });
-                    if was_queued {
-                        self.state.queue_completed += 1;
-                    }
                     self.state.set_status(status, false);
                     completed_transfer = true;
                 }
@@ -491,23 +460,13 @@ impl RpmApp {
                     status,
                     output_path,
                 } => {
-                    let was_queued = self.state.active_queue_job.take().is_some();
-                    self.state.active_queue_job_kind = None;
-                    if self.is_active_job_cancelled() {
-                        self.finish_cancelled_done(was_queued);
-                        continue;
-                    }
-                    self.state.finish_active_job();
+                    self.finish_committed_job();
                     self.state.progress = 1.0;
-                    self.cancel.store(false, Ordering::Relaxed);
                     self.state.last_action = Some(LastCompletedAction {
                         summary: status.clone(),
                         reveal_path: output_path.clone(),
                         verify_vault: Some(output_path),
                     });
-                    if was_queued {
-                        self.state.queue_completed += 1;
-                    }
                     self.state.set_status(status, false);
                     completed_transfer = true;
                 }
@@ -524,6 +483,21 @@ impl RpmApp {
                     self.state.expensive_kdf_prompt = Some(prompt);
                     let msg = self.state.strings().status_expensive_kdf_prompt;
                     self.state.set_status(msg, true);
+                }
+                WorkerUpdate::BatchDecryptCancelled { completed, total } => {
+                    let was_queued = self.state.active_queue_job.take().is_some();
+                    self.state.active_queue_job_kind = None;
+                    self.finish_cancelled_done(was_queued);
+                    let cancelled = self.state.strings().status_cancelled;
+                    let status = match self.state.config.language {
+                        AppLanguage::Tr => {
+                            format!("{cancelled}. {completed}/{total} kasa çözüldü.")
+                        }
+                        AppLanguage::En => {
+                            format!("{cancelled}. Decrypted {completed}/{total} vault(s).")
+                        }
+                    };
+                    self.state.set_status(status, false);
                 }
                 WorkerUpdate::Error(err) => {
                     let was_queued = self.state.active_queue_job.take().is_some();
@@ -663,6 +637,7 @@ impl RpmApp {
             ExpensiveKdfRetry::Decrypt {
                 only,
                 vaults,
+                completed,
                 use_recovery,
                 secret,
                 keyfile,
@@ -679,6 +654,7 @@ impl RpmApp {
                     job_cancel,
                     Some(scope),
                     vaults,
+                    completed,
                     use_recovery,
                     secret,
                     keyfile,
@@ -2028,6 +2004,7 @@ mod preview_tests {
             .send(WorkerUpdate::EncryptDone {
                 status: "ok".into(),
                 output_path: PathBuf::from("out.vault"),
+                warning: false,
             })
             .unwrap();
         app.drain_updates(&ctx);
@@ -2044,6 +2021,7 @@ mod preview_tests {
             .send(WorkerUpdate::EncryptDone {
                 status: "queued ok".into(),
                 output_path: PathBuf::from("queued.vault"),
+                warning: false,
             })
             .unwrap();
         app.drain_updates(&ctx);
@@ -2165,7 +2143,57 @@ mod preview_tests {
     }
 
     #[test]
-    fn all_nine_done_arms_honor_cancel_and_cancel_pauses_active_queued_job_immediately() {
+    fn batch_decrypt_cancel_shows_completed_count_without_finishing_the_queue_job() {
+        for lang in [AppLanguage::Tr, AppLanguage::En] {
+            let mut app = isolated_app();
+            app.state.config.language = lang;
+            let (scope, _) = app.state.begin_transfer_job("decrypt", &app.cancel);
+            app.state.active_queue_job = Some("batch".into());
+            app.request_cancel();
+            app.tx
+                .send(WorkerUpdate::Scoped {
+                    epoch: scope.epoch,
+                    job_id: scope.job_id,
+                    update: Box::new(WorkerUpdate::BatchDecryptCancelled {
+                        completed: 2,
+                        total: 3,
+                    }),
+                })
+                .unwrap();
+            app.drain_updates(&egui::Context::default());
+            assert!(app.state.status.contains("2/3"));
+            assert!(app
+                .state
+                .status
+                .contains(app.state.strings().status_cancelled));
+            assert!(app.state.queue_paused);
+            assert_eq!(app.state.queue_completed, 0);
+            assert!(!app.state.busy && !app.is_active_job_cancelled());
+        }
+    }
+
+    #[test]
+    fn unfinished_wipe_is_a_warning_and_keeps_only_remaining_sources() {
+        let dir = tempfile::tempdir().unwrap();
+        let kept = dir.path().join("kept.txt");
+        std::fs::write(&kept, b"data").unwrap();
+        let mut app = isolated_app();
+        app.state.encrypt.sources = vec![dir.path().join("wiped.txt"), kept.clone()];
+        app.tx
+            .send(WorkerUpdate::EncryptDone {
+                status: "a.vault. Verification failed".into(),
+                output_path: dir.path().join("a.vault"),
+                warning: true,
+            })
+            .unwrap();
+        app.drain_updates(&egui::Context::default());
+        assert!(app.state.is_error);
+        assert_eq!(app.state.encrypt.sources, [kept]);
+        assert!(app.state.last_action.is_some());
+    }
+
+    #[test]
+    fn read_only_done_arms_honor_cancel() {
         let ctx = egui::Context::default();
         let dir = tempfile::tempdir().unwrap();
         let precious = dir.path().join("precious.txt");
@@ -2173,14 +2201,6 @@ mod preview_tests {
 
         let make_done_cases = || -> Vec<WorkerUpdate> {
             vec![
-                WorkerUpdate::EncryptDone {
-                    status: "enc".into(),
-                    output_path: dir.path().join("a.vault"),
-                },
-                WorkerUpdate::DecryptDone {
-                    status: "dec".into(),
-                    output_path: Some(dir.path().join("out")),
-                },
                 WorkerUpdate::InspectDone {
                     text: "SECRET MANIFEST".into(),
                     status: "ins".into(),
@@ -2189,10 +2209,6 @@ mod preview_tests {
                         size: 42,
                         modified_unix: 1,
                     }],
-                    vault_path: dir.path().join("a.vault"),
-                },
-                WorkerUpdate::RepairDone {
-                    text: "repaired".into(),
                     vault_path: dir.path().join("a.vault"),
                 },
                 WorkerUpdate::IntegrityDone {
@@ -2205,18 +2221,6 @@ mod preview_tests {
                     export: Default::default(),
                     text: "DIFF SECRET".into(),
                     status: "diff".into(),
-                },
-                WorkerUpdate::RekeyDone {
-                    status: "rekey".into(),
-                    vault_path: dir.path().join("a.vault"),
-                },
-                WorkerUpdate::SplitDone {
-                    status: "split".into(),
-                    first_part: dir.path().join("a.vault.001"),
-                },
-                WorkerUpdate::JoinDone {
-                    status: "join".into(),
-                    output_path: dir.path().join("a.vault"),
                 },
             ]
         };
@@ -2251,6 +2255,79 @@ mod preview_tests {
             assert!(app.state.inspect.manifest.is_empty());
             assert_eq!(app.state.diff.results, default_diff);
             assert!(app.state.audit.report.is_none());
+        }
+    }
+
+    #[test]
+    fn mutating_done_arms_complete_and_pause_the_queue_on_late_cancel() {
+        let ctx = egui::Context::default();
+        let dir = tempfile::tempdir().unwrap();
+        let precious = dir.path().join("precious.txt");
+        std::fs::write(&precious, b"do not wipe").unwrap();
+        for done in [
+            WorkerUpdate::EncryptDone {
+                status: "enc".into(),
+                output_path: dir.path().join("a.vault"),
+                warning: false,
+            },
+            WorkerUpdate::DecryptDone {
+                status: "dec".into(),
+                output_path: Some(dir.path().join("out")),
+            },
+            WorkerUpdate::RepairDone {
+                text: "repaired".into(),
+                vault_path: dir.path().join("a.vault"),
+            },
+            WorkerUpdate::RekeyDone {
+                status: "rekey".into(),
+                vault_path: dir.path().join("a.vault"),
+            },
+            WorkerUpdate::SplitDone {
+                status: "split".into(),
+                first_part: dir.path().join("a.vault.001"),
+            },
+            WorkerUpdate::JoinDone {
+                status: "join".into(),
+                output_path: dir.path().join("a.vault"),
+            },
+            WorkerUpdate::AuditDone(rpm_storage::AuditReport {
+                repaired_count: 1,
+                ..Default::default()
+            }),
+        ] {
+            let mut app = isolated_app();
+            let audit = matches!(done, WorkerUpdate::AuditDone(_));
+            let repair = matches!(done, WorkerUpdate::RepairDone { .. });
+            let encrypt = matches!(done, WorkerUpdate::EncryptDone { .. });
+            app.state.inspect.manifest_vault = Some(dir.path().join("a.vault"));
+            app.state.encrypt.sources.push(precious.clone());
+            let (scope, _) = app.state.begin_transfer_job("working", &app.cancel);
+            app.request_cancel();
+            app.tx
+                .send(WorkerUpdate::Scoped {
+                    epoch: scope.epoch,
+                    job_id: scope.job_id,
+                    update: Box::new(done),
+                })
+                .unwrap();
+            app.drain_updates(&ctx);
+            assert!(!app.state.busy && !app.is_active_job_cancelled());
+            assert_ne!(app.state.status, app.state.strings().status_cancelled);
+            if audit {
+                assert_eq!(app.state.audit.report.as_ref().unwrap().repaired_count, 1);
+            } else {
+                assert_eq!(
+                    app.state.last_action.as_ref().unwrap().summary,
+                    app.state.status
+                );
+            }
+            if repair {
+                assert!(app.state.inspect.manifest_vault.is_none());
+                assert_eq!(app.state.inspect.results, "repaired");
+            }
+            if encrypt {
+                assert!(app.state.encrypt.sources.is_empty());
+            }
         }
 
         // Active queued job + waiting secure_wipe job: request_cancel immediately pauses queue
@@ -2290,6 +2367,7 @@ mod preview_tests {
                 update: Box::new(WorkerUpdate::EncryptDone {
                     status: "raced done".into(),
                     output_path: dir.path().join("raced.vault"),
+                    warning: false,
                 }),
             })
             .unwrap();
@@ -2297,9 +2375,13 @@ mod preview_tests {
 
         assert!(!app.state.busy);
         assert!(app.state.queue_paused);
-        assert_eq!(app.state.queue_failed, 1);
-        assert_eq!(app.state.queue_completed, 0);
-        assert!(app.state.last_action.is_none());
+        assert_eq!(app.state.queue_failed, 0);
+        assert_eq!(app.state.queue_completed, 1);
+        assert_eq!(
+            app.state.last_action.as_ref().unwrap().summary,
+            "raced done"
+        );
+        assert!(!app.is_active_job_cancelled());
         assert!(!app.maybe_start_next_queued_job(&ctx));
         assert_eq!(std::fs::read(&precious).unwrap(), b"do not wipe");
     }
@@ -2530,6 +2612,7 @@ mod preview_tests {
             WorkerUpdate::EncryptDone {
                 status: "LEAKED ENC".into(),
                 output_path: PathBuf::from("leaked.vault"),
+                warning: false,
             },
             WorkerUpdate::DecryptDone {
                 status: "LEAKED DEC".into(),
@@ -2828,6 +2911,7 @@ mod preview_tests {
                 update: Box::new(WorkerUpdate::EncryptDone {
                     status: "raced".into(),
                     output_path: dir.path().join("raced.vault"),
+                    warning: false,
                 }),
             })
             .unwrap();

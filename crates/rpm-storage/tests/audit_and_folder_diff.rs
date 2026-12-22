@@ -166,6 +166,33 @@ fn mixed_audit_and_atomic_repair() {
 }
 
 #[test]
+fn cancelled_audit_returns_completed_repairs() {
+    let tmp = tempfile::tempdir().unwrap();
+    let path = tmp.path().join("bad.vault");
+    let mut bytes = make(tmp.path(), "bad.vault", true, false);
+    bytes[512] ^= 1;
+    fs::write(&path, bytes).unwrap();
+    let cancel = Arc::new(AtomicBool::new(false));
+    let flag = cancel.clone();
+    let report = audit_paths(
+        &[path],
+        &AuditOptions {
+            auto_repair: true,
+            ..Default::default()
+        },
+        Arc::new(move |progress| {
+            if progress.vaults_done == 1 {
+                flag.store(true, Ordering::Relaxed);
+            }
+        }),
+        cancel,
+    )
+    .unwrap();
+    assert_eq!(report.repaired_count, 1);
+    assert_eq!(report.entries[0].status, Repaired);
+}
+
+#[test]
 fn audit_cancels_and_continues_after_io_errors() {
     let tmp = tempfile::tempdir().unwrap();
     let paths = [tmp.path().join("a.vault"), tmp.path().join("b.vault")];

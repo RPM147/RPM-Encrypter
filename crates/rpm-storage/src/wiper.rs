@@ -504,10 +504,7 @@ fn overwrite_open_file(
     if buf.len() < needed {
         *buf = Zeroizing::new(vec![0; needed]);
     }
-    for _pass in 0..passes {
-        if is_cancelled(cancel) {
-            return Err(StorageError::Cancelled);
-        }
+    for pass in 0..passes {
         file.seek(SeekFrom::Start(0))?;
         let mut rng = {
             let mut seed = Zeroizing::new([0u8; 32]);
@@ -516,15 +513,25 @@ fn overwrite_open_file(
         };
         let mut remaining = len;
         while remaining > 0 {
-            if is_cancelled(cancel) {
-                return Err(StorageError::Cancelled);
-            }
             let step = remaining.min(buf.len() as u64) as usize;
             rng.fill_bytes(&mut buf[..step]);
+            // Once a pass starts, finish it and let the caller unlink the file.
+            if remaining == len && is_cancelled(cancel) {
+                return if pass == 0 {
+                    Err(StorageError::Cancelled)
+                } else {
+                    Ok(())
+                };
+            }
             file.write_all(&buf[..step])?;
+            #[cfg(test)]
+            cancellation_tests::after_write(cancel);
             remaining -= step as u64;
         }
         file.sync_all()?;
+        if is_cancelled(cancel) {
+            break;
+        }
     }
     Ok(())
 }
@@ -601,6 +608,8 @@ pub struct WipeHardLinkNotice {
 /// Detailed audit trail returned by [`SecureWiper::wipe_packed_plan`].
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct WipeReport {
+    /// Cancellation stops further work without discarding completed entries.
+    pub cancelled: bool,
     pub wiped_files: usize,
     pub removed_dirs: usize,
     pub hard_link_notices: Vec<WipeHardLinkNotice>,
@@ -610,10 +619,14 @@ pub struct WipeReport {
 
 impl WipeReport {
     pub fn has_notices(&self) -> bool {
-        !self.hard_link_notices.is_empty() || !self.preserved.is_empty() || !self.errors.is_empty()
+        self.cancelled
+            || !self.hard_link_notices.is_empty()
+            || !self.preserved.is_empty()
+            || !self.errors.is_empty()
     }
 
     pub fn merge(&mut self, other: WipeReport) {
+        self.cancelled |= other.cancelled;
         self.wiped_files += other.wiped_files;
         self.removed_dirs += other.removed_dirs;
         self.hard_link_notices.extend(other.hard_link_notices);
@@ -747,9 +760,7 @@ impl SecureWiper {
 
         if winfo.len > 0 {
             overwrite_open_file(overwrite_buf, &mut wf, winfo.len, self.passes, cancel)?;
-        }
-
-        if is_cancelled(cancel) {
+        } else if is_cancelled(cancel) {
             return Err(StorageError::Cancelled);
         }
         delete_open_file(wf, &fs_path)?;
@@ -769,13 +780,27 @@ impl SecureWiper {
         plan: &PackedWipePlan,
         cancel: Option<&AtomicBool>,
     ) -> Result<WipeReport, StorageError> {
+        let mut report = WipeReport::default();
+        match self.wipe_packed_plan_into(plan, cancel, &mut report) {
+            Ok(()) => report.cancelled = is_cancelled(cancel),
+            Err(StorageError::Cancelled) => report.cancelled = true,
+            Err(err) => return Err(err),
+        }
+        Ok(report)
+    }
+
+    fn wipe_packed_plan_into(
+        &self,
+        plan: &PackedWipePlan,
+        cancel: Option<&AtomicBool>,
+        report: &mut WipeReport,
+    ) -> Result<(), StorageError> {
         if is_cancelled(cancel) {
             return Err(StorageError::Cancelled);
         }
 
         let hash_buf = &mut Zeroizing::new(vec![0; HASH_CHUNK])[..];
         let overwrite_buf = &mut Zeroizing::new(Vec::new());
-        let mut report = WipeReport::default();
         let mut handled_file_keys: HashSet<PathDedupKey> = HashSet::with_capacity(plan.files.len());
         let mut reported_preserved_keys: HashSet<PathDedupKey> = HashSet::new();
 
@@ -1077,7 +1102,7 @@ impl SecureWiper {
                 continue;
             }
 
-            if is_cancelled(cancel) {
+            if pre_overwrite_info.len == 0 && is_cancelled(cancel) {
                 return Err(StorageError::Cancelled);
             }
             match delete_open_file(wf, &fs_path) {
@@ -1211,7 +1236,7 @@ impl SecureWiper {
             }
         }
 
-        Ok(report)
+        Ok(())
     }
 
     pub fn wipe_folder(&self, dir: &Path) -> Result<(), StorageError> {
@@ -1264,6 +1289,94 @@ impl SecureWiper {
         }
         fs::remove_dir(&fs_dir)?;
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod cancellation_tests {
+    use super::*;
+    use std::cell::Cell;
+
+    thread_local! {
+        static WRITES: Cell<Option<usize>> = const { Cell::new(None) };
+    }
+
+    pub(super) fn after_write(cancel: Option<&AtomicBool>) {
+        if let Some(count) = WRITES.get() {
+            WRITES.set(Some(count + 1));
+            cancel.unwrap().store(true, Ordering::Relaxed);
+        }
+    }
+
+    fn sources(dir: &Path) -> (PackedWipePlan, Vec<u8>) {
+        let data = vec![42; WIPE_CHUNK + 1];
+        let mut plan = PackedWipePlan::default();
+        for name in ["first", "second"] {
+            let path = dir.join(name);
+            fs::write(&path, &data).unwrap();
+            let info = file_handle_info(&File::open(&path).unwrap()).unwrap();
+            plan.files.push(PackedFileRecord {
+                path,
+                identity: info.identity,
+                size: info.len,
+                sha256: Sha256::digest(&data).into(),
+            });
+        }
+        (plan, data)
+    }
+
+    #[test]
+    fn packed_cancel_reports_progress_and_finishes_only_the_current_pass() {
+        let dir = tempfile::tempdir().unwrap();
+        let (plan, data) = sources(dir.path());
+        let cancel = AtomicBool::new(true);
+        let wiper = SecureWiper::new(3);
+        let report = wiper.wipe_packed_plan(&plan, Some(&cancel)).unwrap();
+        assert!(report.cancelled && report.has_notices());
+        assert_eq!(report.wiped_files, 0);
+        for file in &plan.files {
+            assert!(fs::read(&file.path).unwrap() == data);
+        }
+
+        cancel.store(false, Ordering::Relaxed);
+        WRITES.set(Some(0));
+        let report = wiper.wipe_packed_plan(&plan, Some(&cancel)).unwrap();
+        assert_eq!(WRITES.take(), Some(2));
+        assert!(report.cancelled && report.errors.is_empty());
+        assert_eq!(report.wiped_files, 1);
+        assert!(!plan.files[0].path.exists());
+        assert!(fs::read(&plan.files[1].path).unwrap() == data);
+    }
+
+    #[test]
+    fn file_cancel_after_first_chunk_finishes_one_pass_and_deletes() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("file");
+        fs::write(&path, vec![42; WIPE_CHUNK + 1]).unwrap();
+        let cancel = AtomicBool::new(false);
+        WRITES.set(Some(0));
+        let outcome = SecureWiper::new(3)
+            .wipe_file_detailed(&path, Some(&cancel))
+            .unwrap();
+        assert_eq!(WRITES.take(), Some(2));
+        assert_eq!(outcome, FileWipeOutcome::Wiped);
+        assert!(!path.exists());
+    }
+
+    #[test]
+    fn folder_cancel_after_first_chunk_keeps_only_intact_files() {
+        let dir = tempfile::tempdir().unwrap();
+        let (plan, data) = sources(dir.path());
+        let cancel = AtomicBool::new(false);
+        WRITES.set(Some(0));
+        assert!(matches!(
+            SecureWiper::new(3).wipe_folder_cancellable(dir.path(), Some(&cancel)),
+            Err(StorageError::Cancelled)
+        ));
+        assert_eq!(WRITES.take(), Some(2));
+        let mut kept = plan.files.iter().filter(|rec| rec.path.exists());
+        assert!(fs::read(&kept.next().unwrap().path).unwrap() == data);
+        assert!(kept.next().is_none());
     }
 }
 

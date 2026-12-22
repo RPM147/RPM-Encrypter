@@ -118,7 +118,7 @@ impl UpdateArgs {
         tty: bool,
         pre_recovery: Option<impl FnOnce()>,
         pre_wipe: Option<impl FnOnce()>,
-    ) -> Result<(), StorageError> {
+    ) -> Result<i32, StorageError> {
         let split = self.files.split_mb.map(|n| n * MIB);
         if self.files.output.is_none() {
             self.files.vault = rpm_storage::replacement_path(&self.files.vault)?;
@@ -314,8 +314,16 @@ impl UpdateArgs {
         if let Some(hook) = pre_wipe {
             hook();
         }
+        let mut wipe_exit = 0;
         if let Some(plan) = &result.wipe_plan {
             if let Err(err) = result.verify_for_wipe(threads, Some(&cancel)) {
+                if matches!(
+                    err,
+                    StorageError::Cancelled | StorageError::Crypto(CryptoError::Cancelled)
+                ) {
+                    report_wipe_cancelled(stderr, "updated", 0);
+                    return Ok(1);
+                }
                 let _ = writeln!(
                     stderr,
                     "Vault updated. Post-update verification failed, skipping --wipe."
@@ -332,7 +340,7 @@ impl UpdateArgs {
             }
             let report =
                 SecureWiper::new(result.wipe_passes).wipe_packed_plan(plan, Some(&cancel))?;
-            emit_wipe_report(stderr, &report);
+            wipe_exit = emit_wipe_report(stderr, &report, "updated");
         }
         if self.runtime.json {
             writeln!(
@@ -365,7 +373,7 @@ impl UpdateArgs {
                 )?;
             }
         }
-        Ok(())
+        Ok(wipe_exit)
     }
 
     fn publish(

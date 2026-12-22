@@ -751,17 +751,11 @@ fn wipe_packed_plan_for_gui(
     cancel: &AtomicBool,
     lang: AppLanguage,
 ) -> (bool, Option<WipeReport>) {
-    if cancel.load(Ordering::Relaxed) {
-        return (true, None);
-    }
     let wiper = SecureWiper::new(wipe_passes);
     match wiper.wipe_packed_plan(plan, Some(cancel)) {
         Ok(report) => {
-            if cancel.load(Ordering::Relaxed) {
-                return (true, None);
-            }
             emit_wipe_report_logs(&report, tx, ctx, scope, lang);
-            (false, Some(report))
+            (report.cancelled, Some(report))
         }
         Err(err) if is_storage_cancelled(&err) => (true, None),
         Err(err) => {
@@ -773,6 +767,55 @@ fn wipe_packed_plan_for_gui(
             (cancel.load(Ordering::Relaxed), None)
         }
     }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn finish_secure_wipe(
+    status: &mut String,
+    plan: &PackedWipePlan,
+    passes: u8,
+    tx: &mpsc::Sender<WorkerUpdate>,
+    ctx: &egui::Context,
+    scope: Option<WorkerScope>,
+    cancel: &AtomicBool,
+    lang: AppLanguage,
+    verify: impl FnOnce() -> Result<(), StorageError>,
+    keys_match: impl FnOnce() -> bool,
+) -> bool {
+    let s = crate::i18n::strings(lang);
+    let verification = if cancel.load(Ordering::Relaxed) {
+        Err(StorageError::Cancelled)
+    } else {
+        let line = match lang {
+            AppLanguage::Tr => "Güvenli silme öncesi kasa diskten AEAD ile doğrulanıyor...",
+            AppLanguage::En => "Verifying written vault from disk (AEAD) before secure wipe...",
+        };
+        send_scoped(tx, ctx, scope, WorkerUpdate::Log(line.into()));
+        verify()
+    };
+    let (cancelled, report) = match verification {
+        Err(err) if is_storage_cancelled(&err) => (true, None),
+        Err(err) => {
+            status.push_str(&format!(". {} ({err})", s.upd_verify_failed));
+            return true;
+        }
+        Ok(()) if cancel.load(Ordering::Relaxed) => (true, None),
+        Ok(()) if !keys_match() => {
+            status.push_str(&format!(". {}", keyfile_changed(lang)));
+            return true;
+        }
+        Ok(()) => wipe_packed_plan_for_gui(plan, passes, tx, ctx, scope, cancel, lang),
+    };
+    if cancelled {
+        let count = report.as_ref().map_or(0, |r| r.wiped_files);
+        status.push_str(&format!(". {}", s.upd_wipe_cancelled));
+        status.push_str(&match lang {
+            AppLanguage::Tr => format!(" {count} kaynak dosya silindi."),
+            AppLanguage::En => format!(" Wiped {count} source file(s)."),
+        });
+    }
+    append_wipe_notice_suffix(status, report.as_ref(), lang);
+    cancelled || report.as_ref().is_none_or(WipeReport::has_notices)
 }
 
 fn append_wipe_notice_suffix(status: &mut String, report: Option<&WipeReport>, lang: AppLanguage) {
@@ -1129,103 +1172,7 @@ pub(crate) fn spawn_encrypt_scoped_with_keyfile_hash(
         .map(|(_, meta, parts, plan, verify)| (meta, parts, plan, secure_wipe.then_some(verify)));
         match res {
             Ok((meta, outputs, wipe_plan, verify_material)) => {
-                if cancel.load(Ordering::Relaxed) {
-                    send_scoped(
-                        &tx,
-                        &ctx,
-                        scope,
-                        WorkerUpdate::Error(cancelled_status_msg(lang)),
-                    );
-                    return;
-                }
                 let primary_out = outputs.first().cloned().unwrap_or(out_vault);
-                let mut wipe_report = None;
-                if secure_wipe {
-                    if let Some(material) = verify_material.as_ref() {
-                        let verify_log = match lang {
-                            AppLanguage::Tr => {
-                                "Güvenli silme öncesi kasa diskten AEAD ile doğrulanıyor..."
-                            }
-                            AppLanguage::En => {
-                                "Verifying written vault from disk (AEAD) before secure wipe..."
-                            }
-                        };
-                        send_scoped(&tx, &ctx, scope, WorkerUpdate::Log(verify_log.into()));
-                        if let Err(err) = verify_encrypted_vault_for_wipe(
-                            &primary_out,
-                            material,
-                            threads,
-                            Some(&cancel),
-                        ) {
-                            if is_storage_cancelled(&err) || cancel.load(Ordering::Relaxed) {
-                                send_scoped(
-                                    &tx,
-                                    &ctx,
-                                    scope,
-                                    WorkerUpdate::Error(cancelled_status_msg(lang)),
-                                );
-                            } else {
-                                let msg = match lang {
-                                    AppLanguage::Tr => format!(
-                                        "Güvenli silme iptal edildi — kasa doğrulaması başarısız (kaynak dosyalar korundu): {err}"
-                                    ),
-                                    AppLanguage::En => format!(
-                                        "Secure wipe aborted — post-encryption vault verification failed (source files preserved): {err}"
-                                    ),
-                                };
-                                send_scoped(&tx, &ctx, scope, WorkerUpdate::Error(msg));
-                            }
-                            return;
-                        }
-                    }
-                    if !keys_match() {
-                        let status = match lang {
-                            AppLanguage::Tr => {
-                                format!("Kasa oluşturuldu. {}", keyfile_changed(lang))
-                            }
-                            AppLanguage::En => format!("Vault created. {}", keyfile_changed(lang)),
-                        };
-                        send_scoped(
-                            &tx,
-                            &ctx,
-                            scope,
-                            WorkerUpdate::EncryptDone {
-                                status,
-                                output_path: primary_out,
-                            },
-                        );
-                        return;
-                    }
-                    drop(verify_material);
-                    let (cancelled, report) = wipe_packed_plan_for_gui(
-                        &wipe_plan,
-                        wipe_passes,
-                        &tx,
-                        &ctx,
-                        scope,
-                        &cancel,
-                        lang,
-                    );
-                    if cancelled {
-                        send_scoped(
-                            &tx,
-                            &ctx,
-                            scope,
-                            WorkerUpdate::Error(cancelled_status_msg(lang)),
-                        );
-                        return;
-                    }
-                    wipe_report = report;
-                }
-                if cancel.load(Ordering::Relaxed) {
-                    send_scoped(
-                        &tx,
-                        &ctx,
-                        scope,
-                        WorkerUpdate::Error(cancelled_status_msg(lang)),
-                    );
-                    return;
-                }
                 let vault_name = primary_out
                     .file_name()
                     .map(|s| s.to_string_lossy().into_owned())
@@ -1253,7 +1200,30 @@ pub(crate) fn spawn_encrypt_scoped_with_keyfile_hash(
                         }
                     }
                 };
-                append_wipe_notice_suffix(&mut status, wipe_report.as_ref(), lang);
+                let mut warning = false;
+                if let Some(material) = verify_material {
+                    warning = finish_secure_wipe(
+                        &mut status,
+                        &wipe_plan,
+                        wipe_passes,
+                        &tx,
+                        &ctx,
+                        scope,
+                        &cancel,
+                        lang,
+                        || {
+                            let result = verify_encrypted_vault_for_wipe(
+                                &primary_out,
+                                &material,
+                                threads,
+                                Some(&cancel),
+                            );
+                            drop(material);
+                            result
+                        },
+                        keys_match,
+                    );
+                }
                 send_scoped(
                     &tx,
                     &ctx,
@@ -1261,6 +1231,7 @@ pub(crate) fn spawn_encrypt_scoped_with_keyfile_hash(
                     WorkerUpdate::EncryptDone {
                         status,
                         output_path: primary_out,
+                        warning,
                     },
                 );
             }
@@ -1688,103 +1659,7 @@ pub(crate) fn spawn_encrypt_hidden_scoped_with_keyfile_hashes(
         });
         match res {
             Ok((summary, decoy_meta, hidden_meta, outputs, wipe_plan, verify_material)) => {
-                if cancel.load(Ordering::Relaxed) {
-                    send_scoped(
-                        &tx,
-                        &ctx,
-                        scope,
-                        WorkerUpdate::Error(cancelled_status_msg(lang)),
-                    );
-                    return;
-                }
                 let primary_out = outputs.first().cloned().unwrap_or(out_vault);
-                let mut wipe_report = None;
-                if secure_wipe {
-                    if let Some(material) = verify_material.as_ref() {
-                        let verify_log = match lang {
-                            AppLanguage::Tr => {
-                                "Güvenli silme öncesi kasa diskten AEAD ile doğrulanıyor..."
-                            }
-                            AppLanguage::En => {
-                                "Verifying written vault from disk (AEAD) before secure wipe..."
-                            }
-                        };
-                        send_scoped(&tx, &ctx, scope, WorkerUpdate::Log(verify_log.into()));
-                        if let Err(err) = verify_encrypted_vault_for_wipe(
-                            &primary_out,
-                            material,
-                            threads,
-                            Some(&cancel),
-                        ) {
-                            if is_storage_cancelled(&err) || cancel.load(Ordering::Relaxed) {
-                                send_scoped(
-                                    &tx,
-                                    &ctx,
-                                    scope,
-                                    WorkerUpdate::Error(cancelled_status_msg(lang)),
-                                );
-                            } else {
-                                let msg = match lang {
-                                    AppLanguage::Tr => format!(
-                                        "Güvenli silme iptal edildi — kasa doğrulaması başarısız (kaynak dosyalar korundu): {err}"
-                                    ),
-                                    AppLanguage::En => format!(
-                                        "Secure wipe aborted — post-encryption vault verification failed (source files preserved): {err}"
-                                    ),
-                                };
-                                send_scoped(&tx, &ctx, scope, WorkerUpdate::Error(msg));
-                            }
-                            return;
-                        }
-                    }
-                    if !keys_match() {
-                        let status = match lang {
-                            AppLanguage::Tr => {
-                                format!("Kasa oluşturuldu. {}", keyfile_changed(lang))
-                            }
-                            AppLanguage::En => format!("Vault created. {}", keyfile_changed(lang)),
-                        };
-                        send_scoped(
-                            &tx,
-                            &ctx,
-                            scope,
-                            WorkerUpdate::EncryptDone {
-                                status,
-                                output_path: primary_out,
-                            },
-                        );
-                        return;
-                    }
-                    drop(verify_material);
-                    let (cancelled, report) = wipe_packed_plan_for_gui(
-                        &wipe_plan,
-                        wipe_passes,
-                        &tx,
-                        &ctx,
-                        scope,
-                        &cancel,
-                        lang,
-                    );
-                    if cancelled {
-                        send_scoped(
-                            &tx,
-                            &ctx,
-                            scope,
-                            WorkerUpdate::Error(cancelled_status_msg(lang)),
-                        );
-                        return;
-                    }
-                    wipe_report = report;
-                }
-                if cancel.load(Ordering::Relaxed) {
-                    send_scoped(
-                        &tx,
-                        &ctx,
-                        scope,
-                        WorkerUpdate::Error(cancelled_status_msg(lang)),
-                    );
-                    return;
-                }
                 let vault_name = primary_out
                     .file_name()
                     .map(|s| s.to_string_lossy().into_owned())
@@ -1817,7 +1692,30 @@ pub(crate) fn spawn_encrypt_hidden_scoped_with_keyfile_hashes(
                         ),
                     }
                 };
-                append_wipe_notice_suffix(&mut status, wipe_report.as_ref(), lang);
+                let mut warning = false;
+                if let Some(material) = verify_material {
+                    warning = finish_secure_wipe(
+                        &mut status,
+                        &wipe_plan,
+                        wipe_passes,
+                        &tx,
+                        &ctx,
+                        scope,
+                        &cancel,
+                        lang,
+                        || {
+                            let result = verify_encrypted_vault_for_wipe(
+                                &primary_out,
+                                &material,
+                                threads,
+                                Some(&cancel),
+                            );
+                            drop(material);
+                            result
+                        },
+                        keys_match,
+                    );
+                }
                 send_scoped(
                     &tx,
                     &ctx,
@@ -1825,6 +1723,7 @@ pub(crate) fn spawn_encrypt_hidden_scoped_with_keyfile_hashes(
                     WorkerUpdate::EncryptDone {
                         status,
                         output_path: primary_out,
+                        warning,
                     },
                 );
             }
@@ -1916,6 +1815,7 @@ pub(crate) fn spawn_decrypt_scoped(
         cancel,
         scope,
         vaults,
+        0,
         use_recovery,
         secret,
         keyfile,
@@ -1935,6 +1835,7 @@ pub(crate) fn spawn_decrypt_scoped_with_options(
     cancel: Arc<AtomicBool>,
     scope: Option<WorkerScope>,
     vaults: Vec<PathBuf>,
+    completed: usize,
     use_recovery: bool,
     secret: Zeroizing<String>,
     keyfile: Option<PathBuf>,
@@ -1945,13 +1846,16 @@ pub(crate) fn spawn_decrypt_scoped_with_options(
     lang: AppLanguage,
 ) {
     spawn_guarded_worker(tx.clone(), ctx.clone(), scope, lang, move || {
+        let total = completed + vaults.len();
+        let cancelled_batch = |completed| {
+            if total > 1 {
+                WorkerUpdate::BatchDecryptCancelled { completed, total }
+            } else {
+                WorkerUpdate::Error(cancelled_status_msg(lang))
+            }
+        };
         if cancel.load(Ordering::Relaxed) {
-            send_scoped(
-                &tx,
-                &ctx,
-                scope,
-                WorkerUpdate::Error(cancelled_status_msg(lang)),
-            );
+            send_scoped(&tx, &ctx, scope, cancelled_batch(completed));
             return;
         }
         if vaults.len() > 1 && !only.is_empty() {
@@ -1994,19 +1898,14 @@ pub(crate) fn spawn_decrypt_scoped_with_options(
             None
         };
 
-        let mut ok_count = 0usize;
+        let mut ok_count = completed;
         let mut first_output: Option<PathBuf> = None;
         for (idx, vault) in vaults.iter().enumerate() {
             if idx > 0 {
                 approvals[0] = Default::default();
             }
             if cancel.load(Ordering::Relaxed) {
-                send_scoped(
-                    &tx,
-                    &ctx,
-                    scope,
-                    WorkerUpdate::Error(cancelled_status_msg(lang)),
-                );
+                send_scoped(&tx, &ctx, scope, cancelled_batch(ok_count));
                 return;
             }
             let root_out = output_dir.clone().unwrap_or_else(|| {
@@ -2026,7 +1925,7 @@ pub(crate) fn spawn_decrypt_scoped_with_options(
                 }
             };
 
-            let item = (vaults.len() > 1).then_some((idx + 1, vaults.len()));
+            let item = (total > 1).then_some((ok_count + 1, total));
             let progress = make_progress_cb(tx.clone(), ctx.clone(), scope, item);
 
             match decrypt_vault_v5_with_options(
@@ -2081,6 +1980,7 @@ pub(crate) fn spawn_decrypt_scoped_with_options(
                             retry: ExpensiveKdfRetry::Decrypt {
                                 only,
                                 vaults: remaining_vaults,
+                                completed: ok_count,
                                 use_recovery,
                                 secret,
                                 keyfile,
@@ -2092,12 +1992,7 @@ pub(crate) fn spawn_decrypt_scoped_with_options(
                     return;
                 }
                 Err(e) if is_storage_cancelled(&e) || cancel.load(Ordering::Relaxed) => {
-                    send_scoped(
-                        &tx,
-                        &ctx,
-                        scope,
-                        WorkerUpdate::Error(cancelled_status_msg(lang)),
-                    );
+                    send_scoped(&tx, &ctx, scope, cancelled_batch(ok_count));
                     return;
                 }
                 Err(e) => {
@@ -2106,17 +2001,7 @@ pub(crate) fn spawn_decrypt_scoped_with_options(
                 }
             }
         }
-        if cancel.load(Ordering::Relaxed) {
-            send_scoped(
-                &tx,
-                &ctx,
-                scope,
-                WorkerUpdate::Error(cancelled_status_msg(lang)),
-            );
-            return;
-        }
-
-        let reveal_target = if vaults.len() > 1 {
+        let reveal_target = if total > 1 {
             output_dir.or_else(|| {
                 vaults
                     .first()
@@ -2131,8 +2016,8 @@ pub(crate) fn spawn_decrypt_scoped_with_options(
             first_output.or(output_dir)
         };
         let status = match lang {
-            AppLanguage::Tr => format!("{ok_count}/{} kasa çözüldü", vaults.len()),
-            AppLanguage::En => format!("Decrypted {ok_count}/{} vault(s)", vaults.len()),
+            AppLanguage::Tr => format!("{ok_count}/{total} kasa çözüldü"),
+            AppLanguage::En => format!("Decrypted {ok_count}/{total} vault(s)"),
         };
         send_scoped(
             &tx,
@@ -3000,15 +2885,6 @@ pub(crate) fn spawn_selective_extract_scoped_with_options(
             Arc::clone(&cancel),
         ) {
             Ok(summary) => {
-                if cancel.load(Ordering::Relaxed) {
-                    send_scoped(
-                        &tx,
-                        &ctx,
-                        scope,
-                        WorkerUpdate::Error(cancelled_status_msg(lang)),
-                    );
-                    return;
-                }
                 let msg = match lang {
                     AppLanguage::Tr => format!(
                         "{} seçili dosya çıkarıldı -> {}",
@@ -3220,15 +3096,6 @@ pub(crate) fn spawn_rekey_scoped_with_options(
         ) {
             Ok(()) => {
                 log_split_backups(&primary_vault, lang, &tx, &ctx, scope);
-                if cancel.load(Ordering::Relaxed) {
-                    send_scoped(
-                        &tx,
-                        &ctx,
-                        scope,
-                        WorkerUpdate::Error(cancelled_status_msg(lang)),
-                    );
-                    return;
-                }
                 let status = match lang {
                     AppLanguage::Tr => {
                         format!("Anahtar güncelleme tamamlandı: {}", primary_vault.display())
@@ -3552,9 +3419,6 @@ pub(crate) fn spawn_repair_scoped(
         };
         let msg =
             match repair_vault_v5_with_threads(&primary_path, None, threads, Arc::clone(&cancel)) {
-                Ok(_r) if cancel.load(Ordering::Relaxed) => {
-                    WorkerUpdate::Error(s.repair_cancelled.into())
-                }
                 Ok(r) => WorkerUpdate::RepairDone {
                     text: match lang {
                         AppLanguage::Tr => format!(
@@ -3746,12 +3610,6 @@ pub(crate) fn spawn_split_vault_scoped(
             progress,
             Arc::clone(&cancel),
         ) {
-            Ok(_parts) if cancel.load(Ordering::Relaxed) => send_scoped(
-                &tx,
-                &ctx,
-                scope,
-                WorkerUpdate::Error(cancelled_status_msg(lang)),
-            ),
             Ok(parts) => {
                 let first_part = parts[0].clone();
                 let first_name = first_part
@@ -3817,12 +3675,6 @@ pub(crate) fn spawn_join_vault_scoped(
         }
         let progress = make_progress_cb(tx.clone(), ctx.clone(), scope, None);
         match join_vault_parts(&part, output_path.as_deref(), progress, Arc::clone(&cancel)) {
-            Ok(_) if cancel.load(Ordering::Relaxed) => send_scoped(
-                &tx,
-                &ctx,
-                scope,
-                WorkerUpdate::Error(cancelled_status_msg(lang)),
-            ),
             Ok((out_path, total_bytes)) => {
                 let out_name = out_path
                     .file_name()
@@ -4002,6 +3854,7 @@ pub(crate) fn spawn_queued_job_scoped(
                 cancel,
                 scope,
                 vaults,
+                0,
                 use_recovery,
                 secret,
                 keyfile,
@@ -4103,6 +3956,76 @@ mod tests {
     }
 
     #[test]
+    fn cancelled_decrypt_retry_counts_vaults_finished_before_the_prompt() {
+        let dir = tempfile::tempdir().unwrap();
+        let (tx, rx) = mpsc::channel();
+        spawn_decrypt_scoped_with_options(
+            Default::default(),
+            Default::default(),
+            tx,
+            Arc::new(AtomicBool::new(true)),
+            None,
+            vec![dir.path().join("last.vault")],
+            2,
+            false,
+            Zeroizing::new(String::new()),
+            None,
+            None,
+            Some(dir.path().to_owned()),
+            1,
+            Default::default(),
+            AppLanguage::En,
+        );
+        assert!(matches!(
+            rx.recv_timeout(Duration::from_secs(5)).unwrap(),
+            WorkerUpdate::BatchDecryptCancelled {
+                completed: 2,
+                total: 3
+            }
+        ));
+    }
+
+    #[test]
+    fn committed_wipe_status_keeps_vault_name_on_cancel_verification_or_keyfile_failure() {
+        let (tx, _rx) = mpsc::channel();
+        let ctx = egui::Context::default();
+        for lang in [AppLanguage::En, AppLanguage::Tr] {
+            for reason in ["cancel", "verify", "keyfile"] {
+                let mut status = "example.vault".to_owned();
+                let cancel = AtomicBool::new(reason == "cancel");
+                let warning = finish_secure_wipe(
+                    &mut status,
+                    &PackedWipePlan::default(),
+                    3,
+                    &tx,
+                    &ctx,
+                    None,
+                    &cancel,
+                    lang,
+                    || {
+                        assert_ne!(reason, "cancel");
+                        if reason == "verify" {
+                            return Err(StorageError::InvalidInput("verify failed".into()));
+                        }
+                        Ok(())
+                    },
+                    || false,
+                );
+                assert!(warning);
+                assert!(status.contains("example.vault"));
+                match reason {
+                    "cancel" => {
+                        assert!(status.contains(crate::i18n::strings(lang).upd_wipe_cancelled));
+                        assert!(status.contains('0'));
+                    }
+                    "verify" => assert!(status.contains("verify failed")),
+                    _ => assert!(status.contains(keyfile_changed(lang))),
+                }
+            }
+        }
+    }
+
+    #[test]
     fn packed_wipe_honors_cancel_without_deleting_files_or_logging_warning() {
         let dir = tempfile::tempdir().unwrap();
         let f1 = dir.path().join("first.txt");
@@ -4119,7 +4042,9 @@ mod tests {
         let plan = packed_plan_for_test(&[f1.clone(), sub.clone()], &dir.path().join("test.vault"));
         let (cancelled, report) =
             wipe_packed_plan_for_gui(&plan, 3, &tx, &ctx, None, &cancel, AppLanguage::En);
-        assert!(cancelled && report.is_none());
+        let report = report.unwrap();
+        assert!(cancelled && report.cancelled);
+        assert_eq!(report.wiped_files, 0);
         assert_eq!(std::fs::read(&f1).unwrap(), b"first");
         assert_eq!(std::fs::read(&f2).unwrap(), b"nested");
         assert!(
@@ -4161,7 +4086,15 @@ mod tests {
         let (cancelled, report) =
             wipe_packed_plan_for_gui(&plan, 3, &tx, &ctx, None, &cancel, AppLanguage::En);
         stopper.join().unwrap();
-        assert!(report.is_none());
+        let report = report.unwrap();
+        assert!(report.cancelled);
+        assert_eq!(
+            report.wiped_files,
+            files.iter().filter(|p| !p.exists()).count()
+        );
+        for file in files.iter().filter(|p| p.is_file()) {
+            assert!(std::fs::read(file).unwrap() == data);
+        }
         assert!(
             !files[0].exists(),
             "expected first file to be wiped before cancellation"
@@ -4409,6 +4342,7 @@ mod key_policy_tests {
                 Arc::default(),
                 None,
                 vaults,
+                0,
                 false,
                 Zeroizing::new("pw".into()),
                 None,
@@ -4554,35 +4488,23 @@ pub(crate) fn spawn_update_scoped(
         let mut status = s.upd_done.to_owned();
         let mut warning = false;
         if let Some(plan) = &result.wipe_plan {
-            if let Err(e) = result.verify_for_wipe(threads, Some(&cancel)) {
-                if is_storage_cancelled(&e) || cancel.load(Ordering::Relaxed) {
-                    status.push_str(&format!(". {}", s.upd_wipe_cancelled));
-                } else {
-                    warning = true;
-                    status.push_str(&format!(". {} ({e})", s.upd_verify_failed));
-                }
-            } else if !rpm_storage::workflow::keyfile_matches(
-                request.keyfile.as_deref(),
-                keyfile.as_ref(),
-            ) {
-                warning = true;
-                status.push_str(&format!(". {}", keyfile_changed(lang)));
-            } else {
-                let (cancelled, report) = wipe_packed_plan_for_gui(
-                    plan,
-                    result.wipe_passes,
-                    &tx,
-                    &ctx,
-                    scope,
-                    &cancel,
-                    lang,
-                );
-                warning = cancelled || report.as_ref().is_none_or(|r| r.has_notices());
-                if cancelled {
-                    status.push_str(&format!(". {}", s.status_cancelled));
-                }
-                append_wipe_notice_suffix(&mut status, report.as_ref(), lang);
-            }
+            warning = finish_secure_wipe(
+                &mut status,
+                plan,
+                result.wipe_passes,
+                &tx,
+                &ctx,
+                scope,
+                &cancel,
+                lang,
+                || result.verify_for_wipe(threads, Some(&cancel)),
+                || {
+                    rpm_storage::workflow::keyfile_matches(
+                        request.keyfile.as_deref(),
+                        keyfile.as_ref(),
+                    )
+                },
+            );
         }
         if result.skipped_entries > 0 {
             warning = true;

@@ -2245,6 +2245,7 @@ fn split_volumes_presets_profiles_estimator_drop_dedup_workers_and_i18n() {
             WorkerUpdate::EncryptDone {
                 status,
                 output_path,
+                warning: false,
             } => {
                 assert!(status.contains("2 part(s)"), "status: {status}");
                 break output_path;

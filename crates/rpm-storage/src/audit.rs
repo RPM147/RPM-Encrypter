@@ -368,7 +368,8 @@ impl AuditEntry {
             self.rs_repaired_bytes = rep.repaired_bytes;
             self.header_repaired = rep.header_repaired;
             self.recheck_target(root, false)?;
-            let (post, parts) = check(&self.path, opts.threads, Some(cancel))?;
+            // The repair is on disk. Finish its parity check before stopping the batch.
+            let (post, parts) = check(&self.path, opts.threads, None)?;
             self.split_parts = parts;
             self.file_size = post.file_size;
             self.sha256 = Some(post.sha256_hex);
@@ -391,6 +392,7 @@ impl AuditEntry {
 }
 
 /// Progress is reported at vault boundaries. Payload bytes are never retained.
+/// Cancellation after a repair returns the report for the completed vaults.
 pub fn audit_paths(
     paths: &[PathBuf],
     opts: &AuditOptions,
@@ -401,7 +403,9 @@ pub fn audit_paths(
     let targets = discover(paths, opts, &cancel, &mut report)?;
     let total = targets.len();
     for target in targets {
-        cancelled(&cancel)?;
+        if cancel.load(Ordering::Relaxed) {
+            break;
+        }
         progress(AuditProgress {
             vaults_done: report.scanned_count,
             vaults_total: total,
@@ -409,7 +413,9 @@ pub fn audit_paths(
             current_bytes: 0,
             current_total: target.size,
         });
-        cancelled(&cancel)?;
+        if cancel.load(Ordering::Relaxed) {
+            break;
+        }
         let mut entry = AuditEntry {
             path: target.path,
             status: IoError,
@@ -430,12 +436,17 @@ pub fn audit_paths(
                 err,
                 StorageError::Cancelled | StorageError::Crypto(rpm_core::CryptoError::Cancelled)
             ) {
+                if report.repaired_count > 0 {
+                    break;
+                }
                 return Err(StorageError::Cancelled);
             }
             entry.message.zeroize();
             entry.message = err.to_string();
         }
-        cancelled(&cancel)?;
+        if entry.status != Repaired && cancel.load(Ordering::Relaxed) {
+            break;
+        }
         progress(AuditProgress {
             vaults_done: report.scanned_count + 1,
             vaults_total: total,
@@ -445,6 +456,8 @@ pub fn audit_paths(
         });
         report.push(entry);
     }
-    cancelled(&cancel)?;
+    if report.repaired_count == 0 {
+        cancelled(&cancel)?;
+    }
     Ok(report)
 }

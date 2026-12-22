@@ -284,7 +284,12 @@ fn in_place_symlink_targets_real_vault_and_reports_primary_path() {
                     let source = dir.path().join("extra");
                     fs::write(&source, b"new").unwrap();
                     let result = update_vault_v5(add(&link, &source)).unwrap();
-                    assert_eq!(result.output_path, parts[0]);
+                    // The resolved path can spell a short folder name in full.
+                    assert!(!result.output_path.is_symlink());
+                    assert_eq!(
+                        fs::canonicalize(&result.output_path).unwrap(),
+                        fs::canonicalize(&parts[0]).unwrap()
+                    );
                     let unlocked = rpm_core::unlock_seekable(
                         &mut open_vault_reader(&parts[0]).unwrap(),
                         auth(b"pw"),

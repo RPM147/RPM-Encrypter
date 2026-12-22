@@ -129,7 +129,13 @@ fn update_and_rekey_discover_the_target_of_a_numbered_symlink() {
     );
     assert_eq!(status, 0);
     let json: serde_json::Value = serde_json::from_slice(&out).unwrap();
-    assert_eq!(json["output_path"], vault.to_str().unwrap());
+    // The resolved path can spell a short folder name such as RUNNER~1 in full.
+    let reported = Path::new(json["output_path"].as_str().unwrap());
+    assert!(!reported.is_symlink());
+    assert_eq!(
+        fs::canonicalize(reported).unwrap(),
+        fs::canonicalize(&vault).unwrap()
+    );
     let status = rpm_cli::run_cli_args(
         ["cli", "rekey", link.to_str().unwrap(), "--password-stdin"],
         &mut Cursor::new("pw\nNewKeyPass!123\n"),

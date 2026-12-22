@@ -1,0 +1,252 @@
+# Slow checks: other file systems, many kills, long fuzzing and the Linux window.
+# Weekly, by hand, and before every release.
+name: Hardening
+
+on:
+  schedule:
+    - cron: '17 3 * * 1'
+  workflow_dispatch:
+    inputs:
+      fuzz_seconds:
+        description: Seconds per fuzz target
+        default: '900'
+
+permissions:
+  contents: read
+
+concurrency:
+  group: hardening-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  CARGO_PROFILE_TEST_DEBUG: '0'
+  CARGO_PROFILE_DEV_DEBUG: '0'
+  RPM_KILL_SEED: ${{ github.run_id }}
+  RPM_FUZZ_SEED: ${{ github.run_id }}
+
+jobs:
+  windows-disks:
+    runs-on: windows-latest
+    timeout-minutes: 90
+    env:
+      RPM_KILL_POINTS: '15'
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - run: cargo test --locked -p rpm-cli --no-run
+
+      - name: Create exFAT and FAT32 disks and a network share
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          foreach ($disk in @(@('exfat', 'X'), @('fat32', 'Y'))) {
+            $fs, $letter = $disk
+            @"
+          create vdisk file="$env:RUNNER_TEMP\$fs.vhdx" maximum=12288 type=expandable
+          attach vdisk
+          create partition primary
+          format fs=$fs quick label=RPM$fs
+          assign letter=$letter
+          "@ | Set-Content "$fs.txt"
+            diskpart /s "$fs.txt"
+            if ($LASTEXITCODE -ne 0) { throw "diskpart failed for $fs" }
+            $found = (Get-Volume -DriveLetter $letter).FileSystem
+            if ($found -ne $fs) { throw "Expected $fs, found '$found'" }
+          }
+          New-Item -ItemType Directory "$env:RUNNER_TEMP\share" | Out-Null
+          New-SmbShare -Name rpmtest -Path "$env:RUNNER_TEMP\share" -FullAccess "$env:USERDOMAIN\$env:USERNAME" | Out-Null
+          'ok' | Set-Content '\\localhost\rpmtest\probe'
+
+      - name: exFAT
+        shell: pwsh
+        run: ./scripts/test-on-disk.ps1 -Root 'X:\' -Name 'Windows exFAT'
+      - name: FAT32
+        if: ${{ !cancelled() }}
+        shell: pwsh
+        run: ./scripts/test-on-disk.ps1 -Root 'Y:\' -Name 'Windows FAT32'
+      - name: Network share
+        if: ${{ !cancelled() }}
+        shell: pwsh
+        run: ./scripts/test-on-disk.ps1 -Root '\\localhost\rpmtest' -Name 'Windows SMB'
+
+      - name: Unplug a disk during a replacement
+        if: ${{ !cancelled() }}
+        shell: pwsh
+        run: |
+          $failed = @()
+          foreach ($disk in @(@('exfat', 'X'), @('fat32', 'Y'))) {
+            $fs, $letter = $disk
+            $env:RPM_TEST_ROOT = "${letter}:\"
+            cargo test --locked -p rpm-cli --test remount before_detach -- --ignored
+            if ($LASTEXITCODE -ne 0) { $failed += "$fs before"; continue }
+            Dismount-DiskImage "$env:RUNNER_TEMP\$fs.vhdx" | Out-Null
+            if (Test-Path "${letter}:\") { throw "$fs is still attached" }
+            Mount-DiskImage "$env:RUNNER_TEMP\$fs.vhdx" | Out-Null
+            if (-not (Test-Path "${letter}:\remount")) { throw "$fs did not come back as ${letter}:" }
+            cargo test --locked -p rpm-cli --test remount after_attach -- --ignored
+            if ($LASTEXITCODE -ne 0) { $failed += "$fs after" }
+          }
+          if ($failed) { throw "Failed: $($failed -join ', ')" }
+
+  linux-disks:
+    runs-on: ubuntu-latest
+    timeout-minutes: 90
+    env:
+      RPM_KILL_POINTS: '15'
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - run: cargo test --locked -p rpm-cli --no-run
+
+      - name: Create exFAT, FAT32, network and FUSE disks
+        run: |
+          set -eux
+          sudo apt-get update -o Acquire::Retries=3
+          sudo apt-get install -y -o Acquire::Retries=3 exfatprogs dosfstools exfat-fuse samba cifs-utils
+          sudo modprobe exfat && sudo modprobe cifs || {
+            sudo apt-get install -y "linux-modules-extra-$(uname -r)"
+            sudo modprobe exfat
+            sudo modprobe cifs
+          }
+          sudo mkdir -p /disks/{exfat,vfat,fuse,cifs,share}
+          sudo chown "$USER" /disks /disks/share
+          owner="uid=$(id -u),gid=$(id -g)"
+          for fs in exfat vfat fuse; do truncate -s 12G "/disks/$fs.img"; done
+          mkfs.exfat /disks/exfat.img
+          mkfs.exfat /disks/fuse.img
+          mkfs.vfat -F 32 /disks/vfat.img
+          sudo mount -t exfat -o "loop,$owner" /disks/exfat.img /disks/exfat
+          sudo mount -t vfat -o "loop,$owner" /disks/vfat.img /disks/vfat
+          loop=$(sudo losetup --find --show /disks/fuse.img)
+          sudo mount.exfat-fuse -o "allow_other,$owner" "$loop" /disks/fuse
+          printf '[global]\nserver role = standalone server\n[rpmtest]\npath = /disks/share\nread only = no\n' | sudo tee /etc/samba/smb.conf
+          password=$(openssl rand -hex 12)
+          printf '%s\n%s\n' "$password" "$password" | sudo smbpasswd -s -a "$USER"
+          sudo systemctl restart smbd
+          sudo mount -t cifs -o "username=$USER,password=$password,$owner" //localhost/rpmtest /disks/cifs
+          findmnt -no FSTYPE /disks/exfat | grep -x exfat
+          findmnt -no FSTYPE /disks/vfat | grep -x vfat
+          findmnt -no FSTYPE /disks/cifs | grep -x cifs
+          findmnt -no FSTYPE /disks/fuse | grep fuse
+          for fs in exfat vfat cifs fuse; do touch "/disks/$fs/probe"; done
+
+      - name: exFAT
+        shell: pwsh
+        run: ./scripts/test-on-disk.ps1 -Root /disks/exfat -Name 'Linux exFAT'
+      - name: FAT32
+        if: ${{ !cancelled() }}
+        shell: pwsh
+        run: ./scripts/test-on-disk.ps1 -Root /disks/vfat -Name 'Linux FAT32'
+      - name: Network share
+        if: ${{ !cancelled() }}
+        shell: pwsh
+        run: ./scripts/test-on-disk.ps1 -Root /disks/cifs -Name 'Linux CIFS'
+      - name: FUSE without hard links
+        if: ${{ !cancelled() }}
+        shell: pwsh
+        run: ./scripts/test-on-disk.ps1 -Root /disks/fuse -Name 'Linux FUSE exFAT'
+
+      - name: Unplug a disk during a replacement
+        if: ${{ !cancelled() }}
+        run: |
+          set -u
+          owner="uid=$(id -u),gid=$(id -g)"
+          failed=
+          for fs in exfat vfat; do
+            export RPM_TEST_ROOT=/disks/$fs
+            cargo test --locked -p rpm-cli --test remount before_detach -- --ignored || { failed="$failed $fs-before"; continue; }
+            sudo umount "/disks/$fs"
+            # A different device number, as after plugging a disk in again.
+            sudo losetup --find --show /etc/hostname
+            sudo mount -t "$fs" -o "loop,$owner" "/disks/$fs.img" "/disks/$fs"
+            cargo test --locked -p rpm-cli --test remount after_attach -- --ignored || failed="$failed $fs-after"
+          done
+          test -z "$failed" || { echo "Failed:$failed"; exit 1; }
+
+  long-tests:
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 90
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, windows-latest]
+    env:
+      RPM_KILL_POINTS: '100'
+      RPM_FUZZ_ITERS: '20000'
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - name: Malformed inputs
+        run: cargo test --locked -p rpm-core -p rpm-storage --test fuzz_malformed_inputs --test fuzz_storage_inputs -- --nocapture
+      - name: Kill every command at 100 moments
+        if: ${{ !cancelled() }}
+        run: cargo test --locked -p rpm-cli --test kill_matrix -- --nocapture
+
+  fuzz:
+    runs-on: ubuntu-latest
+    timeout-minutes: 90
+    strategy:
+      fail-fast: false
+      matrix:
+        target: [vault_container, archive, split_journal, metadata, text_inputs]
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@nightly
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: fuzz
+      - run: cargo install cargo-fuzz --version 0.13.2 --locked
+      - name: Continue with the inputs found earlier
+        uses: actions/cache@v4
+        with:
+          path: fuzz/corpus/${{ matrix.target }}
+          key: corpus-${{ matrix.target }}-${{ github.run_id }}
+          restore-keys: corpus-${{ matrix.target }}-
+      - run: cargo run --locked --manifest-path fuzz/Cargo.toml --bin seeds -- fuzz/corpus
+      - name: Fuzz
+        env:
+          TMPDIR: /dev/shm
+          SECONDS_PER_TARGET: ${{ inputs.fuzz_seconds || '900' }}
+        run: |
+          cargo fuzz run ${{ matrix.target }} -- \
+            -max_total_time="$SECONDS_PER_TARGET" -timeout=20 -rss_limit_mb=2048 -max_len=200000 -print_final_stats=1
+      - uses: actions/upload-artifact@v7
+        if: failure()
+        with:
+          name: crash-${{ matrix.target }}
+          path: fuzz/artifacts/${{ matrix.target }}
+          if-no-files-found: ignore
+
+  linux-window:
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - name: Install a virtual screen and GUI libraries
+        run: |
+          sudo apt-get update -o Acquire::Retries=3
+          sudo apt-get install -y -o Acquire::Retries=3 libgtk-3-dev libxcb-render0-dev libxcb-shape0-dev libxcb-xfixes0-dev libxkbcommon-dev libgl1-mesa-dev \
+            xvfb openbox xdotool wmctrl imagemagick libgl1-mesa-dri
+      - run: cargo build --locked -p rpm-gui -p rpm-cli
+      - name: Open and close the window
+        run: xvfb-run -a -s '-screen 0 1280x900x24' bash scripts/check-linux-window.sh
+      - uses: actions/upload-artifact@v7
+        if: ${{ !cancelled() }}
+        with:
+          name: linux-window
+          path: window/*.png

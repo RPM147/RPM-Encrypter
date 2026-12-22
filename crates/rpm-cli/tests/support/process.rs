@@ -170,23 +170,37 @@ impl Drop for Running {
 }
 
 /// A test folder. Commands run inside it, so relative names are enough.
-pub struct Case(tempfile::TempDir);
+pub struct Case {
+    path: PathBuf,
+    _delete: Option<tempfile::TempDir>,
+}
 
 impl Case {
     pub fn new() -> Self {
         let mut builder = tempfile::Builder::new();
         builder.prefix("rpm-process-");
-        Self(
-            match std::env::var_os("RPM_TEST_ROOT") {
-                Some(root) => builder.tempdir_in(root),
-                None => builder.tempdir(),
-            }
-            .unwrap(),
-        )
+        let dir = match std::env::var_os("RPM_TEST_ROOT") {
+            Some(root) => builder.tempdir_in(root),
+            None => builder.tempdir(),
+        }
+        .unwrap();
+        Self {
+            path: dir.path().to_owned(),
+            _delete: Some(dir),
+        }
+    }
+
+    /// A folder that stays after the test.
+    pub fn keep(path: PathBuf) -> Self {
+        fs::create_dir_all(&path).unwrap();
+        Self {
+            path,
+            _delete: None,
+        }
     }
 
     pub fn path(&self, name: impl AsRef<Path>) -> PathBuf {
-        self.0.path().join(name)
+        self.path.join(name)
     }
 
     pub fn write(&self, name: &str, data: impl AsRef<[u8]>) -> PathBuf {
@@ -264,7 +278,7 @@ impl Case {
         let mut command = Command::new(cli());
         command
             .args(args)
-            .current_dir(self.0.path())
+            .current_dir(&self.path)
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped());

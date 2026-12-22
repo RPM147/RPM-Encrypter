@@ -1209,6 +1209,27 @@ fn current_id(path: &Path) -> io::Result<PartId> {
     }
     part_id(&File::open(path)?)
 }
+/// Size and a hash of both ends of a part. Encrypted data makes this distinctive.
+fn part_print(path: &Path) -> io::Result<String> {
+    use sha2::{Digest, Sha256};
+    const END: u64 = 4096;
+    let mut file = File::open(path)?;
+    let len = file.metadata()?.len();
+    let mut ends = Vec::new();
+    (&mut file).take(END).read_to_end(&mut ends)?;
+    file.seek(SeekFrom::Start(len.saturating_sub(END)))?;
+    file.take(END).read_to_end(&mut ends)?;
+    Ok(format!("{len}:{:x}", Sha256::digest(&ends)))
+}
+
+/// Whether `path` still is the recorded part. On FAT32, exFAT and network drives a file can get
+/// a new identity from a rename or when the disk is connected again, so its content decides then.
+/// Journals of older versions have no prints.
+fn is_same_part(path: &Path, id: PartId, print: Option<&String>) -> io::Result<bool> {
+    Ok(current_id(path)? == id
+        || print.is_some_and(|p| part_print(path).is_ok_and(|now| now == *p)))
+}
+
 fn conflict() -> io::Error {
     io::Error::new(
         io::ErrorKind::AlreadyExists,
@@ -1441,7 +1462,16 @@ impl SplitVolumeWriter {
             },
             ids: Some(self.ids.clone()),
             originals: self.originals.clone(),
+            prints: staged
+                .iter()
+                .map(|(path, _)| part_print(path))
+                .collect::<io::Result<_>>()?,
+            original_prints: to_backup
+                .iter()
+                .map(|path| part_print(path).map_err(crate::vault_lock::input_error))
+                .collect::<io::Result<_>>()?,
         };
+        let prints = &journal.prints;
         // Without a journal, backups of an earlier replacement are only the unfinished end of
         // its cleanup. They would occupy the names needed below.
         let mut obsolete_backups = if to_backup.is_empty() {
@@ -1516,6 +1546,7 @@ impl SplitVolumeWriter {
                     &backed_up,
                     &jp,
                     &self.ids,
+                    prints,
                     &mut rename_fn,
                     &mut remove_fn,
                 ));
@@ -1525,9 +1556,9 @@ impl SplitVolumeWriter {
 
         // Step C: Promote every new staged part into its final destination; on any failure,
         // remove already-promoted new parts and restore every backed-up original part.
-        for ((staging, final_path), id) in staged.iter().zip(&self.ids) {
-            let promote = current_id(staging).and_then(|actual| {
-                if actual == *id {
+        for (((staging, final_path), id), print) in staged.iter().zip(&self.ids).zip(prints) {
+            let promote = is_same_part(staging, *id, Some(print)).and_then(|same| {
+                if same {
                     rename_fn(staging, final_path)
                 } else {
                     Err(conflict())
@@ -1540,6 +1571,7 @@ impl SplitVolumeWriter {
                     &backed_up,
                     &jp,
                     &self.ids,
+                    prints,
                     &mut rename_fn,
                     &mut remove_fn,
                 ));
@@ -1556,6 +1588,7 @@ impl SplitVolumeWriter {
                 &backed_up,
                 &jp,
                 &self.ids,
+                prints,
                 &mut rename_fn,
                 &mut remove_fn,
             ));
@@ -1614,13 +1647,14 @@ fn rollback_error(
     backups: &[(PathBuf, PathBuf)],
     journal: &Path,
     ids: &[PartId],
+    prints: &[String],
     rename: &mut impl FnMut(&Path, &Path) -> io::Result<()>,
     remove: &mut impl FnMut(&Path) -> io::Result<()>,
 ) -> StorageError {
     // Stop before consuming further backups if cleanup fails. Recovery is idempotent.
     let rollback = (|| -> io::Result<()> {
-        for (path, id) in published.iter().zip(ids).rev() {
-            if current_id(path)? != *id {
+        for ((path, id), print) in published.iter().zip(ids).zip(prints).rev() {
+            if !is_same_part(path, *id, Some(print))? {
                 return Err(conflict());
             }
             remove(path)?;
@@ -1769,6 +1803,10 @@ struct Publication {
     ids: Option<Vec<PartId>>,
     #[serde(default)]
     originals: Vec<PartId>,
+    #[serde(default)]
+    prints: Vec<String>,
+    #[serde(default)]
+    original_prints: Vec<String>,
 }
 
 fn journal_leaf(path: &Path) -> PathBuf {
@@ -1906,6 +1944,8 @@ pub fn recover_split_volume(journal_path: &Path) -> Result<(usize, Option<PathBu
         plan: mut j,
         ids,
         originals,
+        prints,
+        original_prints,
     } = serde_json::from_slice(&bytes)?;
     if j.pairs.is_empty() && ids.is_none() {
         return Err(bad_journal());
@@ -1918,18 +1958,24 @@ pub fn recover_split_volume(journal_path: &Path) -> Result<(usize, Option<PathBu
         .collect::<Result<Vec<_>, _>>()?;
     let mut restored = 0;
     if let Some(ids) = &ids {
-        if ids.len() != j.promoted_targets.len() || originals.len() != j.pairs.len() {
+        let fits = |prints: &[String], parts: usize| prints.is_empty() || prints.len() == parts;
+        if ids.len() != j.promoted_targets.len()
+            || originals.len() != j.pairs.len()
+            || !fits(&prints, ids.len())
+            || !fits(&original_prints, originals.len())
+        {
             return Err(bad_journal());
         }
         for (i, (orig, bak)) in j.pairs.iter().enumerate() {
-            if current_id(if present[i] { bak } else { orig })? != originals[i] {
+            let part = if present[i] { bak } else { orig };
+            if !is_same_part(part, originals[i], original_prints.get(i))? {
                 return Err(conflict().into());
             }
         }
         for (i, path) in j.promoted_targets.iter().enumerate() {
             if present.get(i).copied().unwrap_or(true)
                 && regular_or_missing(path)?
-                && current_id(path)? != ids[i]
+                && !is_same_part(path, ids[i], prints.get(i))?
             {
                 return Err(conflict().into());
             }
@@ -2827,6 +2873,89 @@ mod journal_guards {
         assert_eq!(recover_split_journal(&jp).unwrap(), 1);
         assert_eq!(fs::read(orig).unwrap(), b"old");
         assert_eq!(recover_split_journal(&jp).unwrap(), 0);
+    }
+
+    /// FAT32 and network drives can give a renamed file a new identity.
+    fn rename_with_new_id(from: &Path, to: &Path) -> io::Result<()> {
+        fs::copy(from, to)?;
+        fs::remove_file(from)
+    }
+
+    #[test]
+    fn rollback_and_recovery_work_when_file_identities_change() {
+        // Fail at every rename. The second value also stops the rollback, like a lost disk.
+        for fail_at in 1..=5 {
+            for rollback_fails in [false, true] {
+                let dir = tempfile::tempdir().unwrap();
+                let base = dir.path().join("a.vault");
+                let parts = [split_part_path(&base, 1), split_part_path(&base, 2)];
+                for (p, data) in parts.iter().zip([b"old1", b"old2"]) {
+                    fs::write(p, data).unwrap();
+                }
+                let mut w =
+                    SplitVolumeWriter::new(&base, MIN_SPLIT_PART_SIZE, false, None).unwrap();
+                w.run_hex = publication_id(&base);
+                w.write_all(&vec![22; 2 * MIN_SPLIT_PART_SIZE as usize + 5])
+                    .unwrap();
+                let mut n = 0;
+                w.commit_with_ops(
+                    &parts,
+                    |a, b| {
+                        n += 1;
+                        if n == fail_at || (rollback_fails && n > fail_at) {
+                            Err(io::ErrorKind::PermissionDenied.into())
+                        } else {
+                            rename_with_new_id(a, b)
+                        }
+                    },
+                    |p| {
+                        if rollback_fails {
+                            Err(io::ErrorKind::PermissionDenied.into())
+                        } else {
+                            fs::remove_file(p)
+                        }
+                    },
+                )
+                .unwrap_err();
+                // Connecting the disk again changes every identity.
+                let again = tempfile::tempdir().unwrap();
+                for entry in fs::read_dir(dir.path()).unwrap() {
+                    let entry = entry.unwrap();
+                    fs::copy(entry.path(), again.path().join(entry.file_name())).unwrap();
+                }
+                let base = again.path().join("a.vault");
+                let journal = publication_path(&base);
+                assert_eq!(journal.exists(), rollback_fails, "{fail_at}");
+                recover_split_journal(&journal).unwrap();
+                let read = |n| fs::read(split_part_path(&base, n));
+                assert_eq!(read(1).unwrap(), b"old1", "{fail_at} {rollback_fails}");
+                assert_eq!(read(2).unwrap(), b"old2", "{fail_at} {rollback_fails}");
+                assert!(read(3).is_err() && !journal.exists());
+            }
+        }
+    }
+
+    #[test]
+    fn recovery_never_deletes_a_different_file_with_a_changed_identity() {
+        let dir = tempfile::tempdir().unwrap();
+        let base = dir.path().join("a.vault");
+        let part = split_part_path(&base, 1);
+        fs::write(&part, b"old").unwrap();
+        let mut w = SplitVolumeWriter::new(&base, MIN_SPLIT_PART_SIZE, false, None).unwrap();
+        w.run_hex = publication_id(&base);
+        w.write_all(b"new").unwrap();
+        w.commit_with_ops(
+            std::slice::from_ref(&part),
+            |a, b| fs::rename(a, b),
+            |_| Err(io::ErrorKind::PermissionDenied.into()),
+        )
+        .unwrap_err();
+        fs::remove_file(&part).unwrap();
+        fs::write(&part, b"foreign").unwrap();
+        let journal = publication_path(&base);
+        recover_split_journal(&journal).unwrap_err();
+        assert_eq!(fs::read(&part).unwrap(), b"foreign");
+        assert!(journal.exists());
     }
 
     #[test]

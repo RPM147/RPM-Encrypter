@@ -43,6 +43,29 @@ fn has_temp_artifacts(dir: &Path) -> bool {
 }
 
 #[test]
+fn dated_copy_is_a_whole_vault_and_does_not_join_the_split_set() {
+    let dir = tempfile::tempdir().unwrap();
+    let vault = dir.path().join("a.vault");
+    fs::write(&vault, deterministic_bytes(150_000, 3)).unwrap();
+    let copy = dir.path().join("a.vault.20241231");
+    fs::copy(&vault, &copy).unwrap();
+    assert!(!open_vault_reader(&copy).unwrap().is_split());
+
+    let parts = split_vault_file(
+        &vault,
+        None,
+        MIN_SPLIT_PART_SIZE,
+        Arc::new(|_, _| {}),
+        Arc::default(),
+    )
+    .unwrap();
+    assert_eq!(parts.len(), 3);
+    let set = discover_split_parts(&parts[0]).unwrap().unwrap();
+    assert_eq!(set.part_paths(), parts);
+    assert!(discover_split_parts(&copy).unwrap().is_none());
+}
+
+#[test]
 fn split_path_parsing_stems_and_non_split_numeric_extensions() {
     assert_eq!(
         parse_split_part_path(Path::new("Archive.vault.001")),

@@ -490,12 +490,13 @@ pub fn split_part_path(base: &Path, part_index_1based: usize) -> PathBuf {
 
 /// Parse a trailing canonical numeric part suffix (`.001`..`.999`, `.1000`, ...).
 /// Returns `(base_path, 1_based_index)` if `path` matches the canonical split suffix format.
+/// Six or more digits are not a part number, but for example the date in `a.vault.20241231`.
 pub fn parse_split_part_path(path: &Path) -> Option<(PathBuf, usize)> {
     let file_name = path.file_name()?.to_str()?;
     let (base_name, suffix) = file_name.rsplit_once('.')?;
     if base_name.is_empty()
         || base_name.bytes().all(|b| b == b'.')
-        || suffix.len() < 3
+        || !(3..=5).contains(&suffix.len())
         || !suffix.bytes().all(|b| b.is_ascii_digit())
     {
         return None;

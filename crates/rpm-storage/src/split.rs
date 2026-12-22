@@ -1441,6 +1441,18 @@ impl SplitVolumeWriter {
             ids: Some(self.ids.clone()),
             originals: self.originals.clone(),
         };
+        // Without a journal, backups of an earlier replacement are only the unfinished end of
+        // its cleanup. They would occupy the names needed below.
+        let mut obsolete_backups = if to_backup.is_empty() {
+            Vec::new()
+        } else {
+            leftover_split_backups(&self.base_target)?
+        };
+        obsolete_backups.retain(|path| {
+            let tag = format!(".rpm_bak_{}.", self.run_hex);
+            path.file_name()
+                .is_some_and(|name| name.to_string_lossy().contains(&tag))
+        });
         let bytes = serde_json::to_vec(&journal)?;
         crate::atomic::atomic_write_private_new(&jp, |w| {
             w.write_all(&bytes)?;
@@ -1460,13 +1472,27 @@ impl SplitVolumeWriter {
         };
         // Revalidate after taking the exclusive journal, before moving any part.
         let ready = (|| -> io::Result<()> {
-            for ((orig, bak), id) in planned_backups.iter().zip(&self.originals) {
-                if (self.lock.is_none() && current_id(orig)? != *id) || bak.try_exists()? {
+            for ((orig, _), id) in planned_backups.iter().zip(&self.originals) {
+                if self.lock.is_none() && current_id(orig)? != *id {
                     return Err(conflict());
                 }
             }
             for (_, path) in staged.iter().skip(to_backup.len()) {
                 if path.try_exists()? {
+                    return Err(conflict());
+                }
+            }
+            for path in &obsolete_backups {
+                unlink_result(fs::remove_file(path)).map_err(|err| {
+                    let path = path.display();
+                    io::Error::new(
+                        err.kind(),
+                        format!("Old backup part could not be deleted / Eski yedek parça silinemedi: {path}: {err}"),
+                    )
+                })?;
+            }
+            for (_, bak) in &planned_backups {
+                if bak.try_exists()? {
                     return Err(conflict());
                 }
             }
@@ -2251,6 +2277,55 @@ mod tests {
             Auth::RecoveryKey(opts.recovery_key.as_ref().unwrap())
         )
         .is_err());
+    }
+
+    #[test]
+    fn backups_of_a_finished_replacement_do_not_block_the_next_one() {
+        use rpm_core::{EncryptOptions, KdfParams};
+        let dir = tempfile::tempdir().unwrap();
+        let base = dir.path().join("test.vault");
+        let src = dir.path().join("src");
+        fs::write(&src, vec![1; 80000]).unwrap();
+        let fast = KdfParams::fast_test();
+        let (_, _, parts) = crate::encrypt_sources_v5_split(
+            &[src],
+            &base,
+            MIN_SPLIT_PART_SIZE,
+            b"pw",
+            &EncryptOptions {
+                kdf: fast,
+                compressed: false,
+                ..Default::default()
+            },
+            Arc::new(|_, _| {}),
+            Arc::default(),
+            |_| {},
+        )
+        .unwrap();
+        assert!(parts.len() > 1);
+        let rekey = |old: &[u8], new: &[u8]| {
+            crate::rekey_vault_v5(&parts[0], old, new, None, None, Some(fast), None)
+        };
+        // The program ended, or another program blocked deletion, after the new parts were in place.
+        let last = split_backup_path(&parts[1], &publication_id(&base), 2);
+        // A replaced vault can have had more parts than the current one.
+        let extra = split_part_path(&base, parts.len() + 1);
+        let extra = split_backup_path(&extra, &publication_id(&base), parts.len() + 1);
+        for path in [&last, &extra] {
+            fs::write(path, b"old encrypted part").unwrap();
+        }
+        rekey(b"pw", b"next").unwrap();
+        assert!(!has_temp_or_bak(dir.path()));
+
+        // Anything else under that name is not ours to delete.
+        fs::create_dir(&last).unwrap();
+        let before: Vec<_> = parts.iter().map(|p| fs::read(p).unwrap()).collect();
+        rekey(b"next", b"third").unwrap_err();
+        assert!(last.is_dir() && !publication_path(&base).exists());
+        assert!(parts
+            .iter()
+            .zip(before)
+            .all(|(p, b)| fs::read(p).unwrap() == b));
     }
 
     #[test]

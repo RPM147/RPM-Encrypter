@@ -2084,7 +2084,9 @@ where
                 }
                 Err(e) => {
                     let _ = writeln!(stderr, "Repair failed: {e}");
-                    hint_force(stderr, &e);
+                    if output.is_some() {
+                        hint_force(stderr, &e);
+                    }
                     1
                 }
             }

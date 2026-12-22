@@ -404,6 +404,14 @@ impl AuditEntry {
                 self.message = format!("Post-repair RS check failed: {}", post.message);
             }
         }
+        if parse_split_part_path(&self.path).is_some() {
+            let old = crate::leftover_split_backups(&self.path)?.len();
+            if old > 0 {
+                self.message.push_str(&format!(
+                    " {old} parts of the previous encrypted copy remain (*.rpm_bak_*). They still open with the previous password and can be deleted."
+                ));
+            }
+        }
         Ok(())
     }
 }

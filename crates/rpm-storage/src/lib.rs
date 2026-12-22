@@ -6,8 +6,8 @@ pub use audit::*;
 pub mod config;
 pub mod filter;
 pub use filter::{
-    ArchiveSelector, FrozenPathFilter, PathFilterBuilder, PathFilterConfig, DEV_OS_EXCLUDE_PRESET,
-    MAX_RPMIGNORE_BYTES, MAX_RPMIGNORE_RULES,
+    ArchiveSelector, FrozenPathFilter, PathFilterBuilder, PathFilterConfig, UnmatchedExcludes,
+    DEV_OS_EXCLUDE_PRESET, MAX_RPMIGNORE_BYTES, MAX_RPMIGNORE_RULES,
 };
 pub mod error;
 pub mod keyfile;

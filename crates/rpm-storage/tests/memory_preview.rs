@@ -53,8 +53,8 @@ fn preview_returns_only_after_final_authentication() {
         preview("first", 6),
         Err(StorageError::LimitExceeded(_))
     ));
-    assert_eq!(&preview(" /first ", 7).unwrap()[..], b"preview");
-    for path in ["missing", "../first", "/C:/first"] {
+    assert_eq!(&preview("/first", 7).unwrap()[..], b"preview");
+    for path in ["missing", " first", "first ", "../first", "/C:/first"] {
         assert!(matches!(
             preview(path, 7),
             Err(StorageError::InvalidPath(_))

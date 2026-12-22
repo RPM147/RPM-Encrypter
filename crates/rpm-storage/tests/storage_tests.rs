@@ -839,7 +839,7 @@ fn normalize_archive_selector_handles_leading_slashes_dot_segments_and_backslash
         "pack/01_first.txt"
     );
     assert_eq!(
-        normalize_archive_selector("  /./pack//./sub\\file.txt/  "),
+        normalize_archive_selector("/./pack//./sub\\file.txt/"),
         "pack/sub/file.txt"
     );
     assert_eq!(normalize_archive_selector("/./"), "");

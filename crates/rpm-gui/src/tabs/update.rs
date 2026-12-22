@@ -406,6 +406,7 @@ pub(crate) fn prepare(state: &mut AppState) -> Result<Option<UpdateRetryRequest>
                 .collect(),
             use_dev_preset: u.use_dev_exclude_preset,
             respect_rpmignore: u.respect_rpmignore,
+            ..Default::default()
         },
         wipe,
         passes: state.config.wipe_passes,

@@ -59,6 +59,16 @@ impl Commands {
     }
 }
 
+/// A mistyped exclusion means the file was packed, and with --wipe also deleted.
+fn warn_unmatched(stderr: &mut impl Write, filter: &PathFilterConfig) {
+    for pattern in filter.unmatched.take() {
+        let _ = writeln!(
+            stderr,
+            "Warning: --exclude {pattern:?} matched no scanned file or folder."
+        );
+    }
+}
+
 fn vault_not_found(stderr: &mut impl Write, vault: &Path) {
     let _ = writeln!(stderr, "Error: vault not found: {}", vault.display());
     if let Some(journal) = rpm_storage::find_split_journal(vault) {
@@ -136,6 +146,7 @@ impl ExclusionArgs {
             exclude_patterns: self.exclude.clone(),
             use_dev_preset: self.exclude_dev_junk,
             respect_rpmignore: !self.no_rpmignore,
+            ..Default::default()
         }
     }
 }
@@ -1317,8 +1328,9 @@ where
 
             let container_size_bytes = container_mb.map(|mb| mb * MIB);
             let split_part_bytes = split_mb.map(|mb| mb * MIB);
+            let filter = exclusions.config();
             let settings = EncryptRunOptions {
-                filter: &exclusions.config(),
+                filter: &filter,
                 split_part_bytes,
                 threads: usize::from(threads),
                 capture_wipe_plan: wipe,
@@ -1419,6 +1431,7 @@ where
                     skipped_list.len()
                 );
             }
+            warn_unmatched(stderr, &filter);
             let (created_outputs, wipe_plan, verify_material) = match enc_res {
                 Ok(outputs) => outputs,
                 Err(err) => {

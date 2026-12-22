@@ -1432,6 +1432,12 @@ mod preview_tests {
         assert!(app.state.update.open_requested);
         assert_eq!(app.state.update.vault_path, "selected.vault");
         assert_eq!(app.state.update.remove_paths_text, "a.txt\nz.txt");
+        app.state.inspect.selected_paths.insert(" a.txt".into());
+        tabs::update::send_selected(&mut app.state);
+        assert_eq!(app.state.update.remove_paths_text, "/ a.txt\na.txt\nz.txt");
+        // The leading slash protects the space when the text field is trimmed.
+        let selector = rpm_storage::ArchiveSelector::new("/ a.txt");
+        assert!(selector.matches(" a.txt") && !selector.matches("a.txt"));
         app.state.inspect.selected_paths.clear();
         app.state
             .inspect

@@ -150,7 +150,7 @@ fn preview_chunks_wait_for_final_frame() {
         extract_entry_chunks_to_memory_v5_with_options(
             &vault,
             auth(),
-            " /./a ",
+            "/./a",
             max,
             &rpm_core::STEALTH_KDF_PARAMS,
             1,
@@ -181,4 +181,81 @@ fn preview_chunks_wait_for_final_frame() {
         ))
     ));
     assert!(output.is_empty());
+}
+
+#[test]
+fn hidden_vault_rejects_a_file_shared_through_a_hard_link() {
+    let tmp = tempfile::tempdir().unwrap();
+    let [outer, inner] = ["outer", "inner"].map(|name| {
+        let dir = tmp.path().join(name);
+        fs::create_dir(&dir).unwrap();
+        fs::write(dir.join("own.txt"), name).unwrap();
+        dir
+    });
+    fs::write(inner.join("secret.txt"), b"secret").unwrap();
+    fs::hard_link(inner.join("secret.txt"), outer.join("notes.txt")).unwrap();
+    // Two names inside one compartment are fine.
+    fs::hard_link(inner.join("own.txt"), inner.join("copy.txt")).unwrap();
+    let opts = rpm_core::HiddenEncryptOptions {
+        kdf: rpm_core::KdfParams::fast_test(),
+        container_size_bytes: 1 << 20,
+        ..Default::default()
+    };
+    let run = |exclude: &[&str], name: &str| {
+        let filter = PathFilterConfig {
+            exclude_patterns: exclude.iter().map(|s| s.to_string()).collect(),
+            ..Default::default()
+        };
+        let out = tmp.path().join(name);
+        let result = rpm_storage::encrypt_hidden_sources_v5_with_filter(
+            std::slice::from_ref(&outer),
+            std::slice::from_ref(&inner),
+            &out,
+            b"outer pw",
+            b"inner pw",
+            &opts,
+            &rpm_storage::EncryptRunOptions {
+                filter: &filter,
+                split_part_bytes: None,
+                threads: 1,
+                capture_wipe_plan: false,
+                allow_custom_stealth_kdf: true,
+            },
+            std::sync::Arc::new(|_, _| {}),
+            Default::default(),
+            |_| {},
+        );
+        (result.map(|_| ()), out.exists())
+    };
+    let (result, created) = run(&[], "shared.vault");
+    let err = result.unwrap_err().to_string();
+    assert!(
+        err.contains("notes.txt") && err.contains("secret.txt"),
+        "{err}"
+    );
+    assert!(!created);
+    // An excluded name is not packed, so nothing is shared.
+    let (result, created) = run(&["notes.txt"], "separate.vault");
+    result.unwrap();
+    assert!(created);
+}
+
+#[cfg(unix)]
+#[test]
+fn backslash_names_are_rejected_during_the_scan_unless_excluded() {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path().join("docs");
+    fs::create_dir(&root).unwrap();
+    fs::write(root.join("ok"), b"x").unwrap();
+    fs::write(root.join(r"a\b"), b"x").unwrap();
+    let scan = |exclude: &str| {
+        let filter = PathFilterConfig {
+            exclude_patterns: vec![exclude.into()],
+            ..Default::default()
+        };
+        rpm_storage::collect_manifest_with_filter(std::slice::from_ref(&root), false, &filter, None)
+    };
+    let err = scan("other").err().unwrap().to_string();
+    assert!(err.contains(r"a\b") && err.contains("backslash"), "{err}");
+    assert_eq!(scan("a*").unwrap().0.file_count, 1);
 }

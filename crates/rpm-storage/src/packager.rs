@@ -294,6 +294,13 @@ fn collect_recursive(
     if filter.excludes(root, fs_path, meta.is_dir()) {
         return Ok(());
     }
+    // Archives use '/' only, so this name could not be found again. Comparisons may continue.
+    if cfg!(not(windows)) && on_skip.is_none() && arc_path.contains('\\') {
+        return Err(StorageError::InvalidPath(format!(
+            "file names containing a backslash are not supported, rename or exclude: {}",
+            fs_path.display()
+        )));
+    }
     // A local comparison starts at the directory contents, outside the archive.
     if !arc_path.is_empty() {
         validate_archive_path(Path::new(arc_path), limits.max_path_depth)?;
@@ -389,9 +396,10 @@ pub fn collect_directory_contents_manifest_with_filter(
     let dir = crate::wiper::normalized_input(dir);
     let mut files = Vec::new();
     let mut original_size = 0;
+    let mut filter = PathFilterBuilder::new(config)?;
     collect_recursive(
         dir,
-        &mut PathFilterBuilder::new(config)?,
+        &mut filter,
         dir,
         "",
         UnpackLimits::default(),
@@ -401,6 +409,7 @@ pub fn collect_directory_contents_manifest_with_filter(
         cancel,
         &mut Some(on_skip),
     )?;
+    config.unmatched.record(&filter.freeze());
     Ok(VaultMetadata {
         filename: dir
             .file_name()
@@ -527,6 +536,8 @@ pub fn collect_manifest_with_filter(
             "no files remain after applying exclusions".into(),
         ));
     }
+    let filter = filter.freeze();
+    config.unmatched.record(&filter);
     Ok((
         VaultMetadata {
             filename,
@@ -537,8 +548,78 @@ pub fn collect_manifest_with_filter(
             compressed,
             files: entries,
         },
-        filter.freeze(),
+        filter,
     ))
+}
+
+/// Fail if one physical file would be packed into both compartments. The outer password
+/// would then reveal hidden content. Only files with several hard links can do that.
+pub(crate) fn check_shared_files(
+    outer: (&[PathBuf], &FrozenPathFilter),
+    hidden: (&[PathBuf], &FrozenPathFilter),
+    cancel: Option<&AtomicBool>,
+) -> Result<(), StorageError> {
+    let mut linked = HashMap::new();
+    visit_linked_files(outer, cancel, &mut |id, path| {
+        linked.insert(id, path);
+        Ok(())
+    })?;
+    if linked.is_empty() {
+        return Ok(());
+    }
+    visit_linked_files(hidden, cancel, &mut |id, path| match linked.get(&id) {
+        Some(other) => Err(StorageError::InvalidPath(format!(
+            "outer and hidden sources share the same file (hard link): {} and {}",
+            other.display(),
+            path.display()
+        ))),
+        None => Ok(()),
+    })
+}
+
+/// Unreadable entries are left for the packer, which reports them with full context.
+fn visit_linked_files(
+    (sources, filter): (&[PathBuf], &FrozenPathFilter),
+    cancel: Option<&AtomicBool>,
+    visit: &mut dyn FnMut(crate::wiper::FileIdentity, PathBuf) -> Result<(), StorageError>,
+) -> Result<(), StorageError> {
+    for source in sources {
+        let root = crate::wiper::normalized_input(source);
+        let mut pending = vec![root.to_owned()];
+        while let Some(path) = pending.pop() {
+            check_cancelled(cancel)?;
+            let Ok(meta) = fs::symlink_metadata(long_fs_path(&path)) else {
+                continue;
+            };
+            if crate::wiper::is_link_or_junction(&path, &meta).unwrap_or(true)
+                || filter.excludes(root, &path, meta.is_dir())
+            {
+                continue;
+            }
+            if meta.is_dir() {
+                if let Ok(children) = fs::read_dir(long_fs_path(&path)) {
+                    pending.extend(children.flatten().map(|e| path.join(e.file_name())));
+                }
+                continue;
+            }
+            #[cfg(unix)]
+            if std::os::unix::fs::MetadataExt::nlink(&meta) < 2 {
+                continue;
+            }
+            if !meta.is_file() {
+                continue;
+            }
+            let Ok((file, _)) = open_regular_nofollow_readonly(&path) else {
+                continue;
+            };
+            if let Ok(info) = file_handle_info(&file) {
+                if info.nlink > 1 {
+                    visit(info.identity, path)?;
+                }
+            }
+        }
+    }
+    Ok(())
 }
 
 const SOURCE_PROGRESS_STRIDE: u64 = 64 * 1024;
@@ -1238,9 +1319,12 @@ impl Default for UnpackLimits {
 }
 
 /// Normalize an archive member selector path to canonical forward-slash form (`a/b/c`).
+/// Spaces around a name belong to it.
 pub fn normalize_archive_selector(raw: &str) -> String {
-    raw.trim()
-        .replace('\\', "/")
+    if raw.trim().is_empty() {
+        return String::new();
+    }
+    raw.replace('\\', "/")
         .split('/')
         .filter(|seg| !seg.is_empty() && *seg != ".")
         .collect::<Vec<_>>()

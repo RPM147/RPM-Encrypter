@@ -58,6 +58,31 @@ fn send_scoped(
     ctx.request_repaint();
 }
 
+fn log_unmatched_excludes(
+    filter: &PathFilterConfig,
+    lang: AppLanguage,
+    tx: &mpsc::Sender<WorkerUpdate>,
+    ctx: &egui::Context,
+    scope: Option<WorkerScope>,
+) {
+    let unmatched = filter.unmatched.take();
+    if unmatched.is_empty() {
+        return;
+    }
+    let list = unmatched.join(", ");
+    let line = match lang {
+        AppLanguage::Tr => {
+            format!(
+                "Uyarı: Bu dışlama desenleri taranan hiçbir dosya veya klasörle eşleşmedi: {list}"
+            )
+        }
+        AppLanguage::En => {
+            format!("Warning: These exclusions matched no scanned file or folder: {list}")
+        }
+    };
+    send_scoped(tx, ctx, scope, WorkerUpdate::Log(line));
+}
+
 fn log_split_backups(
     vault: &Path,
     lang: AppLanguage,
@@ -1170,6 +1195,7 @@ pub(crate) fn spawn_encrypt_scoped_with_keyfile_hash(
             on_skip,
         )
         .map(|(_, meta, parts, plan, verify)| (meta, parts, plan, secure_wipe.then_some(verify)));
+        log_unmatched_excludes(&filter, lang, &tx, &ctx, scope);
         match res {
             Ok((meta, outputs, wipe_plan, verify_material)) => {
                 let primary_out = outputs.first().cloned().unwrap_or(out_vault);
@@ -1657,6 +1683,7 @@ pub(crate) fn spawn_encrypt_hidden_scoped_with_keyfile_hashes(
         .map(|(summary, d, h, parts, plan, verify)| {
             (summary, d, h, parts, plan, secure_wipe.then_some(verify))
         });
+        log_unmatched_excludes(&filter, lang, &tx, &ctx, scope);
         match res {
             Ok((summary, decoy_meta, hidden_meta, outputs, wipe_plan, verify_material)) => {
                 let primary_out = outputs.first().cloned().unwrap_or(out_vault);
@@ -4639,6 +4666,7 @@ pub(crate) fn spawn_update_scoped(
             }
             Err(err) => return send(WorkerUpdate::Error(err.to_string())),
         };
+        log_unmatched_excludes(&request.filter, lang, &tx, &ctx, scope);
         // The vault is committed. Even a failed readback or cancelled wipe must
         // invalidate the old Explorer manifest and identify the new output.
         if request.output.is_none() && !result.split_parts.is_empty() {

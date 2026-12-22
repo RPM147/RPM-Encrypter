@@ -934,6 +934,7 @@ impl EncryptFields {
                 .collect(),
             respect_rpmignore: self.respect_rpmignore,
             use_dev_preset: self.use_dev_exclude_preset,
+            ..Default::default()
         }
     }
 

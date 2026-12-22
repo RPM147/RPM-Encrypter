@@ -965,6 +965,11 @@ where
     )?;
     let hidden_meta = Arc::new(hidden_meta);
     let hidden_meta_filter = Arc::new(snapshot);
+    crate::packager::check_shared_files(
+        (decoy_sources, &decoy_meta_filter),
+        (hidden_sources, &hidden_meta_filter),
+        Some(&cancel),
+    )?;
     let total_expected = decoy_meta
         .original_size
         .saturating_add(hidden_meta.original_size);

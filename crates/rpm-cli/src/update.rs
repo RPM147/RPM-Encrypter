@@ -264,7 +264,9 @@ impl UpdateArgs {
             exclude_patterns: self.files.exclude.clone(),
             use_dev_preset: self.files.exclude_dev_junk,
             respect_rpmignore: !self.files.no_rpmignore,
+            ..Default::default()
         };
+        let filter = opts.filter.clone();
         opts.wipe_added_sources = self.runtime.wipe;
         let threads = usize::from(self.runtime.threads);
         opts.threads = threads;
@@ -319,6 +321,7 @@ impl UpdateArgs {
             }
         }
         reporter.finish(stderr);
+        warn_unmatched(stderr, &filter);
         if self.files.output.is_none() && !result.split_parts.is_empty() {
             warn_split_backups(&result.output_path, stderr);
         }

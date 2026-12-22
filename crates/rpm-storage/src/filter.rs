@@ -1,5 +1,6 @@
 //! Source exclusions and archive selectors. Paths use '/', backslashes in
-//! ignore rules escape literals. Last match wins (preset, outer to inner
+//! ignore rules escape literals. In explicit exclusions on Windows they
+//! separate folders, as in any path typed there. Last match wins (preset, outer to inner
 //! .rpmignore, then explicit exclusions). Excluded directories are pruned.
 #![forbid(unsafe_code)]
 
@@ -12,6 +13,10 @@ use std::{
     fs,
     io::{self, Read},
     path::{Path, PathBuf},
+    sync::{
+        atomic::{AtomicBool, Ordering::Relaxed},
+        Arc, Mutex,
+    },
 };
 
 pub const MAX_RPMIGNORE_BYTES: usize = 256 * 1024;
@@ -32,11 +37,44 @@ pub const DEV_OS_EXCLUDE_PRESET: &[&str] = &[
     "~*",
 ];
 
+/// Explicit exclusions that matched nothing, filled in by the scan that uses a
+/// [`PathFilterConfig`]. Clones share one list, so the caller can read it after the operation.
+/// It is a result, not a setting, and never affects comparisons.
+#[derive(Clone, Debug, Default)]
+pub struct UnmatchedExcludes(Arc<Mutex<Option<Vec<String>>>>);
+impl PartialEq for UnmatchedExcludes {
+    fn eq(&self, _: &Self) -> bool {
+        true
+    }
+}
+impl Eq for UnmatchedExcludes {}
+impl UnmatchedExcludes {
+    /// Outer and hidden sources are scanned separately. One match in either is enough.
+    pub(crate) fn record(&self, filter: &FrozenPathFilter) {
+        let mut unused = filter.unused_excludes();
+        if let Ok(mut list) = self.0.lock() {
+            if let Some(earlier) = list.take() {
+                unused.retain(|pattern| earlier.contains(pattern));
+            }
+            *list = Some(unused);
+        }
+    }
+    /// Read and reset the list.
+    pub fn take(&self) -> Vec<String> {
+        self.0
+            .lock()
+            .ok()
+            .and_then(|mut list| list.take())
+            .unwrap_or_default()
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct PathFilterConfig {
     pub exclude_patterns: Vec<String>,
     pub use_dev_preset: bool,
     pub respect_rpmignore: bool,
+    pub unmatched: UnmatchedExcludes,
 }
 impl PathFilterConfig {
     pub fn none() -> Self {
@@ -44,6 +82,7 @@ impl PathFilterConfig {
             exclude_patterns: vec![],
             use_dev_preset: false,
             respect_rpmignore: false,
+            unmatched: UnmatchedExcludes::default(),
         }
     }
 }
@@ -250,7 +289,7 @@ impl ArchiveSelector {
         Ok(selector)
     }
     fn insert(&mut self, raw: &str, patterns: bool) {
-        let raw = raw.trim();
+        // Names may start or end with spaces. Trimming would select a different file.
         let anchor =
             raw.starts_with(['/', '\\']) || raw.starts_with("./") || raw.starts_with(".\\");
         let path = crate::packager::normalize_archive_selector(raw);
@@ -267,7 +306,7 @@ impl ArchiveSelector {
     pub fn matches(&self, entry: &str) -> bool {
         self.matches_entry(
             &crate::packager::normalize_archive_selector(entry),
-            entry.trim().ends_with(['/', '\\']),
+            entry.ends_with(['/', '\\']),
         )
     }
     pub(crate) fn matches_entry(&self, path: &str, is_dir: bool) -> bool {
@@ -296,8 +335,18 @@ struct Rule {
     glob: Glob,
     directory: bool,
     include: bool,
+    raw: String,
+    matched: AtomicBool,
 }
 fn parse(raw: &str, from_file: bool) -> Option<Rule> {
+    let typed = raw.trim();
+    let separators;
+    let raw = if cfg!(windows) && !from_file {
+        separators = raw.replace('\\', "/");
+        separators.as_str()
+    } else {
+        raw
+    };
     let raw = raw.trim_start();
     let trimmed = raw.trim_end();
     // An odd run of backslashes quotes the first trailing whitespace character.
@@ -325,6 +374,8 @@ fn parse(raw: &str, from_file: bool) -> Option<Rule> {
         glob: Glob::new(raw, anchor),
         directory,
         include,
+        raw: typed.to_owned(),
+        matched: AtomicBool::new(false),
     })
 }
 fn decision(rules: &[Rule], path: &str, is_dir: bool) -> Option<bool> {
@@ -335,6 +386,21 @@ fn decision(rules: &[Rule], path: &str, is_dir: bool) -> Option<bool> {
         .map(|r| !r.include)
 }
 
+/// Like [`decision`], and remembers every rule that matched, even if a later one decided.
+fn explicit_decision(rules: &[Rule], path: &str, is_dir: bool) -> Option<bool> {
+    let mut result = None;
+    for rule in rules.iter().rev() {
+        if result.is_some() && rule.matched.load(Relaxed) {
+            continue;
+        }
+        if (!rule.directory || is_dir) && rule.glob.matches(path) {
+            rule.matched.store(true, Relaxed);
+            result = result.or(Some(!rule.include));
+        }
+    }
+    result
+}
+
 #[derive(Debug, Default)]
 pub struct FrozenPathFilter {
     preset: Vec<Rule>,
@@ -343,6 +409,15 @@ pub struct FrozenPathFilter {
     trees: HashMap<PathBuf, HashMap<PathBuf, Vec<Rule>>>,
 }
 impl FrozenPathFilter {
+    /// Exclusions given by the user that matched no scanned path. Files below an excluded
+    /// folder are never scanned.
+    pub fn unused_excludes(&self) -> Vec<String> {
+        self.explicit
+            .iter()
+            .filter(|rule| !rule.include && !rule.matched.load(Relaxed))
+            .map(|rule| rule.raw.clone())
+            .collect()
+    }
     pub fn excludes(&self, root: &Path, path: &Path, is_dir: bool) -> bool {
         if self.trees.is_empty() && self.explicit.is_empty() && self.preset.is_empty() {
             return false;
@@ -354,7 +429,7 @@ impl FrozenPathFilter {
             return false;
         };
         let normalized = rel.to_string_lossy().replace('\\', "/");
-        if let Some(v) = decision(&self.explicit, &normalized, is_dir) {
+        if let Some(v) = explicit_decision(&self.explicit, &normalized, is_dir) {
             return v;
         }
         if let Some(tree) = self.trees.get(root) {
@@ -506,7 +581,7 @@ mod tests {
             ("*.pdf", "./dir/a.pdf", true),
             ("docs/*.md", "docs/nested/a.md", false),
             ("docs/**/*.md", "docs/a.md", true),
-            (r" ./docs\**\*.md ", r"\docs\deep\x\a.md", true),
+            (r"./docs\**\*.md", r"\docs\deep\x\a.md", true),
             ("docs/**/*.md", "other/docs/x.md", false),
             ("a?c", "a\u{1f600}c", true),
             ("a?c", "a/c", false),
@@ -610,6 +685,58 @@ mod tests {
             assert!(selector.matches("a.pdf"));
             assert_eq!(selector.matches("sub/a.pdf"), raw == "*.pdf", "{raw}");
         }
+    }
+
+    #[test]
+    fn selectors_keep_leading_and_trailing_spaces() {
+        for name in [" report.txt", "report.txt ", "dir/ report.txt"] {
+            for selector in [
+                ArchiveSelector::new(name),
+                ArchiveSelector::literal_paths(&[name.to_owned()]).unwrap(),
+            ] {
+                assert!(selector.matches(name));
+                assert!(!selector.matches("report.txt") && !selector.matches("dir/report.txt"));
+            }
+        }
+        assert!(ArchiveSelector::patterns(&["  ".into()]).is_err());
+    }
+
+    #[test]
+    fn typed_backslashes_separate_folders_on_windows_only() {
+        let rule = parse(r"sub\secret.txt", false).unwrap();
+        assert_eq!(rule.glob.matches("sub/secret.txt"), cfg!(windows));
+        assert_eq!(rule.raw, r"sub\secret.txt");
+        let folder = parse(r"\cache\", false).unwrap();
+        assert_eq!(folder.directory, cfg!(windows));
+        // .rpmignore files mean the same on every platform.
+        let file = parse(r"sub\secret.txt", true).unwrap();
+        assert!(!file.glob.matches("sub/secret.txt"));
+    }
+
+    #[test]
+    fn unmatched_exclusions_are_reported_once_across_compartments() {
+        let tmp = tempfile::tempdir().unwrap();
+        let mut sources = Vec::new();
+        for (dir, file) in [("outer", "a.log"), ("inner", "b.tmp")] {
+            let dir = tmp.path().join(dir);
+            fs::create_dir(&dir).unwrap();
+            fs::write(dir.join(file), b"x").unwrap();
+            fs::write(dir.join("keep"), b"x").unwrap();
+            sources.push(dir);
+        }
+        let config = PathFilterConfig {
+            // "a.*" is overruled by the later "a.log" and still counts as used.
+            exclude_patterns: ["a.*", "a.log", "b.tmp", "typo.txt", "!never"]
+                .map(String::from)
+                .to_vec(),
+            ..Default::default()
+        };
+        for source in &sources {
+            let scan = std::slice::from_ref(source);
+            crate::collect_manifest_with_filter(scan, false, &config.clone(), None).unwrap();
+        }
+        assert_eq!(config.unmatched.take(), ["typo.txt"]);
+        assert!(config.unmatched.take().is_empty());
     }
 
     #[test]

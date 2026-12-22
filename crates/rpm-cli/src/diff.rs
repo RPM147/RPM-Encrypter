@@ -170,6 +170,7 @@ impl DiffArgs {
                     skipped - WARNING_LIMIT
                 );
             }
+            super::warn_unmatched(stderr, &filter);
             result
         };
         let (a, b) = if a_is_dir {

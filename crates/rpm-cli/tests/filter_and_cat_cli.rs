@@ -48,7 +48,7 @@ fn cat_rejects_invalid_inputs_before_reading_credentials() {
         (missing.as_path(), "note", "vault not found"),
         (root, "note", "not a file"),
         (&split, "note", "missing split volume part"),
-        (&vault, " /./ ", "empty archive entry"),
+        (&vault, "/./", "empty archive entry"),
         (&vault, "a/../b", "unsafe archive entry"),
         (&vault, r".\C:\file", "drive-qualified"),
     ] {
@@ -92,7 +92,7 @@ fn cat_exact_bytes_limits_and_auth_failure() {
     let args = ["cat", v, "payload/a", "--password-stdin"];
     assert_eq!(run(&args, "pw", 0), binary);
     assert_eq!(
-        run(&["cat", v, r" ./payload\b ", "--password-stdin"], "pw", 0),
+        run(&["cat", v, r"./payload\b", "--password-stdin"], "pw", 0),
         b"no newline"
     );
     run(&args, "bad", 2);

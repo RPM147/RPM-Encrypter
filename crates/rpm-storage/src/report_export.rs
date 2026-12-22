@@ -107,6 +107,7 @@ fn audit_status(status: AuditStatus, tr: bool) -> &'static str {
         MissingSplitPart => ("Missing part", "Eksik parça"),
         Corrupt => ("Corrupt", "Bozuk"),
         InterruptedSplitJournal => ("Interrupted split", "Kesintiye uğramış bölme"),
+        LeftoverPlaintext => ("Leftover plaintext", "Kalmış açık veri"),
         RepairFailed => ("Repair failed", "Onarım başarısız"),
         IoError => ("I/O error", "G/Ç hatası"),
     };

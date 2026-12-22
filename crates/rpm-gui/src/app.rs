@@ -21,6 +21,8 @@ pub struct RpmApp {
     tx: mpsc::Sender<WorkerUpdate>,
     rx: mpsc::Receiver<WorkerUpdate>,
     cancel: Arc<AtomicBool>,
+    /// The window was closed while a worker still had files to clean up.
+    closing: bool,
     theme_initialized: bool,
     logic_ran_this_frame: bool,
     #[cfg(test)]
@@ -43,6 +45,7 @@ impl RpmApp {
             tx,
             rx,
             cancel: Arc::new(AtomicBool::new(false)),
+            closing: false,
             theme_initialized: false,
             logic_ran_this_frame: false,
             #[cfg(test)]
@@ -544,7 +547,8 @@ impl RpmApp {
     }
 
     pub fn maybe_start_next_queued_job(&mut self, ctx: &egui::Context) -> bool {
-        if self.state.busy
+        if self.closing
+            || self.state.busy
             || self.state.queue_paused
             || self.state.update.recovery_prompt.is_some()
             || self.state.expensive_kdf_prompt.is_some()
@@ -575,9 +579,33 @@ impl RpmApp {
     /// Background non-UI tick invoked from `eframe::App::logic` so worker updates,
     /// clipboard auto-clear, idle auto-lock, and batch queue progression keep running
     /// even when the native window is minimized (`!is_visible`).
+    /// Exiting would kill a worker before it removes decrypted staging files. Stop it first.
+    /// A second close request exits immediately.
+    fn handle_close(&mut self, ctx: &egui::Context) {
+        let requested = ctx.input(|i| i.viewport().close_requested());
+        if !self.closing {
+            if !requested || !self.state.has_live_workers() {
+                return;
+            }
+            self.closing = true;
+            ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
+            self.request_cancel();
+        } else if requested {
+            return;
+        }
+        if !self.state.has_live_workers() {
+            ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+            return;
+        }
+        let msg = self.state.strings().status_closing;
+        self.state.set_status(msg, false);
+        ctx.request_repaint_after(Duration::from_millis(50));
+    }
+
     pub fn run_logic(&mut self, ctx: &egui::Context) {
         let now = Instant::now();
         self.drain_updates(ctx);
+        self.handle_close(ctx);
 
         // Unified clipboard auto-clear timer check (Password Gen + Recovery Modal).
         // Verifies SHA-256 digest before clearing so anything the user copied since is preserved.
@@ -1381,6 +1409,7 @@ mod preview_tests {
             tx,
             rx,
             cancel: Arc::new(AtomicBool::new(false)),
+            closing: false,
             theme_initialized: false,
             logic_ran_this_frame: false,
             last_sidebar_width: 0.0,
@@ -2172,6 +2201,60 @@ mod preview_tests {
             assert!(app.state.queue_paused);
             assert_eq!(app.state.queue_completed, 0);
             assert!(!app.state.busy && !app.is_active_job_cancelled());
+        }
+    }
+
+    #[test]
+    fn closing_waits_for_workers_even_after_the_session_was_cleared() {
+        let ctx = egui::Context::default();
+        let frame = |app: &mut RpmApp, close: bool| -> Vec<egui::ViewportCommand> {
+            let mut input = egui::RawInput::default();
+            if close {
+                input
+                    .viewports
+                    .entry(egui::ViewportId::ROOT)
+                    .or_default()
+                    .events
+                    .push(egui::ViewportEvent::Close);
+            }
+            let mut output = ctx.run_ui(input, |ui| app.run_logic(ui.ctx()));
+            output.textures_delta.clear();
+            output
+                .viewport_output
+                .into_values()
+                .flat_map(|v| v.commands)
+                .filter(|c| {
+                    matches!(
+                        c,
+                        egui::ViewportCommand::CancelClose | egui::ViewportCommand::Close
+                    )
+                })
+                .collect()
+        };
+
+        // Idle: the window closes as usual.
+        let mut app = isolated_app();
+        assert!(frame(&mut app, true).is_empty() && !app.closing);
+
+        for clear_session in [false, true] {
+            let mut app = isolated_app();
+            let (_, worker_token) = app.state.begin_transfer_job("decrypt", &app.cancel);
+            if clear_session {
+                app.state
+                    .clear_sensitive_session(crate::state::SessionClearReason::ManualPanic);
+                assert!(!app.state.busy);
+            }
+            assert_eq!(frame(&mut app, false), []);
+            assert_eq!(frame(&mut app, true), [egui::ViewportCommand::CancelClose]);
+            assert!(worker_token.load(Ordering::Relaxed));
+            assert_eq!(app.state.status, app.state.strings().status_closing);
+            assert_eq!(frame(&mut app, false), []);
+            assert!(!app.maybe_start_next_queued_job(&ctx));
+            // A second request is not held back.
+            assert_eq!(frame(&mut app, true), []);
+            // The worker thread has cleaned up and ended.
+            drop(worker_token);
+            assert_eq!(frame(&mut app, false), [egui::ViewportCommand::Close]);
         }
     }
 

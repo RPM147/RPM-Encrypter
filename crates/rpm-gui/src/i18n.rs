@@ -40,6 +40,7 @@ pub struct Strings {
     pub status_ready: &'static str,
     pub status_clipboard_cleared: &'static str,
     pub status_cancelling: &'static str,
+    pub status_closing: &'static str,
     pub status_cancelled: &'static str,
     pub btn_cancel: &'static str,
     pub activity_log: &'static str,
@@ -510,6 +511,7 @@ pub const TR: Strings = Strings {
     status_ready: "Hazır — dosya veya klasörleri pencereye sürükleyip bırakabilirsiniz",
     status_clipboard_cleared: "Pano güvenlik için otomatik temizlendi",
     status_cancelling: "İşlem iptal ediliyor...",
+    status_closing: "İşlem durduruluyor ve geçici dosyalar temizleniyor. Pencere kendiliğinden kapanacak. Hemen çıkmak için yeniden kapatın.",
     status_cancelled: "İşlem kullanıcı tarafından iptal edildi",
     btn_cancel: "İptal",
     activity_log: "İşlem / Arka Plan Günlüğü",
@@ -958,6 +960,7 @@ pub const EN: Strings = Strings {
     status_ready: "Ready — drag files or folders onto the window anytime",
     status_clipboard_cleared: "Clipboard cleared automatically",
     status_cancelling: "Cancelling operation...",
+    status_closing: "Stopping and removing temporary files. The window will close by itself. Close again to exit now.",
     status_cancelled: "Operation cancelled by user",
     btn_cancel: "Cancel",
     activity_log: "Activity / Worker Log",
@@ -1396,6 +1399,7 @@ pub fn audit_badge(status: rpm_storage::AuditStatus, lang: AppLanguage) -> &'sta
         MissingSplitPart => ("Eksik parça", "Missing part"),
         Corrupt => ("Bozuk", "Corrupt"),
         InterruptedSplitJournal => ("Yarım işlem", "Split journal"),
+        LeftoverPlaintext => ("Açık veri kalmış", "Leftover data"),
         RepairFailed => ("Onarım başarısız", "Repair failed"),
         IoError => ("G/Ç hatası", "I/O error"),
     };
@@ -1416,6 +1420,7 @@ pub fn audit_summary(r: &rpm_storage::AuditReport, lang: AppLanguage) -> String 
             "Bozuk",
             "Eksik",
             "Günlük",
+            "Kalmış açık veri",
             "Hata",
             "Atlanan bağlantı",
         ],
@@ -1428,6 +1433,7 @@ pub fn audit_summary(r: &rpm_storage::AuditReport, lang: AppLanguage) -> String 
             "Corrupt",
             "Missing",
             "Journals",
+            "Leftover data",
             "Errors",
             "Skipped links",
         ],
@@ -1443,6 +1449,7 @@ pub fn audit_summary(r: &rpm_storage::AuditReport, lang: AppLanguage) -> String 
             r.corrupt_count,
             r.missing_part_count,
             r.journal_count,
+            r.leftover_count,
             r.error_count,
             r.skipped_symlinks,
         ])
@@ -1474,6 +1481,11 @@ pub fn audit_detail(entry: &rpm_storage::AuditEntry, lang: AppLanguage) -> Strin
         OpaqueOrStealth => concat!(
             "Yalnızca boyut ve SHA-256. Gizli (Stealth) kasa, tanınmayan dosya ",
             "veya bozuk dosya imzası olabilir."
+        )
+        .into(),
+        LeftoverPlaintext => concat!(
+            "Yarım kalan bir çözme işleminden çözülmüş dosyalar kalmış olabilir. ",
+            "Çalışan bir çözme işlemi yoksa klasörü inceleyip silin."
         )
         .into(),
         InterruptedSplitJournal => concat!(

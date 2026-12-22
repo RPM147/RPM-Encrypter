@@ -153,6 +153,7 @@ impl<'a> Plan<'a> {
 }
 
 fn next_line(stdin: &mut impl BufRead) -> Result<Option<Zeroizing<String>>, StorageError> {
+    let _waiting = super::interrupt::SecretInput::begin();
     let mut line = Zeroizing::new(String::with_capacity(256));
     loop {
         if stdin.read_line(&mut line)? == 0 {

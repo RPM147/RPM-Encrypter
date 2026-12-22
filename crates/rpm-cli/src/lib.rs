@@ -40,6 +40,24 @@ use zeroize::{Zeroize, Zeroizing};
 
 use progress::CliProgressReporter;
 pub use progress::ProgressMode;
+mod interrupt;
+pub use interrupt::{Interrupt, InterruptAction, INTERRUPTED};
+
+impl Commands {
+    /// Whether stopping halfway could leave staging files or an unfinished replacement behind.
+    fn cleans_up(&self) -> bool {
+        match self {
+            Self::Audit(args) => args.auto_repair,
+            Self::Diff(_)
+            | Self::Cat { .. }
+            | Self::Inspect { .. }
+            | Self::BenchKdf { .. }
+            | Self::Password { .. }
+            | Self::ShellIntegration { .. } => false,
+            _ => true,
+        }
+    }
+}
 
 fn vault_not_found(stderr: &mut impl Write, vault: &Path) {
     let _ = writeln!(stderr, "Error: vault not found: {}", vault.display());
@@ -717,6 +735,7 @@ fn read_secret_line<R: BufRead>(
     confirm: bool,
     stdin: &mut R,
 ) -> Result<Zeroizing<String>, String> {
+    let _waiting = interrupt::SecretInput::begin();
     if from_stdin {
         let mut line = Zeroizing::new(String::new());
         stdin
@@ -901,8 +920,44 @@ pub fn run_cli_args_with_hooks<I, S, R, W1, W2, F1, F2>(
     stderr: &mut W2,
     kdf_override: Option<KdfParams>,
     stderr_is_tty: bool,
-    mut pre_recovery_hook: Option<F1>,
-    mut pre_wipe_hook: Option<F2>,
+    pre_recovery_hook: Option<F1>,
+    pre_wipe_hook: Option<F2>,
+) -> i32
+where
+    I: IntoIterator<Item = S>,
+    S: Into<std::ffi::OsString> + Clone,
+    R: BufRead,
+    W1: Write,
+    W2: Write,
+    F1: FnOnce(),
+    F2: FnOnce(),
+{
+    run_cli_args_with_interrupt(
+        args,
+        stdin,
+        stdout,
+        stderr,
+        kdf_override,
+        stderr_is_tty,
+        pre_recovery_hook,
+        pre_wipe_hook,
+        &Interrupt::default(),
+    )
+}
+
+/// Entry point of the binary. `interrupt` connects the command to a signal handler.
+#[doc(hidden)]
+#[allow(clippy::too_many_arguments)]
+pub fn run_cli_args_with_interrupt<I, S, R, W1, W2, F1, F2>(
+    args: I,
+    stdin: &mut R,
+    stdout: &mut W1,
+    stderr: &mut W2,
+    kdf_override: Option<KdfParams>,
+    stderr_is_tty: bool,
+    pre_recovery_hook: Option<F1>,
+    pre_wipe_hook: Option<F2>,
+    interrupt: &Interrupt,
 ) -> i32
 where
     I: IntoIterator<Item = S>,
@@ -926,11 +981,43 @@ where
             return if is_help { 0 } else { 2 };
         }
     };
+    interrupt.start(parsed.command.cleans_up());
+    let code = run_command(
+        parsed.command,
+        stdin,
+        stdout,
+        stderr,
+        kdf_override,
+        stderr_is_tty,
+        pre_recovery_hook,
+        pre_wipe_hook,
+        Arc::clone(&interrupt.cancel),
+    );
+    interrupt.exit_code(code)
+}
 
-    let cancel = Arc::new(AtomicBool::new(false));
+#[allow(clippy::too_many_arguments)]
+fn run_command<R, W1, W2, F1, F2>(
+    command: Commands,
+    stdin: &mut R,
+    stdout: &mut W1,
+    stderr: &mut W2,
+    kdf_override: Option<KdfParams>,
+    stderr_is_tty: bool,
+    mut pre_recovery_hook: Option<F1>,
+    mut pre_wipe_hook: Option<F2>,
+    cancel: Arc<AtomicBool>,
+) -> i32
+where
+    R: BufRead,
+    W1: Write,
+    W2: Write,
+    F1: FnOnce(),
+    F2: FnOnce(),
+{
     let kdf = kdf_override.unwrap_or(rpm_core::STEALTH_KDF_PARAMS);
 
-    match parsed.command {
+    match command {
         Commands::Update(args) => match args.run(
             stdin,
             stdout,
@@ -939,6 +1026,7 @@ where
             stderr_is_tty,
             pre_recovery_hook,
             pre_wipe_hook,
+            cancel,
         ) {
             Ok(code) => code,
             Err(err) => {

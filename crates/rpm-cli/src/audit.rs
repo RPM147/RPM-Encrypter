@@ -20,7 +20,7 @@ pub struct AuditArgs {
     all_files: bool,
     /// Atomically repair degraded RS vaults in place and recheck parity.
     #[arg(long)]
-    auto_repair: bool,
+    pub(super) auto_repair: bool,
     #[arg(long)]
     json: bool,
     #[arg(long, default_value_t = 0, value_parser = clap::value_parser!(u16).range(0..=MAX_PIPELINE_THREADS_I64))]
@@ -81,7 +81,7 @@ impl AuditArgs {
                 out,
                 concat!(
                     "Scanned {} | Healthy {} | Degraded {} | Repaired {} | Opaque {} | Corrupt {}",
-                    " | Missing parts {} | Journals {} | Errors {} | Skipped symlinks {}"
+                    " | Missing parts {} | Journals {} | Leftover plaintext {} | Errors {} | Skipped symlinks {}"
                 ),
                 r.scanned_count,
                 r.healthy_count,
@@ -91,6 +91,7 @@ impl AuditArgs {
                 r.corrupt_count,
                 r.missing_part_count,
                 r.journal_count,
+                r.leftover_count,
                 r.error_count,
                 r.skipped_symlinks
             )?;

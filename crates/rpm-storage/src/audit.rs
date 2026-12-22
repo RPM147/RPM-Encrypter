@@ -29,6 +29,7 @@ pub enum AuditStatus {
     MissingSplitPart,
     Corrupt,
     InterruptedSplitJournal,
+    LeftoverPlaintext,
     RepairFailed,
     IoError,
 }
@@ -83,6 +84,7 @@ pub struct AuditReport {
     pub corrupt_count: usize,
     pub missing_part_count: usize,
     pub journal_count: usize,
+    pub leftover_count: usize,
     pub error_count: usize,
     pub skipped_symlinks: usize,
     pub entries: Vec<AuditEntry>,
@@ -102,6 +104,7 @@ impl AuditReport {
             + self.corrupt_count
             + self.missing_part_count
             + self.journal_count
+            + self.leftover_count
             + self.error_count
             > 0
     }
@@ -114,6 +117,7 @@ impl AuditReport {
             MissingSplitPart => self.missing_part_count += 1,
             Corrupt => self.corrupt_count += 1,
             InterruptedSplitJournal => self.journal_count += 1,
+            LeftoverPlaintext => self.leftover_count += 1,
             RepairFailed | IoError => self.error_count += 1,
         }
         self.entries.push(entry);
@@ -202,6 +206,19 @@ fn discover(
             }
         };
         let name = path.file_name().unwrap_or_default().to_string_lossy();
+        // Report the folder only. Its contents may be plaintext of any size.
+        if !explicit && meta.is_dir() && name.starts_with(".rpm_unpack_") {
+            targets.push(Target {
+                root,
+                path,
+                size: 0,
+                finding: Some((
+                    LeftoverPlaintext,
+                    "Unfinished extraction, may hold decrypted files. If no decryption is running, check and delete this folder.".into(),
+                )),
+            });
+            continue;
+        }
         if !explicit
             && (name.starts_with(".rpm_tmp_")
                 || name.contains(".rpm_bak_")

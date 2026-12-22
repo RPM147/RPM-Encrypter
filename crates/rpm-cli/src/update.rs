@@ -135,6 +135,7 @@ impl UpdateArgs {
         tty: bool,
         pre_recovery: Option<impl FnOnce()>,
         pre_wipe: Option<impl FnOnce()>,
+        cancel: Arc<AtomicBool>,
     ) -> Result<i32, StorageError> {
         let split = self.files.split_mb.map(|n| n * MIB);
         if self.files.output.is_none() {
@@ -268,7 +269,7 @@ impl UpdateArgs {
         let threads = usize::from(self.runtime.threads);
         opts.threads = threads;
         opts.allow_expensive_kdf = self.runtime.allow_expensive_kdf.into();
-        let cancel = opts.cancel.clone();
+        opts.cancel = Arc::clone(&cancel);
         let reporter = CliProgressReporter::new(self.runtime.progress, tty, "Updating");
         opts.progress = reporter.callback();
         let result = if *kdf == rpm_core::STEALTH_KDF_PARAMS {

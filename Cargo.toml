@@ -23,6 +23,7 @@ eframe = "0.37"
 flate2 = { version = "1.0", default-features = false, features = ["rust_backend"] }
 hkdf = "0.12"
 libc = "0.2"
+ctrlc = { version = "3.5", features = ["termination"] }
 rand = "0.8"
 rfd = "0.15"
 rpassword = "7.3"

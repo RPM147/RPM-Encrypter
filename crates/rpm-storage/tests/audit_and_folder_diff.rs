@@ -89,7 +89,9 @@ fn mixed_audit_and_atomic_repair() {
     ];
     let r = scan(&paths, Default::default());
     assert!(r.has_issues());
-    assert_eq!(r.scanned_count, 8, "{r:?}");
+    // The staging folder is reported as one finding. Its contents are not scanned.
+    assert_eq!(r.scanned_count, 9, "{r:?}");
+    assert_eq!(r.leftover_count, 1, "{r:?}");
     assert_eq!(
         (
             r.healthy_count,
@@ -133,7 +135,7 @@ fn mixed_audit_and_atomic_repair() {
             }
         )
         .scanned_count,
-        9
+        10
     );
     assert_eq!(
         scan(&[root.join("data.txt")], Default::default()).opaque_count,
@@ -163,6 +165,28 @@ fn mixed_audit_and_atomic_repair() {
     assert!(after.entries.iter().any(|e| e.status == HealthyReedSolomon
         && e.path.ends_with("bad.vault")
         && e.sha256 == repaired.sha256));
+}
+
+#[test]
+fn audit_reports_leftover_staging_folders_without_touching_them() {
+    let tmp = tempfile::tempdir().unwrap();
+    let stage = tmp.path().join("out/.rpm_unpack_a1b2c3d4e5f6.part");
+    fs::create_dir_all(&stage).unwrap();
+    fs::write(stage.join("secret.vault"), b"plaintext").unwrap();
+    let report = audit_paths(
+        &[tmp.path().to_owned()],
+        &AuditOptions {
+            auto_repair: true,
+            ..Default::default()
+        },
+        Arc::new(|_| {}),
+        Arc::default(),
+    )
+    .unwrap();
+    assert!(report.has_issues());
+    assert_eq!((report.leftover_count, report.entries.len()), (1, 1));
+    assert_eq!(report.entries[0].path, stage);
+    assert_eq!(fs::read(stage.join("secret.vault")).unwrap(), b"plaintext");
 }
 
 #[test]
@@ -423,7 +447,10 @@ fn shallow_audit_recognizes_uppercase_vaults_and_explicit_staging_inputs() {
             ..Default::default()
         },
     );
-    assert_eq!((r.scanned_count, r.healthy_count), (2, 2));
+    assert_eq!(
+        (r.scanned_count, r.healthy_count, r.leftover_count),
+        (3, 2, 1)
+    );
     assert!(r
         .entries
         .iter()

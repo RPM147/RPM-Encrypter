@@ -1578,6 +1578,9 @@ pub struct AppState {
     active_job_id: u64,
     next_job_id: u64,
     active_job_cancel: Option<Arc<AtomicBool>>,
+    /// Cancel tokens of every started job. A worker owns its token until it has cleaned up,
+    /// also after the session was cleared and `busy` was reset.
+    job_tokens: Vec<std::sync::Weak<AtomicBool>>,
     pub encrypt: EncryptFields,
     pub decrypt: DecryptFields,
     pub inspect: InspectFields,
@@ -1669,6 +1672,7 @@ impl AppState {
             active_job_id: 0,
             next_job_id: 1,
             active_job_cancel: None,
+            job_tokens: Vec::new(),
             encrypt: EncryptFields {
                 respect_rpmignore: true,
                 use_dev_exclude_preset: false,
@@ -1803,6 +1807,8 @@ impl AppState {
         legacy_cancel.store(false, Ordering::Relaxed);
         let job_id = self.alloc_job_id();
         let job_cancel = Arc::new(AtomicBool::new(false));
+        self.job_tokens.retain(|token| token.strong_count() > 0);
+        self.job_tokens.push(Arc::downgrade(&job_cancel));
         self.active_job_id = job_id;
         self.active_job_cancel = Some(Arc::clone(&job_cancel));
         (
@@ -1865,6 +1871,20 @@ impl AppState {
         if let Some((_, ref preview_cancel)) = self.inspect.preview_pending {
             preview_cancel.store(true, Ordering::Relaxed);
         }
+    }
+
+    /// Whether a worker thread is still running, including cancelled ones.
+    pub(crate) fn has_live_workers(&self) -> bool {
+        self.job_tokens.iter().any(|token| {
+            token.upgrade().is_some_and(|token| {
+                let own = self
+                    .active_job_cancel
+                    .as_ref()
+                    .is_some_and(|active| Arc::ptr_eq(active, &token));
+                // One count for the upgrade above, one for the copy kept in this state.
+                Arc::strong_count(&token) > 1 + usize::from(own)
+            })
+        })
     }
 
     pub fn is_active_job_cancelled(&self) -> bool {

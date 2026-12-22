@@ -37,9 +37,13 @@ pub use report_export::{
     render_audit_report, render_diff_report, write_audit_report, write_diff_report,
     DiffExportContext, ReportFormat,
 };
+#[cfg(windows)]
+mod console;
 pub mod shell_integration;
 pub mod split;
 mod vault_lock;
+#[cfg(windows)]
+pub use console::on_console_close;
 pub use vault_lock::replacement_path;
 pub mod wiper;
 pub mod workflow;

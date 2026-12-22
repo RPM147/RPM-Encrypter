@@ -41,7 +41,7 @@ This document records the **non-negotiable architectural, cryptographic, and gov
 
 ### `INV-07` — Pure-Rust Safety, Deterministic Zeroization, Acyclic Crates & Zero Telemetry
 - Crate graph remains strictly acyclic: `rpm-core` -> `rpm-storage` -> {`rpm-cli`, `rpm-gui`}.
-- Pure-Rust protocol/FEC code (`crates/rpm-core/src/rs.rs`) maintains `#![forbid(unsafe_code)]`. Unsafe FFI is isolated solely to OS memory-locking (`VirtualLock`/`mlock`) behind safe `SecretKey` guards wrapped in `zeroize` / `Zeroizing`.
+- Pure-Rust protocol/FEC code (`crates/rpm-core/src/rs.rs`) maintains `#![forbid(unsafe_code)]`. In `rpm-core`, unsafe FFI is isolated solely to OS memory-locking (`VirtualLock`/`mlock`) behind safe `SecretKey` guards wrapped in `zeroize` / `Zeroizing`. In `rpm-storage`, it is limited to small documented wrappers around OS file, lock, permission, shell and console calls.
 - Third-party crates must pass `cargo-deny` (`deny.toml`: RustSec advisories, allowed OSI licenses, crates.io-only sources) and keep `Cargo.lock` deterministic (`--locked`).
 - Zero telemetry, zero analytics, zero network clients.
 
@@ -52,3 +52,9 @@ This document records the **non-negotiable architectural, cryptographic, and gov
 - CI runs `cargo fmt --all -- --check`, `cargo clippy --locked --workspace --all-targets -- -D warnings`, `cargo test --locked --workspace --lib`, `cargo test --locked --workspace` (Windows + Linux), and `cargo-deny`.
 - Dependency updates are applied explicitly on `main` via `cargo update` (no automated Dependabot PR branches), with `cargo-deny` enforcing RustSec advisory, license, and source checks on every push.
 - **GitHub `main` Branch Ruleset (Solo-Dev Safe Mode):** Configured under **Repository Settings -> Rules -> Rulesets** targeting the **Default branch (`main`)** with **Restrict deletions** and **Block force pushes** enabled (enforcement **Active**), keeping direct fast-forward pushes ergonomic for solo releases while preventing accidental history loss.
+
+### `INV-10` — In-Place Replacement, Wiping & Interruption
+- In-place `update`, `rekey` and `repair` **must** lock the vault file itself (no sidecar file), publish only if every input is still the same unchanged file, keep its permissions, and follow a final symlink to the real file.
+- Once a new vault is published, later cleanup problems **must not** turn the result into an error or hide its recovery words. Until then, the split journal **must** be able to restore the previous parts.
+- Once overwriting a source file has begun, cancellation **must** finish the current pass and delete that file. A source is either intact or gone. `--wipe` starts only after the recovery output was written.
+- Ctrl+C and closing the window **must** let staging directories be removed before the process ends. Only a second request may exit immediately.

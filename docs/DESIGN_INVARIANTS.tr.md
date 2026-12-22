@@ -41,7 +41,7 @@ Bu belge, RPM Encrypter (`v4.4.0+`) için **taviz verilemez mimari, kriptografik
 
 ### `INV-07` — Saf-Rust Güvenliği, Bellek Sıfırlama, Çevrimsiz Mimari ve Sıfır Telemetri
 - Paket bağımlılığı kesin çevrimsizdir: `rpm-core` -> `rpm-storage` -> {`rpm-cli`, `rpm-gui`}.
-- Saf-Rust protokol/hata düzeltme modülleri (`crates/rpm-core/src/rs.rs`) `#![forbid(unsafe_code)]` uygular. `unsafe` FFI yalnızca `zeroize` / `Zeroizing` korumalı `SecretKey` içindeki bellek kilitlemeyle (`VirtualLock`/`mlock`) sınırlıdır.
+- Saf-Rust protokol/hata düzeltme modülleri (`crates/rpm-core/src/rs.rs`) `#![forbid(unsafe_code)]` uygular. `rpm-core` içinde `unsafe` FFI yalnızca `zeroize` / `Zeroizing` korumalı `SecretKey` içindeki bellek kilitlemeyle (`VirtualLock`/`mlock`) sınırlıdır. `rpm-storage` içinde ise işletim sisteminin dosya, kilit, izin, kabuk ve konsol çağrılarını saran küçük ve belgelenmiş yardımcılarla sınırlıdır.
 - Tüm bağımlılıklar `cargo-deny` (`deny.toml`) lisans/güvenlik açık/crates.io kurallarından geçmeli ve `Cargo.lock` `--locked` ile kilitli kalmalıdır.
 - Sıfır telemetri, sıfır analiz ve sıfır ağ bağlantısı.
 
@@ -52,3 +52,9 @@ Bu belge, RPM Encrypter (`v4.4.0+`) için **taviz verilemez mimari, kriptografik
 - CI; `cargo fmt --all -- --check`, `cargo clippy --locked --workspace --all-targets -- -D warnings`, `cargo test --locked --workspace --lib`, `cargo test --locked --workspace` (Windows + Linux) ve `cargo-deny` denetimlerini koşar.
 - Bağımlılık güncellemeleri otomatik Dependabot PR dalları açılmadan doğrudan `main` üzerinde `cargo update` ile yapılır; her gönderimde `cargo-deny` güvenlik açığı, lisans ve kaynak denetimini zorunlu kılar.
 - **GitHub `main` Dal Koruması (Tek Geliştirici Güvenli Mod):** **Repository Settings -> Rules -> Rulesets** altında **Default branch (`main`)** için **Restrict deletions** ve **Block force pushes** kuralları **Active** tutulur; böylece normal push akışı yavaşlamadan geçmiş silme/ezme kazaları önlenir.
+
+### `INV-10` — Yerinde Değiştirme, Silme ve Kesinti
+- Yerinde `update`, `rekey` ve `repair` kasanın kendi dosyasını kilitlemeli (yan dosya yok), yalnızca bütün girdiler hâlâ aynı ve değişmemişse yayımlamalı, dosya izinlerini korumalı ve son bileşendeki sembolik bağlantıyı gerçek dosyaya kadar izlemelidir.
+- Yeni kasa yayımlandıktan sonraki temizlik sorunları sonucu hataya çevirmemeli ve kurtarma kelimelerini gizlememelidir. O ana kadar parçalı kasa günlüğü önceki parçaları geri yükleyebilmelidir.
+- Kaynak dosyanın üzerine yazma başladıysa iptal, süren geçişi bitirip dosyayı silmelidir. Kaynak ya sağlamdır ya da silinmiştir. `--wipe` yalnızca kurtarma çıktısı yazıldıktan sonra başlar.
+- Ctrl+C ve pencere kapatma, süreç bitmeden geçici klasörlerin silinmesine izin vermelidir. Yalnızca ikinci istek hemen çıkabilir.

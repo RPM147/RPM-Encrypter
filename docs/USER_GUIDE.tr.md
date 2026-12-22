@@ -53,9 +53,10 @@ Tüm kasayı açmadan içeriği kontrol etmek veya yalnızca belirli dosyaları 
 
 - **Bütünlük Kontrolü (Parolasız) ve Onarım:** **Bütünlük Kontrolü (Parolasız)** düğmesi kasa başlığını, tüm veri parçalarının (chunk) çerçeve yapısını, sonda bozuk/artık bayt bulunmadığını (veya konteyner boyutunu), Reed-Solomon ile onarılabilir bayt sayısını ve dosyanın SHA-256 özetini parola girmeden doğrular. Disk hasarı almış Reed-Solomon korumalı kasalarda parolasız atomik onarım için **Onar (Reed-Solomon)** düğmesini (veya CLI’da `rpm-encrypter-cli repair <kasa> [-o <kopya>]` komutunu) kullanabilirsiniz.
 - **Meta Veriyi İncele, Kasa Gezgini, RAM-İçi Önizleme ve Seçilenleri Çıkar:** Parola veya kurtarma cümlesiyle şifreli dosya listesini açtıktan sonra dosyaları **Klasör Ağacı** veya **Düz Liste** görünümünde üç durumlu klasör seçimi, tür/boyut filtreleri ve arama kutusuyla gezebilirsiniz. Herhangi bir dosyanın yanındaki **Önizle** düğmesiyle (`16 MiB` sınırına kadar) UTF-8 metinleri (satır numarası ve `Ctrl+F` aramasıyla), görselleri (`PNG/JPEG/WebP/GIF/BMP`, yakınlaştırma ve `90°` döndürmeyle) veya ikili dosyaları salt-okunur Hex + ASCII görünümünde diske tek bayt geçici dosya yazmadan yalnızca RAM içinde görüntüleyebilirsiniz (önizleme yalnızca tüm bölme AEAD doğrulamasından geçtikten sonra açılır; pencere kapatma, `Esc`, sekme veya kasa değişiminde bellek sıfırlanır). Dilerseniz onay kutularıyla seçip **Seçilenleri Çıkar** düğmesine basın. *(Arka planda seçilen bölmenin tüm şifreli parçaları yine doğrulanır.)*
-- **Parçalı Kasa Bölme / Birleştirme (Split / Join):** **Şifrele** sekmesinden **Parçalı Bölme (Split)** boyutunu (`4000 MiB (FAT32 Güvenli)` veya özel MiB; profillere kaydedilebilir) seçerek ya da CLI’da `--split-mb <MiB>` vererek çıktıyı doğrudan `.vault.001`, `.vault.002`, ... parçalarına bölebilirsiniz. Mevcut bir `.vault` dosyasını bölmek veya parçaları yeniden birleştirmek için **İncele → Parçalı Kasa Böl / Birleştir** aracını (ya da CLI `split` / `join`) kullanabilirsiniz. **Çöz**, **İncele**, **Kasa Karşılaştırma**, **Anahtar Değiştir** ve **Onar** `.vault.001` açıldığında tüm parçaları diske geçici birleştirme dosyası yazmadan sanal olarak okur.
+- **Parçalı Kasa Bölme / Birleştirme (Split / Join):** **Şifrele** sekmesinden **Parçalı Bölme (Split)** boyutunu (`4000 MiB (FAT32 Güvenli)` veya özel MiB; profillere kaydedilebilir) seçerek ya da CLI’da `--split-mb <MiB>` vererek çıktıyı doğrudan `.vault.001`, `.vault.002`, ... parçalarına bölebilirsiniz. Mevcut bir `.vault` dosyasını bölmek veya parçaları yeniden birleştirmek için **İncele → Parçalı Kasa Böl / Birleştir** aracını (ya da CLI `split` / `join`) kullanabilirsiniz. **Çöz**, **İncele**, **Kasa Karşılaştırma**, **Anahtar Değiştir** ve **Onar** `.vault.001` açıldığında tüm parçaları diske geçici birleştirme dosyası yazmadan sanal olarak okur. Birleştirme, kaydetme penceresinde onaylamadığınız sürece var olan bir dosyanın üzerine yazmaz (CLI: `--force`).
+- **Yarım Kalan Parçalı Kasayı Kurtarma:** Parçalı kasa güncellenirken, onarılırken veya parolası değiştirilirken bilgisayar kapanırsa parçalar eksik kalabilir. Klasörü **Soğuk Depolama Sağlık Tarayıcısı** ile tarayıp yarım kalan işlemin yanındaki **Parçaları kurtar** düğmesine basın (veya `rpm-encrypter-cli split-recover <herhangi bir parça>` çalıştırın). Önceki kasa geri gelir ve önceki parolasıyla açılır.
 - **Shamir Kurtarma Payları (Böl / Birleştir):** Mevcut bir 24 kelimelik kurtarma cümlesini `M-of-N` `RPM-S1-...` paylarına ve gömülü SVG QR kodlu çevrimdışı HTML kartlarına bölmek veya `M` payı tekrar 24 kelimeye birleştirmek için **İncele → Shamir Kurtarma Payları** bölümünü (ya da CLI `recovery-shares split` / `combine` komutlarını) kullanabilirsiniz.
-- **Soğuk Depolama Sağlık Tarayıcısı:** `.vault` ve parçalı `.vault.NNN` kasalarını (ve yeniden adlandırılmış Stealth kasalar için isteğe bağlı **Tüm dosyaları tara** / `--all-files`) özyinelemeli tarayıp eksik parçaları, yarım kalmış bölme günlüklerini, yapısal bozulmaları ve Reed-Solomon bit-rot hasarını görmek için **İncele → Soğuk Depolama Sağlık Tarayıcısı** bölümünü (veya CLI `audit <klasor>`) kullanın. Varsayılan olarak salt-okunurdur; **Bozuk RS Kasalarını Onar** (`--auto-repair`) yalnızca onarılabilir RS kasalarını atomik olarak yerinde onarıp kalan bozuk baytın `0` olduğunu yeniden doğrular.
+- **Soğuk Depolama Sağlık Tarayıcısı:** `.vault` ve parçalı `.vault.NNN` kasalarını (ve yeniden adlandırılmış Stealth kasalar için isteğe bağlı **Tüm dosyaları tara** / `--all-files`) özyinelemeli tarayıp eksik parçaları, yarım kalmış bölme günlüklerini, çözülmüş dosya içerebilecek `.rpm_unpack_*` klasörlerini, yapısal bozulmaları ve Reed-Solomon bit-rot hasarını görmek için **İncele → Soğuk Depolama Sağlık Tarayıcısı** bölümünü (veya CLI `audit <klasor>`) kullanın. Varsayılan olarak salt-okunurdur; **Bozuk RS Kasalarını Onar** (`--auto-repair`) yalnızca onarılabilir RS kasalarını atomik olarak yerinde onarıp kalan bozuk baytın `0` olduğunu yeniden doğrular.
 
 ## Kasa ve klasör karşılaştırma (Vault Diff)
 
@@ -88,7 +89,7 @@ Bu işlem yalnızca standart (dolgusuz) kasalarda kasa anahtarını yeni parolay
 
 ## Komut satırından hızlı kullanım
 
-Örnekte paket klasöründe bir terminal açıldığı, `Belgeler` klasörünün ve `anahtar.key` dosyasının burada bulunduğu varsayılır. Windows PowerShell’de komutların başındaki `./rpm-encrypter-cli` yerine `.\rpm-encrypter-cli.exe` yazın. Parolayı program sorduğunda girin. İlk komutun sonunda gösterilen kurtarma cümlesini güvenli bir yere kaydedin.
+Örnekte paket klasöründe bir terminal açıldığı, `Belgeler` klasörünün ve `anahtar.key` dosyasının burada bulunduğu varsayılır. Windows PowerShell’de komutların başındaki `./rpm-encrypter-cli` yerine `.\rpm-encrypter-cli.exe` yazın. Parolayı program sorduğunda girin. `encrypt` komutunun gösterdiği kurtarma cümlesini güvenli bir yere kaydedin. `--wipe` kullanırsanız cümle, kaynak dosyalar silinmeden önce gösterilir.
 
 ```sh
 # Klasörü parola + anahtar dosyasıyla şifrele ve çevrimdışı yazdırılabilir HTML kurtarma kartı üret
@@ -122,7 +123,10 @@ Bu işlem yalnızca standart (dolgusuz) kasalarda kasa anahtarını yeni parolay
 
 # Mevcut kasayı böl veya parçaları tek .vault dosyasında birleştir
 ./rpm-encrypter-cli split ./Belgeler.vault --part-mb 100
-./rpm-encrypter-cli join ./Belgeler.vault.001 -o ./Belgeler.birlesik.vault
+./rpm-encrypter-cli join ./Belgeler.vault.001 -o ./Belgeler.birlesik.vault   # var olan dosyanın üzerine yazmak için --force ekle
+
+# Parçalı kasada yarım kalan güncelleme, onarım veya rekey sonrasında önceki parçaları geri yükle
+./rpm-encrypter-cli split-recover ./Belgeler.vault.001
 
 # Hasarlı Reed-Solomon kasasını parolasız atomik olarak onar (yerinde veya kopyaya)
 ./rpm-encrypter-cli repair ./Belgeler.vault --threads 4
@@ -149,6 +153,9 @@ Bu işlem yalnızca standart (dolgusuz) kasalarda kasa anahtarını yeni parolay
 # Dolgusuz kasayı diske düz metin yazmadan yerinde güncelle (dosya ekle, değiştir, glob ile kaldır)
 ./rpm-encrypter-cli update ./Belgeler.vault --add ./2026-fatura.pdf --remove "eski/*.tmp" --threads 4
 
+# Kurtarma cümlesiyle güncelle ve yeni parola belirle (anahtar dosyalı kasada son iki seçenekten biri gerekir)
+./rpm-encrypter-cli update ./Belgeler.vault --add ./2026-fatura.pdf --recovery --new-keyfile ./yeni.key   # veya --clear-keyfile
+
 # Bu bilgisayar için Argon2id KDF kalibrasyonu yap, kriptografik keyfile veya Diceware parolası üret
 ./rpm-encrypter-cli bench-kdf --target-ms 1000
 ./rpm-encrypter-cli keyfile -o ./anahtar.key --bytes 4096
@@ -167,13 +174,17 @@ Bu işlem yalnızca standart (dolgusuz) kasalarda kasa anahtarını yeni parolay
 ./rpm-encrypter-cli decrypt ./Belgeler.vault --keyfile ./anahtar.key --progress always
 ```
 
+Windows’ta `--exclude` hem `alt/dosya.txt` hem `alt\dosya.txt` yazımını kabul eder. `.rpmignore` dosyalarında klasörleri yalnızca `/` ayırır, `\` ise sonraki karakteri kaçışlar. Hiçbir şeyle eşleşmeyen dışlama için uyarı gösterilir.
+
+**Komutu durdurma:** Durdurmak için Ctrl+C’ye bir kez basın. Komut geçici dosyalarını siler ve `130` koduyla çıkar. İkinci kez basarsanız hemen çıkar, bu durumda çözülmüş dosyalar içeren bir `.rpm_unpack_*` klasörü kalabilir. `--wipe` sırasında durdurursanız o an üzerine yazılan dosya yine silinir, kalan kaynak dosyalar sağlam kalır. Çıkış kodları: `0` başarılı, `1` hata (silinemeyen kaynak dosya dahil), `2` yanlış kimlik bilgisi veya komut kullanımı, `130` Ctrl+C ile durdurma.
+
 ## Windows için WinGet manifesti oluşturma
 
-Windows ZIP paketini ve `SHA256SUMS.txt` dosyasını `dist/` klasörüne koyun. Proje kökünde PowerShell ile aşağıdaki komutları çalıştırın. Betik, manifestleri `dist/winget/RPM147.RPMEncrypter/4.10.0/` klasörüne yazar.
+Windows ZIP paketini ve `SHA256SUMS.txt` dosyasını `dist/` klasörüne koyun. Proje kökünde PowerShell ile aşağıdaki komutları çalıştırın. Betik, manifestleri `dist/winget/RPM147.RPMEncrypter/4.10.1/` klasörüne yazar.
 
 ```powershell
-.\packaging\winget\generate-manifests.ps1 -Version 4.10.0
-winget validate --manifest .\dist\winget\RPM147.RPMEncrypter\4.10.0
+.\packaging\winget\generate-manifests.ps1 -Version 4.10.1
+winget validate --manifest .\dist\winget\RPM147.RPMEncrypter\4.10.1
 ```
 
 WinGet’e gönderim adımları için paketleme belgesine bakın. [WinGet paketleme belgesi](../packaging/winget/README.tr.md)

@@ -2,6 +2,43 @@
 
 > **English** (default) · [Türkçe](CHANGELOG.tr.md)
 
+## v4.10.1
+
+This release fixes data loss, recovery and privacy problems. Vault Format v5 is unchanged and existing vaults keep opening.
+
+**Changes that can affect scripts**
+
+- `join` and `repair -o` refuse an existing output file. Pass `--force` to replace it.
+- `update --recovery` on a vault with a keyfile needs `--new-keyfile <PATH>` or `--clear-keyfile`. It used to remove the keyfile silently.
+- `encrypt --wipe` and `update --wipe` exit with 1 if a source file could not be wiped. A command stopped with Ctrl+C exits with 130.
+- On Windows, a backslash in `--exclude` separates folders. `.rpmignore` files keep their escaping rules.
+- Names for `cat`, `decrypt --only` and `update --remove` are used exactly as given, including leading and trailing spaces.
+- `audit` lists leftover decrypted folders as a finding, and its JSON has a new `leftover_count` field.
+
+**Vault safety**
+
+- Cancelling a secure wipe no longer leaves a half-overwritten file. The current file is finished and deleted, later files stay untouched.
+- Two operations on the same vault can no longer overwrite each other's changes. The second one stops, and a vault that changed during the run is never replaced.
+- A locked backup part no longer hides the new recovery words after a split vault was updated.
+- `encrypt` prints the recovery words before `--wipe` starts. `update --json` never writes them to stdout.
+- An interrupted split vault update can be undone with the new `split-recover` command or the **Recover parts** button in the audit results.
+- `update`, `rekey` and `repair` keep the vault's file permissions, and follow a symbolic link to the real vault instead of replacing the link.
+
+**Privacy**
+
+- Ctrl+C, closing the console window or closing the app stops the running job and removes decrypted temporary files first. A second Ctrl+C or close exits immediately.
+- A hidden vault is refused if a hard link would store the same file in both compartments, because the outer password could open it.
+- Private files on Windows are created with owner-only access from the start. Clearing the session hides all password fields again.
+
+**App and checks**
+
+- The app reports finished work as finished, even if you pressed cancel at the last moment.
+- Exclusions that match nothing produce a warning.
+- Integrity checks report damaged key slots that can never be opened.
+- **Show in Folder** works for names with commas. The clipboard is reported as cleared only if it was.
+- The queue rejects a job that would wipe a folder another queued job still has to encrypt.
+- On Linux, file names with a backslash are rejected early with a clear message.
+
 ## v4.10.0
 
 - **Zero-Plaintext Streaming Vault Update (`update` — Repack, `rpm-core`, `rpm-storage`, `rpm-cli`, `rpm-gui`):** Added a pure-Rust `#![forbid(unsafe_code)]` two-pipe streaming vault repack engine (`repack.rs`) that adds, replaces, or removes files/folders/globs inside existing vaults without writing a single plaintext byte to disk (`INV-02`/`INV-03`). Always mints a fresh DEK, `vault_id`, KDF salt, and `payload_ctx` to guarantee zero AEAD nonce reuse; preserves GNU long names (`>100 B`), PAX sizes (`>8 GiB`), and valid v5 chunk sizes (`16 KiB..=16 MiB`); rejects padded/hidden containers (`INV-06`) and in-place Stealth updates (`INV-05`, supporting Stealth to `-o <new_path>`); supports crash-safe atomic in-place updates for single and growing/shrinking multi-part split volumes (`.rpm_split_journal_*.json`); never silently drops recovery slots (generates a fresh 24-word recovery key by default or verifies and re-wraps existing recovery via `--keep-recovery` / `--keep-recovery-stdin`); and runs post-commit AEAD readback verification before optional `--wipe` of newly added local files. Available via CLI `update` and GUI **Inspect → Update Vault** (with a Vault Explorer **Send Selected to Update** shortcut, pre-update recovery confirmation modal, and interactive expensive-KDF consent).

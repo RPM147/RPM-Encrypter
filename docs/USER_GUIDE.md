@@ -53,9 +53,10 @@ Use the **Inspect** tab to verify integrity or restore specific files without wr
 
 - **Integrity Check (No Password) & Repair:** Click **Integrity Check (No Password)** to verify the vault header, chunk framing, exact EOF/container-size boundary, Reed-Solomon repairable bytes (if enabled), and full-file SHA-256 digest without needing credentials. For Reed-Solomon protected vaults with disk damage, click **Repair (Reed-Solomon)** (or run `rpm-encrypter-cli repair <vault> [-o <copy>]`) to atomically write corrected blocks without a password.
 - **Inspect Metadata, Vault Explorer, RAM-Only Preview & Extract Selected:** Unlock the encrypted manifest with a password or recovery phrase to browse files in **Folder Tree** or **Flat List** view with tri-state folder checkboxes, category/size filters, and search. Click **Preview** beside any file (up to `16 MiB`) to view UTF-8 text (with line numbers and `Ctrl+F` search), images (`PNG/JPEG/WebP/GIF/BMP` with zoom and `90°` rotation), or a read-only Hex + ASCII view for binary files purely in RAM after full AEAD authentication completes with zero temporary files on disk (closing, `Esc`, switching tabs, or changing vaults scrubs the preview buffer), or check files/folders and click **Extract Selected**. *(Every chunk in that compartment is still authenticated before anything is returned or written to disk.)*
-- **Split / Join Multi-Part Volumes:** Select a **Split Volume** size on the **Encrypt** tab (including `4000 MiB (FAT32 Safe)` or custom MiB, savable in profiles) or pass `--split-mb <MiB>` in CLI to write `.vault.001`, `.vault.002`, ... directly. Use **Inspect → Split / Join Vault Volumes** (or CLI `split` / `join`) to split an existing `.vault` or reassemble parts. Opening any `.vault.001` part in **Decrypt**, **Inspect**, **Vault Diff**, **Re-Key**, or **Repair** reads all parts virtually with zero temporary merged files on disk.
+- **Split / Join Multi-Part Volumes:** Select a **Split Volume** size on the **Encrypt** tab (including `4000 MiB (FAT32 Safe)` or custom MiB, savable in profiles) or pass `--split-mb <MiB>` in CLI to write `.vault.001`, `.vault.002`, ... directly. Use **Inspect → Split / Join Vault Volumes** (or CLI `split` / `join`) to split an existing `.vault` or reassemble parts. Opening any `.vault.001` part in **Decrypt**, **Inspect**, **Vault Diff**, **Re-Key**, or **Repair** reads all parts virtually with zero temporary merged files on disk. Joining keeps an existing output file unless you confirm it in the save dialog (CLI: `--force`).
+- **Recovering an Interrupted Split Vault:** If the computer stops while a split vault is being updated, repaired or re-keyed, its parts can end up incomplete. Scan the folder with **Cold-Storage Vault Health Auditor** and click **Recover parts** next to the interrupted entry (or run `rpm-encrypter-cli split-recover <any part>`). This restores the previous vault, which opens with its previous password.
 - **Shamir Recovery Shares (Split / Combine):** Expand **Inspect → Shamir Recovery Shares** (or run `rpm-encrypter-cli recovery-shares split` / `combine`) to split any existing 24-word recovery phrase into `M-of-N` `RPM-S1-...` shares + offline printable SVG QR HTML cards, or recombine `M` shares back into the 24-word phrase.
-- **Cold-Storage Vault Health Auditor:** Expand **Inspect → Cold-Storage Vault Health Auditor** (or run `rpm-encrypter-cli audit <dir>`) to recursively check `.vault` and multi-part `.vault.NNN` archives (plus optional **Include all files** / `--all-files` for renamed Stealth containers) for missing split parts, leftover split journals, structural corruption, and Reed-Solomon bit-rot — read-only by default, with an explicit **Auto-Repair Degraded RS** action (`--auto-repair`) that atomically repairs degraded RS vaults and re-verifies zero remaining damaged bytes.
+- **Cold-Storage Vault Health Auditor:** Expand **Inspect → Cold-Storage Vault Health Auditor** (or run `rpm-encrypter-cli audit <dir>`) to recursively check `.vault` and multi-part `.vault.NNN` archives (plus optional **Include all files** / `--all-files` for renamed Stealth containers) for missing split parts, leftover split journals, leftover `.rpm_unpack_*` folders that may hold decrypted files, structural corruption, and Reed-Solomon bit-rot — read-only by default, with an explicit **Auto-Repair Degraded RS** action (`--auto-repair`) that atomically repairs degraded RS vaults and re-verifies zero remaining damaged bytes.
 
 ## Comparing vaults & local folders (Vault Diff)
 
@@ -85,7 +86,7 @@ Re-keying only re-wraps the DEK under the new credentials (`O(1)` cryptographic 
 
 ## Quick CLI usage
 
-Examples below assume a terminal opened in the extracted release folder with `./Docs` and `./my.key` nearby. On Windows PowerShell, replace `./rpm-encrypter-cli` with `.\rpm-encrypter-cli.exe`. Save the 24-word recovery phrase printed at the end of `encrypt`.
+Examples below assume a terminal opened in the extracted release folder with `./Docs` and `./my.key` nearby. On Windows PowerShell, replace `./rpm-encrypter-cli` with `.\rpm-encrypter-cli.exe`. Save the 24-word recovery phrase printed by `encrypt`. With `--wipe` it is printed before any source file is deleted.
 
 ```sh
 # Encrypt a folder with password + keyfile and write an offline printable HTML recovery sheet
@@ -119,7 +120,10 @@ Examples below assume a terminal opened in the extracted release folder with `./
 
 # Split an existing vault or join split parts back into a single .vault
 ./rpm-encrypter-cli split ./Docs.vault --part-mb 100
-./rpm-encrypter-cli join ./Docs.vault.001 -o ./Docs.joined.vault
+./rpm-encrypter-cli join ./Docs.vault.001 -o ./Docs.joined.vault   # add --force to replace an existing file
+
+# Restore the previous parts after an interrupted update, repair or rekey of a split vault
+./rpm-encrypter-cli split-recover ./Docs.vault.001
 
 # Repair a damaged Reed-Solomon vault without a password (in place or to a copy)
 ./rpm-encrypter-cli repair ./Docs.vault --threads 4
@@ -146,6 +150,9 @@ Examples below assume a terminal opened in the extracted release folder with `./
 # Update a non-padded vault in place with zero plaintext on disk (add, replace, remove globs)
 ./rpm-encrypter-cli update ./Docs.vault --add ./2026-receipt.pdf --remove "old/*.tmp" --threads 4
 
+# Update with the recovery phrase and set a new password (a vault with a keyfile needs one of the last two options)
+./rpm-encrypter-cli update ./Docs.vault --add ./2026-receipt.pdf --recovery --new-keyfile ./new.key   # or --clear-keyfile
+
 # Calibrate Argon2id KDF parameters for this machine, generate a CSPRNG keyfile, or a Diceware passphrase
 ./rpm-encrypter-cli bench-kdf --target-ms 1000
 ./rpm-encrypter-cli keyfile -o ./my.key --bytes 4096
@@ -164,13 +171,17 @@ For `encrypt`, `decrypt`, `inspect`, `repair`, and `diff`, `--threads <0..=64>` 
 ./rpm-encrypter-cli decrypt ./Docs.vault --keyfile ./my.key --progress always
 ```
 
+On Windows, `--exclude` accepts both `sub/file.txt` and `sub\file.txt`. In `.rpmignore` files only `/` separates folders and `\` escapes the next character. An exclusion that matches nothing produces a warning.
+
+**Stopping a command:** Press Ctrl+C once to stop. The command removes its temporary files and exits with `130`. Press it again to exit immediately, which can leave a `.rpm_unpack_*` folder with decrypted files. If you stop `--wipe`, the file being overwritten is still deleted and the remaining source files stay intact. Exit codes: `0` success, `1` error (including a source that could not be wiped), `2` wrong credentials or arguments, `130` stopped with Ctrl+C.
+
 ## Generating WinGet manifests (Windows)
 
-Place the Windows ZIP package and `SHA256SUMS.txt` into `dist/`, then run from the repository root in PowerShell to emit manifests under `dist/winget/RPM147.RPMEncrypter/4.10.0/`:
+Place the Windows ZIP package and `SHA256SUMS.txt` into `dist/`, then run from the repository root in PowerShell to emit manifests under `dist/winget/RPM147.RPMEncrypter/4.10.1/`:
 
 ```powershell
-.\packaging\winget\generate-manifests.ps1 -Version 4.10.0
-winget validate --manifest .\dist\winget\RPM147.RPMEncrypter\4.10.0
+.\packaging\winget\generate-manifests.ps1 -Version 4.10.1
+winget validate --manifest .\dist\winget\RPM147.RPMEncrypter\4.10.1
 ```
 
 See [WinGet packaging guide](../packaging/winget/README.md) for submission details.

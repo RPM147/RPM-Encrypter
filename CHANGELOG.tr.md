@@ -2,6 +2,43 @@
 
 > [English](CHANGELOG.md) (varsayılan) · **Türkçe**
 
+## v4.10.1
+
+Bu sürüm veri kaybı, kurtarma ve gizlilik sorunlarını giderir. Kasa Biçimi v5 değişmedi, eski kasalar açılmaya devam eder.
+
+**Betikleri etkileyebilecek değişiklikler**
+
+- `join` ve `repair -o` var olan bir çıktı dosyasının üzerine yazmaz. Üzerine yazmak için `--force` ekleyin.
+- Anahtar dosyası kullanan bir kasada `update --recovery` için `--new-keyfile <YOL>` veya `--clear-keyfile` gerekir. Önceden anahtar dosyası sessizce kaldırılıyordu.
+- `encrypt --wipe` ve `update --wipe` bir kaynak dosyayı silemezse 1 koduyla çıkar. Ctrl+C ile durdurulan komut 130 koduyla çıkar.
+- Windows’ta `--exclude` içindeki ters eğik çizgi klasörleri ayırır. `.rpmignore` dosyalarındaki kaçış kuralları değişmedi.
+- `cat`, `decrypt --only` ve `update --remove` adları baştaki ve sondaki boşluklar dahil aynen kullanır.
+- `audit`, kalmış çözülmüş klasörleri bulgu olarak listeler. JSON çıktısına `leftover_count` alanı eklendi.
+
+**Kasa güvenliği**
+
+- Güvenli silmeyi iptal etmek artık yarısı bozulmuş dosya bırakmaz. O anki dosya bitirilip silinir, sonrakilere dokunulmaz.
+- Aynı kasadaki iki işlem birbirinin değişikliklerini ezemez. İkincisi durur. İşlem sırasında değişen kasanın üzerine yazılmaz.
+- Parçalı kasa güncellendikten sonra kilitli kalan bir yedek parça, yeni kurtarma kelimelerinin gösterilmesini engellemez.
+- `encrypt`, kurtarma kelimelerini `--wipe` başlamadan önce yazar. `update --json` bu kelimeleri stdout’a yazmaz.
+- Yarım kalan parçalı kasa güncellemesi, yeni `split-recover` komutuyla veya denetim sonucundaki **Parçaları kurtar** düğmesiyle geri alınabilir.
+- `update`, `rekey` ve `repair` kasanın dosya izinlerini korur. Sembolik bağlantı verilirse bağlantıyı değil gerçek kasayı değiştirir.
+
+**Gizlilik**
+
+- Ctrl+C’ye basmak, konsol penceresini veya uygulamayı kapatmak önce çalışan işi durdurur ve çözülmüş geçici dosyaları siler. İkinci Ctrl+C veya kapatma hemen çıkar.
+- Sabit bağlantı (hard link) yüzünden aynı dosya hem dış hem gizli bölmeye girecekse gizli kasa oluşturulmaz. Aksi hâlde dosya dış parolayla açılabilirdi.
+- Windows’ta özel dosyalar baştan yalnızca size açık oluşturulur. Oturum temizlenince bütün parola alanları yeniden gizlenir.
+
+**Uygulama ve denetimler**
+
+- Son anda iptale bassanız bile uygulama, tamamlanmış işi tamamlandı olarak bildirir.
+- Hiçbir şeyle eşleşmeyen dışlama desenleri için uyarı gösterilir.
+- Bütünlük kontrolü, hiçbir zaman açılamayacak bozuk anahtar yuvalarını bildirir.
+- **Klasörde Göster**, adında virgül olan dosyalarda da çalışır. Pano yalnızca gerçekten temizlendiyse temizlendi denir.
+- Kuyruk, başka bir işin henüz şifreleyeceği klasörü silecek işi kabul etmez.
+- Linux’ta adında ters eğik çizgi olan dosyalar, açık bir iletiyle baştan reddedilir.
+
 ## v4.10.0
 
 - **Diskte Sıfır Düz Metinle Kasa Güncelleme (`update` — Akışlı Yeniden Paketleme, `rpm-core`, `rpm-storage`, `rpm-cli`, `rpm-gui`):** Diske tek bayt düz metin yazmadan mevcut kasalara dosya/klasör ekleyen, güncelleyen (`--replace`) veya kaldıran (`--remove` exact/önek/glob) saf Rust `#![forbid(unsafe_code)]` iki-borulu akış motoru (`repack.rs`) eklendi (`INV-02`/`INV-03`). AEAD nonce tekrarını kesinlikle önlemek için her güncellemede taze DEK, `vault_id`, KDF tuzu ve `payload_ctx` üretir; GNU uzun yollarını (`>100 B`), PAX boyutlarını (`>8 GiB`) ve tüm geçerli v5 parça boyutlarını (`16 KiB..=16 MiB`) korur; dolgulu/gizli kasaları (`INV-06`) ve yerinde Stealth güncellemeyi (`INV-05`; `-o <yeni_dosya>` ile desteklenir) reddeder; tekil ve büyüyen/küçülen parçalı kasalarda (`.rpm_split_journal_*.json`) çökme korumalı atomik yerinde değişim sunar; kurtarma slotunu asla sessizce düşürmez (varsayılan taze 24 kelime veya kaynak kasaya karşı doğrulanan `--keep-recovery` / `--keep-recovery-stdin`) ve isteğe bağlı `--wipe` öncesi commit sonrası AEAD geri-okuma doğrulaması yapar. CLI `update` ve GUI **İncele → Kasayı Güncelle** (Kasa Gezgini **Seçileni Güncellemeye Aktar** kısayolu, güncelleme öncesi kurtarma onay penceresi ve pahalı KDF onayıyla) üzerinden kullanılabilir.

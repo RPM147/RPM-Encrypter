@@ -1,0 +1,370 @@
+//! Kills the real program at many moments, as a crash or power button would, and checks
+//! that nothing is lost and no plaintext is left in an unexpected place.
+//!
+//! - `RPM_KILL_POINTS`: kills per command (default 3).
+//! - `RPM_KILL_SEED`: chooses the moments. A failure prints both values.
+#[path = "support/process.rs"]
+mod process;
+
+use process::{words, Case, Output, NEW_PW, PW};
+use rand::{rngs::StdRng, Rng, SeedableRng};
+use std::time::{Duration, Instant};
+
+const BIG: usize = 24;
+const ADDED: usize = 12;
+
+struct Command {
+    name: &'static str,
+    prepare: fn(&Case),
+    args: &'static [&'static str],
+    input: &'static [&'static str],
+    /// Part of a file name that appears at the moment that is worth more tests.
+    marker: Option<&'static str>,
+    check: fn(&Case, &Output),
+}
+
+fn env(name: &str, default: u64) -> u64 {
+    std::env::var(name).map_or(default, |v| v.parse().unwrap())
+}
+
+fn kill_at_many_moments(command: Command) {
+    let Command {
+        name,
+        prepare,
+        args,
+        input,
+        marker,
+        check,
+    } = command;
+    let points = env("RPM_KILL_POINTS", 3) as usize;
+    let seed = env("RPM_KILL_SEED", 0x52fe_2026);
+
+    let c = Case::new();
+    prepare(&c);
+    let start = Instant::now();
+    let whole = c.run(args, input).ok();
+    let duration = start.elapsed();
+    check(&c, &whole);
+
+    let mut killed = 0;
+    let mut point = 0;
+    let mut seen = [0; 3];
+    // A command that finished first is checked too, but does not count.
+    while killed < points && point < points * 5 {
+        let mut rng = StdRng::seed_from_u64(seed ^ (point as u64) << 32);
+        let c = Case::new();
+        prepare(&c);
+        let mut run = c.start(args, input);
+        let moment = match marker.filter(|_| point % 3 == 2) {
+            // Publishing files is a tiny part of the whole duration.
+            Some(marker) => {
+                run.wait_until(|| c.files(".").iter().any(|f| f.contains(marker)));
+                let extra = Duration::from_micros(rng.gen_range(0..8000));
+                std::thread::sleep(extra);
+                format!("{extra:?} after {marker}")
+            }
+            None => {
+                let at = duration.mul_f64((point % points) as f64 / points as f64)
+                    + duration.mul_f64(rng.gen::<f64>() / points as f64);
+                std::thread::sleep(at);
+                format!("{at:?} of {duration:?}")
+            }
+        };
+        killed += usize::from(run.is_running());
+        run.kill();
+        let result = run.finish();
+        let files = c.files(".");
+        let traces = [
+            files.iter().any(|f| f.contains(".rpm_split_journal_")),
+            files.iter().any(|f| f.contains(".rpm_unpack_")),
+            !c.is_big("s/big.bin", BIG, 1),
+        ];
+        for (count, trace) in seen.iter_mut().zip(traces) {
+            *count += usize::from(trace);
+        }
+        let checked = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            no_stray_plaintext(&c);
+            check(&c, &result);
+        }));
+        if checked.is_err() {
+            panic!(
+                "{name} killed at {moment}, RPM_KILL_SEED={seed} point {point}\n{result}\n\
+                 files after the kill: {files:#?}"
+            );
+        }
+        point += 1;
+    }
+    println!(
+        "{name}: {killed} kills in {point} runs, whole command {duration:?}. Left behind: \
+         {} journals, {} staging folders, {} overwritten or deleted sources",
+        seen[0], seen[1], seen[2]
+    );
+    assert!(killed > 0, "{name} always finished first");
+}
+
+/// Plaintext may only be in the sources, in the output folder and in the staging folders
+/// that `audit` reports.
+fn no_stray_plaintext(c: &Case) {
+    let mut staging = false;
+    for file in c.files(".") {
+        let name = file.trim_start_matches("./");
+        if name.contains(".rpm_unpack_") {
+            staging = true;
+        } else if !["s/", "out/", "add.bin"]
+            .iter()
+            .any(|p| name.starts_with(p))
+        {
+            let data = c.read(name);
+            for seed in [1, 2] {
+                assert!(!process::contains_big(&data, seed), "plaintext in {name}");
+            }
+        }
+    }
+    if staging {
+        let audit = c.run(&["audit", "."], &[]).fails();
+        assert!(audit.out.contains(".rpm_unpack_"), "{audit}");
+    }
+}
+
+/// What a user does after an interrupted replacement.
+fn recover(c: &Case) {
+    if c.has(".rpm_split_journal_") {
+        c.run(&["split-recover", "s.vault.001"], &[]).ok();
+        assert!(!c.has(".rpm_split_journal_"));
+    }
+}
+
+fn checked_file(c: &Case, name: &str) -> String {
+    c.files("check")
+        .into_iter()
+        .find(|f| f.ends_with(name))
+        .unwrap_or_else(|| panic!("{name} is not in the vault"))
+}
+
+fn assert_original_data(c: &Case, vault: &str, password: &str) {
+    let _ = std::fs::remove_dir_all(c.path("check"));
+    std::fs::create_dir(c.path("check")).unwrap();
+    let args = ["decrypt", vault, "-o", "check", "--password-stdin"];
+    c.run(&args, &[password]).ok();
+    assert!(c.is_big(checked_file(c, "big.bin"), BIG, 1), "wrong data");
+    assert_eq!(c.read(&checked_file(c, "note.txt")), b"note");
+}
+
+fn sources(c: &Case) {
+    c.write_big("s/big.bin", BIG, 1);
+    c.write("s/note.txt", "note");
+}
+
+fn vault(c: &Case) {
+    sources(c);
+    c.encrypt(&["s", "--no-compress"]);
+    c.write_big("add.bin", ADDED, 2);
+}
+
+fn split_vault(c: &Case) {
+    sources(c);
+    c.encrypt(&["s", "--no-compress", "--split-mb", "1"]);
+    c.write_big("add.bin", ADDED, 2);
+}
+
+fn check_update(c: &Case, vault: &str, result: &Output) {
+    recover(c);
+    assert_original_data(c, vault, PW);
+    if c.is_big("add.bin", ADDED, 2) {
+        // The update may have been complete already.
+        let again = [
+            "update",
+            vault,
+            "--add",
+            "add.bin",
+            "--replace",
+            "--password-stdin",
+        ];
+        c.run(&again, &[PW]).ok();
+        assert_original_data(c, vault, PW);
+    } else {
+        assert!(words(&result.out).is_some(), "wiped before the words");
+    }
+    assert!(c.is_big(checked_file(c, "add.bin"), ADDED, 2));
+}
+
+#[test]
+fn encrypt_and_wipe() {
+    kill_at_many_moments(Command {
+        name: "encrypt --wipe",
+        prepare: sources,
+        args: &[
+            "encrypt",
+            "s",
+            "-o",
+            ".",
+            "--no-compress",
+            "--wipe",
+            "--password-stdin",
+        ],
+        input: &[PW],
+        marker: None,
+        check: |c, result| {
+            let whole = c.is_big("s/big.bin", BIG, 1)
+                && std::fs::read(c.path("s/note.txt")).is_ok_and(|d| d == b"note");
+            if c.exists("s.vault") {
+                assert_original_data(c, "s.vault", PW);
+            }
+            if whole {
+                c.encrypt(&["s", "--no-compress"]);
+            } else {
+                assert!(c.exists("s.vault"), "sources are gone without a vault");
+                assert!(words(&result.out).is_some(), "wiped before the words");
+            }
+        },
+    });
+}
+
+#[test]
+fn decrypt() {
+    kill_at_many_moments(Command {
+        name: "decrypt",
+        prepare: |c| {
+            vault(c);
+            std::fs::create_dir(c.path("out")).unwrap();
+        },
+        args: &["decrypt", "s.vault", "-o", "out", "--password-stdin"],
+        input: &[PW],
+        marker: Some(".rpm_unpack_"),
+        check: |c, _| {
+            let finished: Vec<_> = c
+                .files("out")
+                .into_iter()
+                .filter(|f| !f.contains(".rpm_unpack_"))
+                .collect();
+            if !finished.is_empty() {
+                assert_eq!(finished, ["out/s/big.bin", "out/s/note.txt"]);
+                assert!(c.is_big("out/s/big.bin", BIG, 1));
+            }
+            assert_original_data(c, "s.vault", PW);
+        },
+    });
+}
+
+#[test]
+fn update_single_file() {
+    kill_at_many_moments(Command {
+        name: "update",
+        prepare: vault,
+        args: &["update", "s.vault", "--add", "add.bin", "--password-stdin"],
+        input: &[PW],
+        marker: Some(".rpm_tmp_"),
+        check: |c, result| check_update(c, "s.vault", result),
+    });
+}
+
+#[test]
+fn update_split_and_wipe() {
+    kill_at_many_moments(Command {
+        name: "split update --wipe",
+        prepare: split_vault,
+        args: &[
+            "update",
+            "s.vault.001",
+            "--add",
+            "add.bin",
+            "--wipe",
+            "--password-stdin",
+        ],
+        input: &[PW],
+        marker: Some(".rpm_bak_"),
+        check: |c, result| check_update(c, "s.vault.001", result),
+    });
+}
+
+#[test]
+fn rekey_split() {
+    kill_at_many_moments(Command {
+        name: "split rekey",
+        prepare: split_vault,
+        args: &["rekey", "s.vault.001", "--password-stdin"],
+        input: &[PW, NEW_PW],
+        marker: Some(".rpm_bak_"),
+        check: |c, _| {
+            recover(c);
+            let password = if c.listing("s.vault.001", PW).is_some() {
+                PW
+            } else {
+                NEW_PW
+            };
+            assert_original_data(c, "s.vault.001", password);
+            let again = ["rekey", "s.vault.001", "--password-stdin"];
+            c.run(&again, &[password, "third-Test-1204k"]).ok();
+            assert_original_data(c, "s.vault.001", "third-Test-1204k");
+        },
+    });
+}
+
+#[test]
+fn repair_split() {
+    kill_at_many_moments(Command {
+        name: "split repair",
+        prepare: |c| {
+            sources(c);
+            let split = ["s", "--no-compress", "--split-mb", "1", "--reed-solomon"];
+            c.encrypt(&split);
+            let mut part = c.read("s.vault.005");
+            part[5000..5400].iter_mut().for_each(|b| *b ^= 0x5a);
+            c.write("s.vault.005", part);
+        },
+        args: &["repair", "s.vault.001"],
+        input: &[],
+        marker: Some(".rpm_bak_"),
+        check: |c, _| {
+            recover(c);
+            assert_original_data(c, "s.vault.001", PW);
+            c.run(&["repair", "s.vault.001"], &[]).ok();
+            assert_original_data(c, "s.vault.001", PW);
+            c.run(&["audit", "s.vault.001"], &[]).ok();
+        },
+    });
+}
+
+#[test]
+fn split() {
+    kill_at_many_moments(Command {
+        name: "split",
+        prepare: |c| {
+            vault(c);
+            std::fs::create_dir(c.path("parts")).unwrap();
+        },
+        args: &["split", "s.vault", "--part-mb", "1", "-o", "parts"],
+        input: &[],
+        marker: Some(".rpm_split_journal_"),
+        check: |c, _| {
+            assert_original_data(c, "s.vault", PW);
+            if c.files("parts").iter().any(|f| f.contains("journal")) {
+                c.run(&["split-recover", "parts/s.vault.001"], &[]).ok();
+            }
+            if !c.exists("parts/s.vault.001") {
+                let again = ["split", "s.vault", "--part-mb", "1", "-o", "parts"];
+                c.run(&again, &[]).ok();
+            }
+            assert_original_data(c, "parts/s.vault.001", PW);
+        },
+    });
+}
+
+#[test]
+fn join() {
+    kill_at_many_moments(Command {
+        name: "join",
+        prepare: split_vault,
+        args: &["join", "s.vault.001", "-o", "joined.vault"],
+        input: &[],
+        marker: None,
+        check: |c, _| {
+            if !c.exists("joined.vault") {
+                let again = ["join", "s.vault.001", "-o", "joined.vault"];
+                c.run(&again, &[]).ok();
+            }
+            assert_original_data(c, "joined.vault", PW);
+            assert_original_data(c, "s.vault.001", PW);
+        },
+    });
+}

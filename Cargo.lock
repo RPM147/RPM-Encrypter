@@ -3539,12 +3539,14 @@ version = "4.10.1"
 dependencies = [
  "clap",
  "ctrlc",
+ "libc",
  "rand 0.8.8",
  "rpassword",
  "rpm-core",
  "rpm-storage",
  "serde_json",
  "tempfile",
+ "windows-sys 0.59.0",
  "zeroize",
  "zxcvbn",
 ]

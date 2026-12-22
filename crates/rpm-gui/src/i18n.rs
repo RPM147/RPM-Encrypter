@@ -438,6 +438,9 @@ pub struct Strings {
     pub btn_split_now: &'static str,
     pub lbl_join_part: &'static str,
     pub lbl_join_output: &'static str,
+    pub err_join_exists: &'static str,
+    pub btn_split_recover: &'static str,
+    pub status_split_recovering: &'static str,
     pub btn_join_now: &'static str,
     pub status_splitting: &'static str,
     pub status_joining: &'static str,
@@ -886,6 +889,9 @@ pub const TR: Strings = Strings {
     btn_split_now: "Kasayı Böl",
     lbl_join_part: "Parça Dosyası (.001):",
     lbl_join_output: "Çıktı Dosyası (İsteğe bağlı):",
+    err_join_exists: "Çıktı dosyası zaten var. Üzerine yazmak için Gözat ile seçip onaylayın:",
+    btn_split_recover: "Parçaları kurtar",
+    status_split_recovering: "Yarım kalan parçalı kasa kurtarılıyor…",
     btn_join_now: "Parçaları Birleştir",
     status_splitting: "Kasa parçalara bölünüyor...",
     status_joining: "Parçalı kasa birleştiriliyor...",
@@ -1331,6 +1337,9 @@ pub const EN: Strings = Strings {
     btn_split_now: "Split Vault",
     lbl_join_part: "Split Part (.001):",
     lbl_join_output: "Output File (Optional):",
+    err_join_exists: "The output file already exists. To overwrite it, choose it with Browse and confirm:",
+    btn_split_recover: "Recover parts",
+    status_split_recovering: "Recovering the interrupted split vault…",
     btn_join_now: "Join Parts",
     status_splitting: "Splitting vault into parts...",
     status_joining: "Joining split volume parts...",
@@ -1468,8 +1477,8 @@ pub fn audit_detail(entry: &rpm_storage::AuditEntry, lang: AppLanguage) -> Strin
         )
         .into(),
         InterruptedSplitJournal => concat!(
-            "Yarım kalan bölme işleminin günlüğünü inceleyin. ",
-            "Yeni yazma işlemlerinden önce recover_split_journal çalıştırın."
+            "Parçalı kasaya yazma işlemi yarım kaldı. Yeni bir işlemden önce ",
+            "\"Parçaları kurtar\" düğmesiyle eski parçaları geri yükleyin."
         )
         .into(),
         MissingSplitPart | Corrupt | RepairFailed | IoError => {

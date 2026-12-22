@@ -321,6 +321,9 @@ impl RpmApp {
                 WorkerUpdate::RepairDone { text, vault_path } => {
                     self.finish_committed_job();
                     self.state.inspect.reset_manifest();
+                    // The listed health and journals describe the files before this change.
+                    self.state.audit.report = None;
+                    self.state.audit.status = None;
                     self.state.inspect.results = text.clone();
                     self.state.last_action = Some(LastCompletedAction {
                         summary: text.clone(),

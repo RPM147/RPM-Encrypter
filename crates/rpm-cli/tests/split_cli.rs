@@ -112,6 +112,93 @@ fn split_backup_warning_stays_on_stderr_after_recovery_output() {
 }
 
 #[test]
+fn join_and_repair_keep_an_existing_output_unless_forced() {
+    let dir = tempfile::tempdir().unwrap();
+    let src = dir.path().join("data");
+    fs::write(&src, pseudo_random_bytes(150_000, 3)).unwrap();
+    let opts = rpm_core::EncryptOptions {
+        kdf: KdfParams::fast_test(),
+        compressed: false,
+        reed_solomon: true,
+        ..Default::default()
+    };
+    let (_, _, parts) = rpm_storage::encrypt_sources_v5_split(
+        &[src],
+        &dir.path().join("a.vault"),
+        65536,
+        b"pw",
+        &opts,
+        std::sync::Arc::new(|_, _| {}),
+        Default::default(),
+        |_| {},
+    )
+    .unwrap();
+    let vault: Vec<u8> = parts.iter().flat_map(|p| fs::read(p).unwrap()).collect();
+    let part = parts[0].to_str().unwrap();
+    let out = dir.path().join("precious.txt");
+    let target = out.to_str().unwrap();
+    for command in ["join", "repair"] {
+        fs::write(&out, b"precious").unwrap();
+        let (code, _, err) = run(&["cli", command, part, "-o", target], "");
+        assert_eq!(code, 1);
+        assert!(
+            err.contains("precious.txt") && err.contains("--force"),
+            "{err}"
+        );
+        assert_eq!(fs::read(&out).unwrap(), b"precious");
+        let (code, _, err) = run(&["cli", command, part, "-o", target, "--force"], "");
+        assert_eq!(code, 0, "{err}");
+        assert_eq!(fs::read(&out).unwrap(), vault);
+        // --force never reaches the input parts.
+        let (code, _, _) = run(&["cli", command, part, "-o", part, "--force"], "");
+        assert_eq!(code, 1);
+        assert_eq!(run(&["cli", command, part, "--force"], "").0, 2);
+    }
+    let joined: Vec<u8> = parts.iter().flat_map(|p| fs::read(p).unwrap()).collect();
+    assert_eq!(joined, vault);
+}
+
+#[test]
+fn split_recover_restores_an_interrupted_volume() {
+    let dir = tempfile::tempdir().unwrap();
+    let part = |n: u32| dir.path().join(format!("a.vault.00{n}"));
+    let name = |n: u32| format!("a.vault.00{n}.rpm_bak_deadbeef0001.00{n}.part");
+    let journal = dir.path().join(".rpm_split_journal_deadbeef0001.json");
+    let interrupt = || {
+        fs::write(dir.path().join(name(1)), b"old 1").unwrap();
+        fs::write(dir.path().join(name(2)), b"old 2").unwrap();
+        fs::write(part(1), b"new 1").unwrap();
+        let _ = fs::remove_file(part(2));
+        let text = serde_json::json!({
+            "pairs": [["a.vault.001", name(1)], ["a.vault.002", name(2)]],
+            "promoted_targets": ["a.vault.001", "a.vault.002"],
+        });
+        fs::write(&journal, text.to_string()).unwrap();
+    };
+    for start in [journal.clone(), dir.path().join(name(2))] {
+        interrupt();
+        let (code, out, err) = run(&["cli", "split-recover", start.to_str().unwrap()], "");
+        assert_eq!(code, 0, "{err}");
+        assert!(
+            out.contains("restored: 2") && out.contains("a.vault.001"),
+            "{out}"
+        );
+        assert_eq!(fs::read(part(1)).unwrap(), b"old 1");
+        assert_eq!(fs::read(part(2)).unwrap(), b"old 2");
+        assert!(!journal.exists());
+    }
+    let again = run(&["cli", "split-recover", part(1).to_str().unwrap()], "");
+    assert_eq!(again.0, 1);
+    assert!(again.2.contains("no interrupted split operation"));
+
+    fs::write(&journal, b"{}").unwrap();
+    let (code, _, err) = run(&["cli", "split-recover", journal.to_str().unwrap()], "");
+    assert_eq!(code, 1);
+    assert!(err.contains("journal was kept") && journal.exists());
+    assert_eq!(fs::read(part(1)).unwrap(), b"old 1");
+}
+
+#[test]
 fn cli_split_encrypt_inspect_diff_rekey_decrypt_and_standalone_split_join() {
     let dir = tempfile::tempdir().unwrap();
     let src_dir = dir.path().join("src");

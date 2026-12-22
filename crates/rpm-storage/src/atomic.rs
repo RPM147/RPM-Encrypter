@@ -603,6 +603,28 @@ where
     atomic_write_impl(target, exclusion, false, true, None, write_fn)
 }
 
+/// Refuse an existing output before the long part of the work, and again at publication.
+pub(crate) fn write_output(
+    target: &Path,
+    overwrite: bool,
+    write_fn: impl FnOnce(&mut BufWriter<File>) -> Result<(), StorageError>,
+) -> Result<(), StorageError> {
+    if overwrite {
+        return atomic_write(target, write_fn);
+    }
+    if fs::symlink_metadata(target).is_ok() {
+        return Err(io::Error::new(
+            io::ErrorKind::AlreadyExists,
+            format!(
+                "output already exists / Çıktı dosyası zaten var: {}",
+                target.display()
+            ),
+        )
+        .into());
+    }
+    atomic_write_tracked(target, None, write_fn)
+}
+
 /// Replace only an explicitly authorized destination, tracking staging during packing.
 pub(crate) fn atomic_replace_tracked(
     target: &Path,

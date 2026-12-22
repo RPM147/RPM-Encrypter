@@ -20,7 +20,6 @@ use rand::RngCore;
 use rpm_core::IntegrityReport;
 use serde::{Deserialize, Serialize};
 
-use crate::atomic::atomic_write;
 use crate::error::StorageError;
 use crate::packager::{create_dir_all_tracked, OutputExclusion};
 use crate::vault_lock::{Stamp, VaultLock};
@@ -865,7 +864,9 @@ impl SplitDiscoveryCache {
             .and_then(|d| d.get(&base_key))
             .unwrap_or(&empty);
 
-        let result = resolve_split_from_entries(path, base, clicked_idx, found)?;
+        let publication = publication_path(&base);
+        let result = resolve_split_from_entries(path, base, clicked_idx, found)
+            .map_err(|err| with_recovery_hint(err, &publication))?;
         if let Some(ref set) = result {
             self.resolved_sets
                 .insert((parent_key, base_key), set.clone());
@@ -905,7 +906,20 @@ pub fn discover_split_parts(path: &Path) -> Result<Option<SplitVolumeSet>, Stora
         }
     }
 
+    let publication = publication_path(&base);
     resolve_split_from_entries(path, base, clicked_idx, &found)
+        .map_err(|err| with_recovery_hint(err, &publication))
+}
+
+/// An incomplete set next to a journal is an interrupted publication, not lost data.
+pub(crate) fn with_recovery_hint(err: StorageError, journal: &Path) -> StorageError {
+    match err {
+        StorageError::InvalidPath(msg) if journal.is_file() => StorageError::InvalidPath(format!(
+            "{msg}. An interrupted update left a recovery journal. Restore the parts with split-recover / Yarım kalan işlemin kurtarma günlüğü bulundu. Parçaları split-recover ile geri yükleyin: {}",
+            journal.display()
+        )),
+        other => other,
+    }
 }
 
 /// Virtual `Read + Seek` view over a contiguous split volume with at most 1 open file handle
@@ -1432,6 +1446,18 @@ impl SplitVolumeWriter {
             w.write_all(&bytes)?;
             Ok(())
         })?;
+        // Holding the journal keeps recover_split_journal away from a running publication.
+        // Windows shares delete access here, so the journal can be removed while it is held.
+        let journal_lock = match File::open(&jp).and_then(|f| {
+            crate::vault_lock::lock(&f)?;
+            Ok(f)
+        }) {
+            Ok(file) => file,
+            Err(err) => {
+                fs::remove_file(&jp)?;
+                return Err(err.into());
+            }
+        };
         // Revalidate after taking the exclusive journal, before moving any part.
         let ready = (|| -> io::Result<()> {
             for ((orig, bak), id) in planned_backups.iter().zip(&self.originals) {
@@ -1507,6 +1533,7 @@ impl SplitVolumeWriter {
                 &mut remove_fn,
             ));
         }
+        drop(journal_lock);
         #[cfg(unix)]
         crate::atomic::sync_parent_dir(parent_or_dot(&self.base_target));
 
@@ -1802,13 +1829,45 @@ fn validate_journal(jp: &Path, j: &mut SplitCommitJournal) -> Result<(), Storage
     Ok(())
 }
 
+/// Find the recovery journal for a journal file, a `.rpm_bak_*` part, any numbered part or
+/// the unnumbered base path. The parts themselves may be missing.
+pub fn find_split_journal(path: &Path) -> Option<PathBuf> {
+    let name = path.file_name()?.to_string_lossy();
+    if name.starts_with(".rpm_split_journal_") && name.ends_with(".json") {
+        return path.is_file().then(|| path.to_owned());
+    }
+    let backup_id = name
+        .rsplit_once(".rpm_bak_")
+        .and_then(|(_, tail)| tail.get(..12));
+    let journal = match (backup_id, parse_split_part_path(path)) {
+        (Some(id), _) => parent_or_dot(path).join(format!(".rpm_split_journal_{id}.json")),
+        (None, Some((base, _))) => publication_path(&base),
+        (None, None) => publication_path(path),
+    };
+    journal.is_file().then_some(journal)
+}
+
 /// Restore sibling volume backups after an interrupted replacement. An already
 /// completed recovery is a no-op. Validate *all* records before the first mutation.
 pub fn recover_split_journal(journal_path: &Path) -> Result<usize, StorageError> {
+    recover_split_volume(journal_path).map(|(restored, _)| restored)
+}
+
+/// Like [`recover_split_journal`], and also returns the first part of the restored vault.
+/// It is `None` when nothing was left to restore, such as an interrupted first creation.
+pub fn recover_split_volume(journal_path: &Path) -> Result<(usize, Option<PathBuf>), StorageError> {
     if !regular_or_missing(journal_path)? {
-        return Ok(0);
+        return Ok((0, None));
     }
     let mut file = File::open(journal_path)?;
+    crate::vault_lock::lock(&file)?;
+    // The writer may have finished and removed its journal while we waited to open it.
+    if !regular_or_missing(journal_path)? {
+        return Ok((0, None));
+    }
+    if current_id(journal_path)? != part_id(&file)? {
+        return Err(conflict().into());
+    }
     // More than enough for 9999 triples of 255-character leaf names.
     const MAX_JOURNAL: u64 = 32 * 1024 * 1024;
     let mut bytes = Vec::new();
@@ -1866,7 +1925,12 @@ pub fn recover_split_journal(journal_path: &Path) -> Result<usize, StorageError>
     fs::remove_file(journal_path)?;
     #[cfg(unix)]
     crate::atomic::sync_parent_dir(parent_or_dot(journal_path));
-    Ok(restored)
+    // Keep the caller's spelling of the folder. Validation resolves it to an absolute path.
+    let first = j.promoted_targets[0]
+        .file_name()
+        .map(|name| parent_or_dot(journal_path).join(name))
+        .filter(|path| path.is_file());
+    Ok((restored, first))
 }
 
 impl Write for SplitVolumeWriter {
@@ -2032,10 +2096,21 @@ pub fn split_vault_file(
 }
 
 /// Join a contiguous multi-part split volume (passing any part, typically `.001`) into a single
-/// vault file atomically.
+/// vault file atomically. An existing output file is never replaced.
 pub fn join_vault_parts(
     any_part_path: &Path,
     output_path: Option<&Path>,
+    progress: Arc<dyn Fn(u64, u64) + Send + Sync>,
+    cancel: Arc<AtomicBool>,
+) -> Result<(PathBuf, u64), StorageError> {
+    join_vault_parts_with_overwrite(any_part_path, output_path, false, progress, cancel)
+}
+
+/// Like [`join_vault_parts`]. `overwrite` allows replacing the file named by `output_path`.
+pub fn join_vault_parts_with_overwrite(
+    any_part_path: &Path,
+    output_path: Option<&Path>,
+    overwrite: bool,
     progress: Arc<dyn Fn(u64, u64) + Send + Sync>,
     cancel: Arc<AtomicBool>,
 ) -> Result<(PathBuf, u64), StorageError> {
@@ -2060,19 +2135,17 @@ pub fn join_vault_parts(
         ));
     }
 
-    let target = match output_path {
-        Some(p) => {
-            if p.is_dir() {
-                let name = set
-                    .base
-                    .file_name()
-                    .unwrap_or_else(|| OsStr::new("joined.vault"));
-                unique_path(&p.join(name))
-            } else {
-                p.to_path_buf()
-            }
+    // Names chosen here are unused, so only an explicit file path can ever be replaced.
+    let (target, overwrite) = match output_path {
+        Some(p) if p.is_dir() => {
+            let name = set
+                .base
+                .file_name()
+                .unwrap_or_else(|| OsStr::new("joined.vault"));
+            (unique_path(&p.join(name)), false)
         }
-        None => unique_path(&set.base),
+        Some(p) => (p.to_path_buf(), overwrite),
+        None => (unique_path(&set.base), false),
     };
 
     if path_conflicts_with_split_set(&target, &set) {
@@ -2085,7 +2158,7 @@ pub fn join_vault_parts(
     let mut reader = SplitVolumeReader::new(set);
     let mut written = 0u64;
 
-    atomic_write(&target, |writer| {
+    crate::atomic::write_output(&target, overwrite, |writer| {
         let mut buf = vec![0u8; IO_BUF_CAPACITY];
         loop {
             if cancel.load(Ordering::Relaxed) {
@@ -2457,6 +2530,45 @@ mod tests {
             }
             assert!(!has_temp_or_bak(dir.path()));
         }
+    }
+
+    #[test]
+    fn recovery_finds_the_journal_from_every_path_and_waits_for_a_live_publication() {
+        let dir = tempfile::tempdir().unwrap();
+        let base = dir.path().join("live.vault");
+        let part = split_part_path(&base, 1);
+        fs::write(&part, b"old").unwrap();
+        assert_eq!(find_split_journal(&part), None);
+        let mut w = SplitVolumeWriter::new(&base, MIN_SPLIT_PART_SIZE, false, None).unwrap();
+        w.run_hex = publication_id(&base);
+        w.write_all(b"new").unwrap();
+        let journal = publication_path(&base);
+        let backup = split_backup_path(&part, &w.run_hex, 1);
+        let mut checked = false;
+        w.commit_with_ops(
+            std::slice::from_ref(&part),
+            |from, to| {
+                crate::atomic::rename_noreplace(from, to)?;
+                if to == backup {
+                    // Part 1 is moved aside: the state a killed process leaves behind.
+                    for path in [&base, &part, &split_part_path(&base, 7), &backup, &journal] {
+                        assert_eq!(find_split_journal(path).as_ref(), Some(&journal));
+                    }
+                    let err = recover_split_journal(&journal).unwrap_err();
+                    assert!(err.to_string().contains("being modified"), "{err}");
+                    let err = discover_split_parts(&part).unwrap_err();
+                    assert!(err.to_string().contains("split-recover"), "{err}");
+                    checked = true;
+                }
+                Ok(())
+            },
+            |path| fs::remove_file(path),
+        )
+        .unwrap();
+        assert!(checked);
+        assert_eq!(fs::read(&part).unwrap(), b"new");
+        assert_eq!(find_split_journal(&part), None);
+        assert_eq!(recover_split_volume(&journal).unwrap(), (0, None));
     }
 
     #[test]

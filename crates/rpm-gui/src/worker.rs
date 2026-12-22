@@ -19,7 +19,7 @@ use rpm_storage::{
     check_compartment_sources, check_vault_integrity_with_parts_threads_and_cancel,
     check_wipe_targets, decrypt_vault_v5_with_options, discover_split_parts,
     encrypt_hidden_sources_v5_with_filter, encrypt_sources_v5_with_filter,
-    extract_entry_to_memory_v5_with_options, join_vault_parts, open_vault_reader,
+    extract_entry_to_memory_v5_with_options, join_vault_parts_with_overwrite, open_vault_reader,
     rekey_vault_v5_with_policy, repair_vault_v5_with_threads, split_vault_file, unique_path,
     unique_split_base, verify_encrypted_vault_for_wipe, EncryptRunOptions, PackedWipePlan,
     PathFilterConfig, SecureWiper, StorageError, WipePreservedReason, WipeReport,
@@ -3651,9 +3651,52 @@ pub fn spawn_join_vault(
     output_path: Option<PathBuf>,
     lang: AppLanguage,
 ) {
-    spawn_join_vault_scoped(ctx, tx, cancel, None, part, output_path, lang);
+    spawn_join_vault_scoped(ctx, tx, cancel, None, part, output_path, false, lang);
 }
 
+pub(crate) fn spawn_split_recover_scoped(
+    ctx: egui::Context,
+    tx: mpsc::Sender<WorkerUpdate>,
+    cancel: Arc<AtomicBool>,
+    scope: WorkerScope,
+    journal: PathBuf,
+    lang: AppLanguage,
+) {
+    let scope = Some(scope);
+    spawn_guarded_worker(tx.clone(), ctx.clone(), scope, lang, move || {
+        if cancel.load(Ordering::Relaxed) {
+            let update = WorkerUpdate::Error(cancelled_status_msg(lang));
+            return send_scoped(&tx, &ctx, scope, update);
+        }
+        // Recovery only renames files. Once started it runs to the end.
+        let update = match rpm_storage::recover_split_volume(&journal) {
+            Ok((restored, first)) => {
+                let text = match lang {
+                    AppLanguage::Tr => {
+                        format!("Yarım kalan işlem temizlendi. Geri yüklenen parça: {restored}")
+                    }
+                    AppLanguage::En => {
+                        format!("Interrupted operation cleaned up. Parts restored: {restored}")
+                    }
+                };
+                match first {
+                    Some(vault_path) => WorkerUpdate::RepairDone { text, vault_path },
+                    None => WorkerUpdate::DecryptDone {
+                        status: text,
+                        output_path: None,
+                    },
+                }
+            }
+            Err(err) => WorkerUpdate::Error(match lang {
+                AppLanguage::Tr => format!("Parçalar kurtarılamadı, günlük korundu: {err}"),
+                AppLanguage::En => format!("Parts not recovered, journal kept: {err}"),
+            }),
+        };
+        send_scoped(&tx, &ctx, scope, update);
+    });
+}
+
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn spawn_join_vault_scoped(
     ctx: egui::Context,
     tx: mpsc::Sender<WorkerUpdate>,
@@ -3661,6 +3704,7 @@ pub(crate) fn spawn_join_vault_scoped(
     scope: Option<WorkerScope>,
     part: PathBuf,
     output_path: Option<PathBuf>,
+    overwrite: bool,
     lang: AppLanguage,
 ) {
     spawn_guarded_worker(tx.clone(), ctx.clone(), scope, lang, move || {
@@ -3674,7 +3718,13 @@ pub(crate) fn spawn_join_vault_scoped(
             return;
         }
         let progress = make_progress_cb(tx.clone(), ctx.clone(), scope, None);
-        match join_vault_parts(&part, output_path.as_deref(), progress, Arc::clone(&cancel)) {
+        match join_vault_parts_with_overwrite(
+            &part,
+            output_path.as_deref(),
+            overwrite,
+            progress,
+            Arc::clone(&cancel),
+        ) {
             Ok((out_path, total_bytes)) => {
                 let out_name = out_path
                     .file_name()
@@ -4027,6 +4077,40 @@ mod tests {
             },
         )
         .unwrap();
+    }
+
+    #[test]
+    fn split_recovery_reports_a_missing_or_invalid_journal_without_touching_files() {
+        let dir = tempfile::tempdir().unwrap();
+        let journal = dir.path().join(".rpm_split_journal_deadbeef0001.json");
+        for (content, ok) in [(None, true), (Some("{}"), false)] {
+            if let Some(text) = content {
+                std::fs::write(&journal, text).unwrap();
+            }
+            let (tx, rx) = mpsc::channel();
+            spawn_split_recover_scoped(
+                Default::default(),
+                tx,
+                Arc::default(),
+                WorkerScope {
+                    epoch: 1,
+                    job_id: 1,
+                },
+                journal.clone(),
+                AppLanguage::Tr,
+            );
+            let WorkerUpdate::Scoped { update, .. } =
+                rx.recv_timeout(Duration::from_secs(10)).unwrap()
+            else {
+                panic!("unscoped update")
+            };
+            match *update {
+                WorkerUpdate::DecryptDone { .. } => assert!(ok),
+                WorkerUpdate::Error(text) => assert!(!ok && text.contains("günlük korundu")),
+                _ => panic!("unexpected update"),
+            }
+            assert_eq!(journal.exists(), content.is_some());
+        }
     }
 
     #[test]

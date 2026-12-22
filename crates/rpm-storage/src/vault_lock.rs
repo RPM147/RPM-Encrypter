@@ -15,7 +15,12 @@ use crate::StorageError;
 pub fn replacement_path(path: &Path) -> Result<PathBuf, StorageError> {
     let path_error = |err: io::Error| {
         if err.kind() == io::ErrorKind::NotFound {
-            StorageError::InvalidPath(format!("vault file not found: {}", path.display()))
+            let missing =
+                StorageError::InvalidPath(format!("vault file not found: {}", path.display()));
+            match crate::find_split_journal(path) {
+                Some(journal) => crate::split::with_recovery_hint(missing, &journal),
+                None => missing,
+            }
         } else {
             StorageError::Io(err)
         }
@@ -66,7 +71,7 @@ pub(crate) fn input_error(err: io::Error) -> io::Error {
 }
 
 #[cfg(windows)]
-fn lock(file: &File) -> io::Result<()> {
+pub(crate) fn lock(file: &File) -> io::Result<()> {
     use std::os::windows::io::AsRawHandle;
     use windows_sys::Win32::{
         Foundation::{ERROR_INVALID_FUNCTION, ERROR_LOCK_VIOLATION, ERROR_NOT_SUPPORTED},
@@ -99,7 +104,7 @@ fn lock(file: &File) -> io::Result<()> {
 }
 
 #[cfg(unix)]
-fn lock(file: &File) -> io::Result<()> {
+pub(crate) fn lock(file: &File) -> io::Result<()> {
     use std::os::fd::AsRawFd;
     // SAFETY: the borrowed descriptor stays open for the call and owns the lock.
     if unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) } == 0 {
@@ -219,7 +224,34 @@ impl VaultLock {
         Ok(())
     }
 
+    /// Publish `write`'s output over the locked input.
     pub(crate) fn replace(
+        self,
+        exclusion: Option<Arc<OutputExclusion>>,
+        write: impl FnOnce(&mut dyn Write) -> Result<(), StorageError>,
+    ) -> Result<Vec<PathBuf>, StorageError> {
+        let inputs: Vec<_> = self
+            .stamps
+            .iter()
+            .enumerate()
+            .map(|(i, stamp)| (self.permission_source(i).to_owned(), *stamp))
+            .collect();
+        self.replace_with(exclusion, |out| {
+            write(out).map_err(|err| {
+                // Reading a file that another program is changing looks like a wrong password.
+                let auth = matches!(
+                    err,
+                    StorageError::Crypto(rpm_core::CryptoError::AuthenticationFailed)
+                );
+                if auth && inputs.iter().any(|(path, stamp)| stamp.open(path).is_err()) {
+                    return changed().into();
+                }
+                err
+            })
+        })
+    }
+
+    fn replace_with(
         self,
         exclusion: Option<Arc<OutputExclusion>>,
         write: impl FnOnce(&mut dyn Write) -> Result<(), StorageError>,

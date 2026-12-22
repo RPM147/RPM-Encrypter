@@ -20,7 +20,7 @@ use rpm_core::{
 };
 use zeroize::Zeroizing;
 
-use crate::atomic::{atomic_write, write_vault};
+use crate::atomic::write_vault;
 use crate::packager::{
     collect_manifest_with_filter, create_dir_all_collecting, pack_sources_filtered,
     unpack_vault_stream_selected_with_progress, unpack_vault_stream_with_limits_and_progress,
@@ -1968,9 +1968,21 @@ pub fn repair_vault_v5(
 }
 
 /// Repair ciphertext using `threads` Reed-Solomon workers (`0` = auto).
+/// A separate output file that already exists is never replaced.
 pub fn repair_vault_v5_with_threads(
     vault_path: &Path,
     output_path: Option<&Path>,
+    threads: usize,
+    cancel: Arc<AtomicBool>,
+) -> Result<rpm_core::RepairReport, StorageError> {
+    repair_vault_v5_with_overwrite(vault_path, output_path, false, threads, cancel)
+}
+
+/// Like [`repair_vault_v5_with_threads`]. `overwrite` allows replacing `output_path`.
+pub fn repair_vault_v5_with_overwrite(
+    vault_path: &Path,
+    output_path: Option<&Path>,
+    overwrite: bool,
     threads: usize,
     cancel: Arc<AtomicBool>,
 ) -> Result<rpm_core::RepairReport, StorageError> {
@@ -2016,7 +2028,7 @@ pub fn repair_vault_v5_with_threads(
                 return Err(split_conflict());
             }
         }
-        atomic_write(out, |writer| repair(reader, writer))?;
+        crate::atomic::write_output(out, overwrite, |writer| repair(reader, writer))?;
     } else {
         let path = crate::replacement_path(vault_path)?;
         let set = discover_split_parts(&path)?;

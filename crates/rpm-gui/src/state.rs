@@ -1528,6 +1528,8 @@ pub struct SplitJoinFields {
     pub split_output_dir: String,
     pub join_part_path: String,
     pub join_output_path: String,
+    /// The exact path whose replacement was confirmed in the save dialog.
+    pub join_overwrite: Option<PathBuf>,
     #[cfg(test)]
     pub(crate) force_open_for_test: bool,
 }
@@ -1541,6 +1543,7 @@ impl Default for SplitJoinFields {
             split_output_dir: String::new(),
             join_part_path: String::new(),
             join_output_path: String::new(),
+            join_overwrite: None,
             #[cfg(test)]
             force_open_for_test: false,
         }

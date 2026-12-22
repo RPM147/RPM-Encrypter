@@ -346,8 +346,9 @@ fn audit_card(
                     ui.label(status);
                 }
             }
+            let mut recover = None;
             if let Some(report) = &state.audit.report {
-                audit_results(ui, report, state.config.language);
+                recover = audit_results(ui, report, state.busy, state.config.language);
                 if let Some((path, format)) = report_export_bar(ui, state, "audit") {
                     let result = rpm_storage::write_audit_report(
                         &path,
@@ -358,11 +359,30 @@ fn audit_card(
                     report_status(state, result);
                 }
             }
+            if let Some(journal) = recover {
+                let (scope, job_cancel) =
+                    state.begin_transfer_job(s.status_split_recovering, cancel);
+                worker::spawn_split_recover_scoped(
+                    ctx.clone(),
+                    tx.clone(),
+                    job_cancel,
+                    scope,
+                    journal,
+                    state.config.language,
+                );
+            }
         });
     });
 }
 
-fn audit_results(ui: &mut egui::Ui, r: &rpm_storage::AuditReport, lang: AppLanguage) {
+/// Returns the journal whose recovery button was clicked.
+fn audit_results(
+    ui: &mut egui::Ui,
+    r: &rpm_storage::AuditReport,
+    busy: bool,
+    lang: AppLanguage,
+) -> Option<PathBuf> {
+    let mut recover = None;
     use rpm_storage::AuditStatus::*;
     ui.label(crate::i18n::audit_summary(r, lang));
     let h = ui.text_style_height(&egui::TextStyle::Body).max(22.0);
@@ -393,6 +413,18 @@ fn audit_results(ui: &mut egui::Ui, r: &rpm_storage::AuditReport, lang: AppLangu
                                     .truncate(),
                             )
                             .on_hover_text(crate::i18n::audit_detail(e, lang));
+                            if e.status == InterruptedSplitJournal
+                                && ui
+                                    .add_enabled(
+                                        !busy,
+                                        egui::Button::new(
+                                            crate::i18n::strings(lang).btn_split_recover,
+                                        ),
+                                    )
+                                    .clicked()
+                            {
+                                recover = Some(e.path.clone());
+                            }
                             let name = e.path.file_name().unwrap_or_default().to_string_lossy();
                             let detail = if e.rs_repaired_bytes > 0 {
                                 format!("RS {} B", e.rs_repaired_bytes)
@@ -411,6 +443,25 @@ fn audit_results(ui: &mut egui::Ui, r: &rpm_storage::AuditReport, lang: AppLangu
                 });
             }
         });
+    recover
+}
+
+/// Overwriting needs a confirmation for this exact path. It is used up by one run, and
+/// typing another path does not carry it over.
+fn join_target(
+    fields: &mut crate::state::SplitJoinFields,
+) -> Result<(Option<PathBuf>, bool), PathBuf> {
+    let confirmed = fields.join_overwrite.take();
+    let text = fields.join_output_path.trim();
+    if text.is_empty() {
+        return Ok((None, false));
+    }
+    let path = PathBuf::from(text);
+    let overwrite = confirmed.as_ref() == Some(&path);
+    if path.is_file() && !overwrite {
+        return Err(path);
+    }
+    Ok((Some(path), overwrite))
 }
 
 pub(crate) fn is_secret_missing(secret: &str, use_recovery: bool) -> bool {
@@ -1485,6 +1536,7 @@ pub fn ui(
                         .save_file()
                     {
                         state.split_join.join_output_path = p.display().to_string();
+                        state.split_join.join_overwrite = Some(p);
                     }
                 }
             });
@@ -1497,9 +1549,15 @@ pub fn ui(
                 if !part.is_file() {
                     state.set_status(s.err_join_select_part, true);
                 } else {
-                    let out_opt = {
-                        let trimmed = state.split_join.join_output_path.trim();
-                        (!trimmed.is_empty()).then(|| PathBuf::from(trimmed))
+                    let (out_opt, overwrite) = match join_target(&mut state.split_join) {
+                        Ok(target) => target,
+                        Err(path) => {
+                            state.set_status(
+                                format!("{} {}", s.err_join_exists, path.display()),
+                                true,
+                            );
+                            return;
+                        }
                     };
                     let (scope, job_cancel) = state.begin_transfer_job(s.status_joining, cancel);
                     worker::spawn_join_vault_scoped(
@@ -1509,6 +1567,7 @@ pub fn ui(
                         Some(scope),
                         part,
                         out_opt,
+                        overwrite,
                         state.config.language,
                     );
                 }
@@ -1524,7 +1583,34 @@ pub fn ui(
 
 #[cfg(test)]
 mod tests {
-    use super::is_secret_missing;
+    use super::{is_secret_missing, join_target};
+
+    #[test]
+    fn join_overwrites_only_the_exact_path_confirmed_in_the_save_dialog() {
+        let dir = tempfile::tempdir().unwrap();
+        let old = dir.path().join("old.vault");
+        let other = dir.path().join("other.vault");
+        std::fs::write(&old, b"old").unwrap();
+        std::fs::write(&other, b"other").unwrap();
+        let mut fields = crate::state::SplitJoinFields::default();
+        assert_eq!(join_target(&mut fields), Ok((None, false)));
+
+        fields.join_output_path = old.display().to_string();
+        assert_eq!(join_target(&mut fields), Err(old.clone()));
+
+        fields.join_overwrite = Some(old.clone());
+        assert_eq!(join_target(&mut fields), Ok((Some(old.clone()), true)));
+        // One confirmation covers one run.
+        assert_eq!(join_target(&mut fields), Err(old.clone()));
+
+        fields.join_overwrite = Some(old);
+        fields.join_output_path = other.display().to_string();
+        assert_eq!(join_target(&mut fields), Err(other));
+
+        let fresh = dir.path().join("fresh.vault");
+        fields.join_output_path = fresh.display().to_string();
+        assert_eq!(join_target(&mut fields), Ok((Some(fresh), false)));
+    }
 
     #[test]
     fn secret_missing_check_allows_whitespace_password_but_rejects_whitespace_recovery() {

@@ -29,17 +29,34 @@ use rpm_storage::{
     check_encrypt_output_conflicts, check_recovery_targets_against_outputs,
     check_vault_integrity_with_parts_and_threads, check_wipe_targets,
     decrypt_vault_v5_with_options, discover_split_parts, encrypt_hidden_sources_v5_with_filter,
-    encrypt_sources_v5_with_filter, join_vault_parts, open_vault_reader, path_dedup_key,
-    path_is_within_dir, rekey_vault_v5_with_policy, repair_vault_v5_with_threads, split_vault_file,
-    unique_path, unique_split_base, validate_split_bounds, verify_encrypted_vault_for_wipe,
-    write_recovery_sheet_html, write_recovery_sheet_html_new, EncryptRunOptions, PackedWipePlan,
-    PathDedupKey, PathFilterConfig, RecoverySheetInfo, SecureWiper, SplitDiscoveryCache,
-    StorageError, WipePreservedReason, WipeReport,
+    encrypt_sources_v5_with_filter, join_vault_parts_with_overwrite, open_vault_reader,
+    path_dedup_key, path_is_within_dir, rekey_vault_v5_with_policy, repair_vault_v5_with_overwrite,
+    split_vault_file, unique_path, unique_split_base, validate_split_bounds,
+    verify_encrypted_vault_for_wipe, write_recovery_sheet_html, write_recovery_sheet_html_new,
+    EncryptRunOptions, PackedWipePlan, PathDedupKey, PathFilterConfig, RecoverySheetInfo,
+    SecureWiper, SplitDiscoveryCache, StorageError, WipePreservedReason, WipeReport,
 };
 use zeroize::{Zeroize, Zeroizing};
 
 use progress::CliProgressReporter;
 pub use progress::ProgressMode;
+
+fn vault_not_found(stderr: &mut impl Write, vault: &Path) {
+    let _ = writeln!(stderr, "Error: vault not found: {}", vault.display());
+    if let Some(journal) = rpm_storage::find_split_journal(vault) {
+        let _ = writeln!(
+            stderr,
+            "An interrupted update left a recovery journal. Run: rpm-encrypter-cli split-recover \"{}\"",
+            journal.display()
+        );
+    }
+}
+
+fn hint_force(stderr: &mut impl Write, err: &StorageError) {
+    if matches!(err, StorageError::Io(e) if e.kind() == std::io::ErrorKind::AlreadyExists) {
+        let _ = writeln!(stderr, "Use --force to overwrite the output file.");
+    }
+}
 
 fn warn_split_backups(vault: &Path, stderr: &mut impl Write) {
     if rpm_storage::parse_split_part_path(vault).is_none() {
@@ -273,8 +290,12 @@ pub enum Commands {
     /// Repair a Reed-Solomon envelope without a password (in place by default).
     Repair {
         vault: PathBuf,
+        /// Write the repaired vault here instead of replacing the input. Must not exist.
         #[arg(short, long)]
         output: Option<PathBuf>,
+        /// Allow --output to overwrite an existing file.
+        #[arg(long, requires = "output")]
+        force: bool,
         #[arg(long)]
         json: bool,
         /// Worker threads for parallel Reed-Solomon block repair (0 = auto-detect CPU cores, 1 = single-threaded).
@@ -321,11 +342,20 @@ pub enum Commands {
     Join {
         /// Path to any part of the split volume (typically the .001 file).
         part: PathBuf,
+        /// Output file or folder. An existing file is kept unless --force is given.
         #[arg(short, long)]
         output: Option<PathBuf>,
+        /// Allow --output to overwrite an existing file.
+        #[arg(long, requires = "output")]
+        force: bool,
         /// Progress display on stderr: auto (TTY only), always, or never.
         #[arg(long, value_enum, default_value_t = ProgressMode::Auto)]
         progress: ProgressMode,
+    },
+    /// Restore the previous parts of a split volume after an interrupted rekey, repair or update.
+    SplitRecover {
+        /// Any part, the path without .001, a .rpm_bak_* file or the .rpm_split_journal_*.json file.
+        path: PathBuf,
     },
     /// Split or combine Shamir recovery shares offline.
     #[command(subcommand)]
@@ -1580,7 +1610,7 @@ where
         } => {
             for v in &vaults {
                 if !v.is_file() {
-                    let _ = writeln!(stderr, "Error: vault not found: {}", v.display());
+                    vault_not_found(stderr, v);
                     return 1;
                 }
             }
@@ -1732,7 +1762,7 @@ where
             allow_expensive_kdf,
         } => {
             if !vault.is_file() {
-                let _ = writeln!(stderr, "Error: vault not found: {}", vault.display());
+                vault_not_found(stderr, &vault);
                 return 1;
             }
             if integrity_only {
@@ -1909,11 +1939,12 @@ where
         Commands::Repair {
             vault,
             output,
+            force,
             json,
             threads,
         } => {
             if !vault.is_file() {
-                let _ = writeln!(stderr, "Error: vault not found: {}", vault.display());
+                vault_not_found(stderr, &vault);
                 return 1;
             }
             let vault = if output.is_none() {
@@ -1927,9 +1958,10 @@ where
             } else {
                 vault
             };
-            match repair_vault_v5_with_threads(
+            match repair_vault_v5_with_overwrite(
                 &vault,
                 output.as_deref(),
+                force,
                 usize::from(threads),
                 cancel,
             ) {
@@ -1951,6 +1983,7 @@ where
                 }
                 Err(e) => {
                     let _ = writeln!(stderr, "Repair failed: {e}");
+                    hint_force(stderr, &e);
                     1
                 }
             }
@@ -1965,7 +1998,7 @@ where
             allow_weak_password,
         } => {
             if !vault.is_file() {
-                let _ = writeln!(stderr, "Error: vault not found: {}", vault.display());
+                vault_not_found(stderr, &vault);
                 return 1;
             }
             // Validate split volume completeness before prompting for passwords.
@@ -2099,12 +2132,14 @@ where
         Commands::Join {
             part,
             output,
+            force,
             progress,
         } => {
             let reporter = CliProgressReporter::new(progress, stderr_is_tty, "Joining");
-            let res = join_vault_parts(
+            let res = join_vault_parts_with_overwrite(
                 &part,
                 output.as_deref(),
+                force,
                 reporter.callback(),
                 Arc::clone(&cancel),
             );
@@ -2120,6 +2155,39 @@ where
                 }
                 Err(err) => {
                     let _ = writeln!(stderr, "Error joining vault: {err}");
+                    hint_force(stderr, &err);
+                    exit_code_for_storage_error(&err)
+                }
+            }
+        }
+
+        Commands::SplitRecover { path } => {
+            let Some(journal) = rpm_storage::find_split_journal(&path) else {
+                let _ = writeln!(
+                    stderr,
+                    "Error: no interrupted split operation found for {}. If its folder contains a .rpm_split_journal_*.json file, pass that file.",
+                    path.display()
+                );
+                return 1;
+            };
+            match rpm_storage::recover_split_volume(&journal) {
+                Ok((restored, first)) => {
+                    let _ = writeln!(
+                        stdout,
+                        "Recovery finished. Parts restored: {restored}. Journal removed: {}",
+                        journal.display()
+                    );
+                    if let Some(first) = first {
+                        let _ = writeln!(stdout, "Vault: {}", first.display());
+                    }
+                    0
+                }
+                Err(err) => {
+                    let _ = writeln!(
+                        stderr,
+                        "Error recovering split volume: {err}. The journal was kept: {}",
+                        journal.display()
+                    );
                     exit_code_for_storage_error(&err)
                 }
             }

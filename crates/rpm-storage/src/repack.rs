@@ -51,8 +51,10 @@ pub struct VaultUpdateOptions<'a> {
     pub force_overwrite_output: bool,
     pub auth: Auth<'a>,
     pub output_password: Option<&'a [u8]>,
-    /// Defaults to the unlock keyfile for password auth and no keyfile for recovery auth.
+    /// Defaults to the unlock keyfile for password auth.
     pub output_keyfile_hash: Option<&'a SecretKey>,
+    /// Explicitly allow recovery unlock to remove an existing keyfile binding.
+    pub allow_clear_keyfile: bool,
     pub recovery_mode: UpdateRecoveryMode,
     pub add_sources: &'a [PathBuf],
     pub dest_prefix: Option<&'a str>,
@@ -80,6 +82,7 @@ impl<'a> VaultUpdateOptions<'a> {
             force_overwrite_output: false,
             output_password: None,
             output_keyfile_hash: None,
+            allow_clear_keyfile: false,
             recovery_mode: UpdateRecoveryMode::GenerateFresh,
             add_sources: &[],
             dest_prefix: None,
@@ -941,6 +944,11 @@ pub fn update_vault_v5_with_stealth_kdf(opts: VaultUpdateOptions<'_>) -> Result<
             opts.output_keyfile_hash.or(keyfile_hash),
         ),
         Auth::RecoveryKey(_) => {
+            if info.has_keyfile && opts.output_keyfile_hash.is_none() && !opts.allow_clear_keyfile {
+                return Err(StorageError::InvalidInput(
+                    "vault uses a keyfile. Specify --new-keyfile <PATH> or --clear-keyfile".into(),
+                ));
+            }
             // Recovery unlock skips Argon2. Do not let an unconfirmed header
             // choose an expensive password KDF at encryption time.
             let source = match &unlocked {

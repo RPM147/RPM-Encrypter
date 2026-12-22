@@ -559,27 +559,57 @@ fn print_created_vault_summary<W: Write>(
     split_mode: bool,
     out_vault: &Path,
     created_outputs: &[PathBuf],
-) {
+) -> std::io::Result<()> {
     if split_mode {
         if created_outputs.len() == 1 {
-            let _ = writeln!(
+            writeln!(
                 stdout,
                 "Encrypted (1 part): {}",
                 created_outputs[0].display()
-            );
+            )?;
         } else if let (Some(first), Some(last)) = (created_outputs.first(), created_outputs.last())
         {
-            let _ = writeln!(
+            writeln!(
                 stdout,
                 "Encrypted ({} parts): {} .. {}",
                 created_outputs.len(),
                 first.display(),
                 last.display()
-            );
+            )?;
         }
     } else {
-        let _ = writeln!(stdout, "Encrypted: {}", out_vault.display());
+        writeln!(stdout, "Encrypted: {}", out_vault.display())?;
     }
+    Ok(())
+}
+
+#[test]
+fn wipe_failures_are_distinct_from_deliberately_preserved_sources() {
+    let mut stderr = Vec::new();
+    let mut report = WipeReport::default();
+    report.preserved.push(rpm_storage::WipePreservedEntry {
+        path: "modified".into(),
+        reason: WipePreservedReason::ContentChanged,
+    });
+    assert_eq!(emit_wipe_report(&mut stderr, &report, "created"), 0);
+    report
+        .errors
+        .push(("locked".into(), "access denied".into()));
+    assert_eq!(emit_wipe_report(&mut stderr, &report, "created"), 1);
+    assert!(std::str::from_utf8(&stderr)
+        .unwrap()
+        .contains("Vault created"));
+    assert_eq!(
+        emit_wipe_result(
+            &mut stderr,
+            Err(std::io::Error::from(std::io::ErrorKind::PermissionDenied).into()),
+            "updated"
+        ),
+        1
+    );
+    assert!(std::str::from_utf8(&stderr)
+        .unwrap()
+        .contains("Vault updated"));
 }
 
 #[test]
@@ -604,6 +634,20 @@ fn cancelled_wipe_reports_committed_vault_and_kept_sources() {
 
 fn report_wipe_cancelled(stderr: &mut impl Write, action: &str, wiped: usize) {
     let _ = writeln!(stderr, "Vault {action}. Secure wipe cancelled after wiping {wiped} source file(s). Remaining source files were kept.");
+}
+
+fn emit_wipe_result(
+    stderr: &mut impl Write,
+    result: Result<WipeReport, StorageError>,
+    action: &str,
+) -> i32 {
+    match result {
+        Ok(report) => emit_wipe_report(stderr, &report, action),
+        Err(err) => {
+            let _ = writeln!(stderr, "Vault {action}. Wiping sources failed: {err}");
+            1
+        }
+    }
 }
 
 fn emit_wipe_report<W: Write>(stderr: &mut W, report: &WipeReport, action: &str) -> i32 {
@@ -631,8 +675,10 @@ fn emit_wipe_report<W: Write>(stderr: &mut W, report: &WipeReport, action: &str)
     }
     if report.cancelled {
         report_wipe_cancelled(stderr, action, report.wiped_files);
+    } else if !report.errors.is_empty() {
+        let _ = writeln!(stderr, "Vault {action}. Some sources could not be wiped.");
     }
-    i32::from(report.cancelled)
+    i32::from(report.cancelled || !report.errors.is_empty())
 }
 
 fn read_secret_line<R: BufRead>(
@@ -1340,45 +1386,73 @@ where
                     }
                 }
             }
-            if let Some(err) = first_recovery_err {
-                // Vault is already committed on disk; NEVER lose the 24-word recovery phrase
-                // and NEVER wipe sources if recovery output failed.
+            // A share stream must stay directly usable by recovery-shares combine.
+            let print_shares = recovery_shares.is_some() && plan.paths().next().is_none();
+            let print_words =
+                recovery_out.is_none() && recovery_sheet.is_none() && recovery_shares.is_none();
+            let write_words = |stream: &mut dyn Write| -> std::io::Result<()> {
+                writeln!(
+                    stream,
+                    "\nIMPORTANT - {recovery_label} (save these 24 words):"
+                )?;
+                writeln!(stream, "  {}", phrase.as_str())?;
+                stream.flush()
+            };
+            let output = (|| -> std::io::Result<()> {
+                let mut report: &mut dyn Write = if print_shares { stderr } else { stdout };
                 print_created_vault_summary(
-                    stdout,
+                    &mut report,
                     split_part_bytes.is_some(),
                     &out_vault,
                     &created_outputs,
-                );
+                )?;
                 if let Some(rec_path) = wrote_recovery_out {
-                    let _ = writeln!(
-                        stdout,
+                    writeln!(
+                        report,
                         "{recovery_label} written to: {}",
                         rec_path.display()
-                    );
+                    )?;
                 }
                 if let Some(sheet_path) = wrote_recovery_sheet {
-                    let _ = writeln!(
-                        stdout,
+                    writeln!(
+                        report,
                         "Recovery sheet (HTML) written to: {} (print offline and delete the HTML file)",
                         sheet_path.display()
-                    );
+                    )?;
                 }
-                if wipe {
-                    let _ = writeln!(
-                        stderr,
-                        "Warning: skipping --wipe because writing recovery output failed; source files were preserved."
-                    );
+                if first_recovery_err.is_some() || print_words {
+                    return write_words(report);
                 }
+                if let Some((m, n)) = recovery_shares {
+                    if let Some(dir) = &recovery_shares_dir {
+                        writeln!(
+                            report,
+                            "Recovery shares ({m} of {n}) written to {}",
+                            dir.display()
+                        )?;
+                    }
+                    if let Some(dir) = &recovery_shares_sheets_dir {
+                        writeln!(report, "Recovery share cards ({m} of {n}) written to {} (print offline and delete the HTML files)", dir.display())?;
+                    }
+                    if print_shares {
+                        writeln!(report, "Recovery shares ({m} of {n}) written to stdout.")?;
+                    }
+                }
+                report.flush()
+            })();
+            if first_recovery_err.is_some() || output.is_err() {
                 let _ = writeln!(
                     stderr,
-                    "WARNING: Vault was created, but writing recovery output failed. Save the 24-word recovery phrase printed to stdout below:"
+                    "WARNING: Vault was created, but writing output failed."
                 );
-                let _ = writeln!(
-                    stdout,
-                    "\nIMPORTANT - {recovery_label} (save these 24 words):"
-                );
-                let _ = writeln!(stdout, "  {}", phrase.as_str());
-                return exit_code_for_storage_error(&err);
+                if wipe {
+                    let _ = writeln!(stderr, "Warning: skipping --wipe because writing output failed. Source files were preserved.");
+                }
+                if output.is_err() && !print_shares && (print_words || first_recovery_err.is_some())
+                {
+                    let _ = write_words(stderr);
+                }
+                return 1;
             }
 
             if let Some(hook) = pre_wipe_hook.take() {
@@ -1422,65 +1496,12 @@ where
                     let _=writeln!(stderr,"Error: vault created, keyfile changed or inaccessible. Sources preserved. / Kasa oluşturuldu, anahtar dosyası değişti veya okunamadı. Kaynaklar korundu.");
                 } else {
                     let wiper = SecureWiper::new(1);
-                    match wiper.wipe_packed_plan(&wipe_plan, Some(&cancel)) {
-                        Ok(report) => wipe_exit = emit_wipe_report(stderr, &report, "created"),
-                        Err(e) => {
-                            let _ = writeln!(stderr, "Warning wiping sources: {e}");
-                        }
-                    }
-                }
-            }
-
-            // Keep stdout directly usable as input to recovery-shares combine.
-            let mut report: &mut dyn Write = if recovery_shares.is_some()
-                && recovery_shares_dir.is_none()
-                && recovery_shares_sheets_dir.is_none()
-            {
-                stderr
-            } else {
-                stdout
-            };
-            print_created_vault_summary(
-                &mut report,
-                split_part_bytes.is_some(),
-                &out_vault,
-                &created_outputs,
-            );
-            if let Some(rec_path) = wrote_recovery_out {
-                let _ = writeln!(
-                    report,
-                    "{recovery_label} written to: {}",
-                    rec_path.display()
-                );
-            }
-            if let Some(sheet_path) = wrote_recovery_sheet {
-                let _ = writeln!(
-                    report,
-                    "Recovery sheet (HTML) written to: {} (print offline and delete the HTML file)",
-                    sheet_path.display()
-                );
-            }
-            if let Some((m, n)) = recovery_shares {
-                if let Some(dir) = &recovery_shares_dir {
-                    let _ = writeln!(
-                        report,
-                        "Recovery shares ({m} of {n}) written to {}",
-                        dir.display()
+                    wipe_exit = emit_wipe_result(
+                        stderr,
+                        wiper.wipe_packed_plan(&wipe_plan, Some(&cancel)),
+                        "created",
                     );
                 }
-                if let Some(dir) = &recovery_shares_sheets_dir {
-                    let _=writeln!(report,"Recovery share cards ({m} of {n}) written to {} (print offline and delete the HTML files)",dir.display());
-                }
-                if recovery_shares_dir.is_none() && recovery_shares_sheets_dir.is_none() {
-                    let _ = writeln!(report, "Recovery shares ({m} of {n}) written to stdout.");
-                }
-            }
-            if recovery_out.is_none() && recovery_sheet.is_none() && recovery_shares.is_none() {
-                let _ = writeln!(
-                    report,
-                    "\nIMPORTANT - {recovery_label} (save these 24 words):"
-                );
-                let _ = writeln!(report, "  {}", phrase.as_str());
             }
             wipe_exit
         }

@@ -3956,6 +3956,80 @@ mod tests {
     }
 
     #[test]
+    fn recovery_update_allows_the_keyfile_removal_described_in_the_gui() {
+        let dir = tempfile::tempdir().unwrap();
+        let vault = dir.path().join("source.vault");
+        let source = dir.path().join("source");
+        let added = dir.path().join("added");
+        std::fs::write(&source, "one").unwrap();
+        std::fs::write(&added, "two").unwrap();
+        let recovery = rpm_core::generate_recovery_entropy();
+        rpm_storage::encrypt_sources_v5(
+            &[source],
+            &vault,
+            b"old",
+            &EncryptOptions {
+                kdf: KdfParams::fast_test(),
+                recovery_key: Some(recovery.clone()),
+                keyfile_hash: Some(rpm_core::generate_recovery_entropy()),
+                ..Default::default()
+            },
+            Arc::new(|_, _| {}),
+            Arc::default(),
+            |_| {},
+        )
+        .unwrap();
+        let (tx, rx) = mpsc::channel();
+        spawn_update_scoped(
+            Default::default(),
+            tx,
+            Arc::default(),
+            WorkerScope {
+                epoch: 1,
+                job_id: 1,
+            },
+            crate::state::UpdateRetryRequest {
+                vault: vault.clone(),
+                output: None,
+                password: Zeroizing::new("new".into()),
+                keyfile: None,
+                recovery,
+                use_recovery: true,
+                fresh: false,
+                additions: vec![added],
+                prefix: String::new(),
+                removals: Default::default(),
+                replace: false,
+                filter: Default::default(),
+                wipe: false,
+                passes: 1,
+            },
+            1,
+            Default::default(),
+            AppLanguage::En,
+        );
+        loop {
+            if let WorkerUpdate::Scoped { update, .. } =
+                rx.recv_timeout(Duration::from_secs(10)).unwrap()
+            {
+                match *update {
+                    WorkerUpdate::UpdateDone { .. } => break,
+                    WorkerUpdate::Progress(_) | WorkerUpdate::Log(_) => {}
+                    _ => panic!("expected recovery update to finish"),
+                }
+            }
+        }
+        rpm_core::unlock_seekable(
+            &mut open_vault_reader(&vault).unwrap(),
+            Auth::Password {
+                password: b"new",
+                keyfile_hash: None,
+            },
+        )
+        .unwrap();
+    }
+
+    #[test]
     fn cancelled_decrypt_retry_counts_vaults_finished_before_the_prompt() {
         let dir = tempfile::tempdir().unwrap();
         let (tx, rx) = mpsc::channel();
@@ -4437,6 +4511,7 @@ pub(crate) fn spawn_update_scoped(
             }
         };
         let mut opts = rpm_storage::VaultUpdateOptions::new(&request.vault, auth);
+        opts.allow_clear_keyfile = request.use_recovery;
         opts.output_path = request.output.as_deref();
         opts.output_password = Some(request.password.as_bytes());
         opts.recovery_mode = if request.fresh {

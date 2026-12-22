@@ -281,6 +281,282 @@ fn stealth_requires_output_and_refuses_overwrite_even_with_force() {
 }
 
 #[test]
+fn recovery_keyfile_choice_is_explicit_and_applies_to_wipe_and_password_unlock() {
+    let dir = tempfile::tempdir().unwrap();
+    let vault = dir.path().join("v.vault");
+    let key = dir.path().join("key");
+    let add = dir.path().join("extra");
+    fs::write(&key, "key bytes").unwrap();
+    fs::write(&add, "packed").unwrap();
+    let input = format!("new\n{}\n", create(&vault, false));
+    let recovery = ["--recovery-stdin", "--allow-weak-password"];
+    let new = ["--new-keyfile", key.to_str().unwrap()];
+    run(&vault, &new, "unread", 2);
+    run(&vault, &["--clear-keyfile"], "unread", 2);
+    run(
+        &vault,
+        &[&recovery[..], &new, &["--clear-keyfile"]].concat(),
+        "unread",
+        2,
+    );
+    run(
+        &vault,
+        &[
+            &recovery[..],
+            &new,
+            &["--add", add.to_str().unwrap(), "--wipe"],
+        ]
+        .concat(),
+        &input,
+        0,
+    );
+    assert!(!add.exists());
+    let hash = rpm_core::hash_keyfile_reader(&mut fs::File::open(&key).unwrap()).unwrap();
+    for keyfile_hash in [None, Some(&hash)] {
+        let auth = Auth::Password {
+            password: b"new",
+            keyfile_hash,
+        };
+        let result =
+            rpm_core::unlock_seekable(&mut rpm_storage::open_vault_reader(&vault).unwrap(), auth);
+        assert_eq!(result.is_ok(), keyfile_hash.is_some());
+    }
+    let before = fs::read(&vault).unwrap();
+    let remove = [&recovery[..], &["--remove", "old.log"]].concat();
+    let (_, err) = run(&vault, &remove, &input, 1);
+    assert!(err.contains("--new-keyfile") && err.contains("--clear-keyfile"));
+    assert!(before == fs::read(&vault).unwrap());
+    run(
+        &vault,
+        &[&remove[..], &["--clear-keyfile"]].concat(),
+        &input,
+        0,
+    );
+    assert_eq!(read(&vault, b"new", "extra"), b"packed");
+    run(
+        &vault,
+        &[&recovery[..], &["--clear-keyfile", "--remove", "extra"]].concat(),
+        &input,
+        0,
+    );
+    assert_eq!(read(&vault, b"new", "a"), b"before");
+}
+
+#[test]
+fn recovery_keyfile_binding_is_reflected_in_later_recovery_documents() {
+    let dir = tempfile::tempdir().unwrap();
+    let vault = dir.path().join("v.vault");
+    let key = dir.path().join("key");
+    fs::write(&key, "key bytes").unwrap();
+    let input = format!("new\n{}\n", create(&vault, false));
+    let key = key.to_str().unwrap();
+    run(
+        &vault,
+        &[
+            "--recovery-stdin",
+            "--allow-weak-password",
+            "--new-keyfile",
+            key,
+            "--remove",
+            "old.log",
+        ],
+        &input,
+        0,
+    );
+    let sheet = dir.path().join("sheet.html");
+    let cards = dir.path().join("cards");
+    let log = dir.path().join("old.log");
+    run(
+        &vault,
+        &[
+            "--keyfile",
+            key,
+            "--add",
+            log.to_str().unwrap(),
+            "--recovery-sheet",
+            sheet.to_str().unwrap(),
+            "--recovery-shares",
+            "2/3",
+            "--recovery-shares-sheets-dir",
+            cards.to_str().unwrap(),
+        ],
+        "new\n",
+        0,
+    );
+    let bound = "Bound for password unlock";
+    assert!(fs::read_to_string(sheet).unwrap().contains(bound));
+    let cards = fs::read_dir(cards)
+        .unwrap()
+        .collect::<Result<Vec<_>, _>>()
+        .unwrap();
+    assert_eq!(cards.len(), 3);
+    for card in cards {
+        assert!(fs::read_to_string(card.path()).unwrap().contains(bound));
+    }
+}
+
+#[test]
+fn recovery_keyfile_paths_are_protected_and_rechecked_before_wipe() {
+    let dir = tempfile::tempdir().unwrap();
+    let vault = dir.path().join("v.vault");
+    let input = format!("new\n{}\n", create(&vault, false));
+    let folder = dir.path().join("folder");
+    fs::create_dir(&folder).unwrap();
+    let key = folder.join("key");
+    fs::write(&key, "key bytes").unwrap();
+    let name = key.to_str().unwrap();
+    let args = ["--recovery-stdin", "--new-keyfile"];
+    for extra in [
+        vec![vault.to_str().unwrap(), "--remove", "a"],
+        vec![name, "--remove", "a", "-o", name, "--force"],
+        vec![name, "--add", folder.to_str().unwrap(), "--wipe"],
+    ] {
+        run(&vault, &[&args[..], &extra].concat(), "unread", 1);
+    }
+    let add = dir.path().join("extra");
+    fs::write(&add, "original").unwrap();
+    let mut err = Vec::new();
+    let code = rpm_cli::run_cli_args_with_pre_wipe_hook(
+        [
+            "cli",
+            "update",
+            vault.to_str().unwrap(),
+            "--password-stdin",
+            "--allow-weak-password",
+            "--recovery-stdin",
+            "--new-keyfile",
+            name,
+            "--wipe",
+            "--add",
+            add.to_str().unwrap(),
+        ],
+        &mut Cursor::new(input),
+        &mut Vec::new(),
+        &mut err,
+        Some(KdfParams::fast_test()),
+        false,
+        Some(|| fs::write(&key, "changed").unwrap()),
+    );
+    assert_eq!(code, 1);
+    assert!(std::str::from_utf8(&err)
+        .unwrap()
+        .contains("keyfile changed"));
+    assert_eq!(fs::read(add).unwrap(), b"original");
+}
+
+#[test]
+fn json_recovery_write_failure_sends_words_only_to_stderr() {
+    let dir = tempfile::tempdir().unwrap();
+    let vault = dir.path().join("v.vault");
+    let words = dir.path().join("words");
+    create(&vault, false);
+    let (mut out, mut err) = (Vec::new(), Vec::new());
+    let code = rpm_cli::run_cli_args_with_hooks(
+        [
+            "cli",
+            "update",
+            vault.to_str().unwrap(),
+            "--password-stdin",
+            "--remove",
+            "old.log",
+            "--json",
+            "--recovery-out",
+            words.to_str().unwrap(),
+        ],
+        &mut Cursor::new("pw\n"),
+        &mut out,
+        &mut err,
+        Some(KdfParams::fast_test()),
+        false,
+        Some(|| fs::write(&words, "occupied").unwrap()),
+        None::<fn()>,
+    );
+    assert_eq!(code, 1);
+    assert!(out.is_empty());
+    assert_eq!(fs::read(words).unwrap(), b"occupied");
+    let key = std::str::from_utf8(&err)
+        .unwrap()
+        .lines()
+        .find_map(|l| rpm_core::mnemonic_to_entropy(l).ok())
+        .unwrap();
+    rpm_core::unlock_seekable(
+        &mut rpm_storage::open_vault_reader(&vault).unwrap(),
+        Auth::RecoveryKey(&key),
+    )
+    .unwrap();
+}
+
+#[cfg(windows)]
+#[test]
+fn locked_source_fails_wipe_but_keeps_summary_and_recovery() {
+    use std::os::windows::fs::OpenOptionsExt;
+    for command in ["encrypt", "update"] {
+        let dir = tempfile::tempdir().unwrap();
+        let vault = dir.path().join("extra.vault");
+        let source = dir.path().join("extra");
+        fs::write(&source, "original").unwrap();
+        let mut args = vec![
+            "cli",
+            command,
+            "--wipe",
+            "--password-stdin",
+            "--allow-weak-password",
+        ];
+        if command == "update" {
+            create(&vault, false);
+            args.extend(["--json", vault.to_str().unwrap(), "--add"]);
+        }
+        args.push(source.to_str().unwrap());
+        let (mut out, mut err) = (Vec::new(), Vec::new());
+        let mut lock = None;
+        let code = rpm_cli::run_cli_args_with_pre_wipe_hook(
+            args,
+            &mut Cursor::new("pw\n"),
+            &mut out,
+            &mut err,
+            Some(KdfParams::fast_test()),
+            false,
+            Some(|| {
+                lock = Some(
+                    fs::OpenOptions::new()
+                        .read(true)
+                        .share_mode(3)
+                        .open(&source)
+                        .unwrap(),
+                )
+            }),
+        );
+        drop(lock);
+        assert_eq!(code, 1);
+        assert_eq!(fs::read(source).unwrap(), b"original");
+        let stdout = std::str::from_utf8(&out).unwrap();
+        let stderr = std::str::from_utf8(&err).unwrap();
+        let words = if command == "update" {
+            assert_eq!(
+                serde_json::from_slice::<serde_json::Value>(&out).unwrap()["added_files"],
+                1
+            );
+            assert!(stderr.contains("Vault updated"));
+            stderr
+        } else {
+            assert!(stdout.contains("Encrypted:"));
+            assert!(stderr.contains("Vault created"));
+            stdout
+        };
+        assert!(stderr.contains("Warning wiping"));
+        let key = words
+            .lines()
+            .find_map(|l| rpm_core::mnemonic_to_entropy(l).ok())
+            .unwrap();
+        rpm_core::unlock_seekable(
+            &mut rpm_storage::open_vault_reader(&vault).unwrap(),
+            Auth::RecoveryKey(&key),
+        )
+        .unwrap();
+    }
+}
+
+#[test]
 fn recovery_write_race_and_failed_readback_never_wipe() {
     for conflict in [true, false] {
         let d = tempfile::tempdir().unwrap();

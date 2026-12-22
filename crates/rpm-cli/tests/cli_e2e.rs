@@ -2065,6 +2065,128 @@ fn cli_post_encrypt_recovery_write_failure_prints_phrase_and_skips_wipe() {
 }
 
 #[test]
+fn encrypt_flushes_words_or_shares_before_wipe_and_preserves_sources_on_output_failure() {
+    use std::cell::Cell;
+    use std::io::{self, Write};
+
+    struct Output<'a> {
+        bytes: Vec<u8>,
+        flushed: &'a Cell<usize>,
+        failure: &'a str,
+    }
+    impl Write for Output<'_> {
+        fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+            if self.failure == "write" {
+                return Err(io::ErrorKind::BrokenPipe.into());
+            }
+            self.bytes.write(buf)
+        }
+        fn flush(&mut self) -> io::Result<()> {
+            if self.failure == "flush" {
+                return Err(io::ErrorKind::BrokenPipe.into());
+            }
+            self.flushed.set(self.bytes.len());
+            Ok(())
+        }
+    }
+
+    for (mode, failure) in [
+        ("plain", ""),
+        ("hidden", ""),
+        ("shares", ""),
+        ("plain", "write"),
+        ("hidden", "flush"),
+        ("shares", "flush"),
+    ] {
+        let dir = tempfile::tempdir().unwrap();
+        let src = dir.path().join("outer");
+        let hidden = dir.path().join("inner");
+        fs::write(&src, "original").unwrap();
+        let mut args = vec![
+            "cli",
+            "encrypt",
+            src.to_str().unwrap(),
+            "--wipe",
+            "--password-stdin",
+            "--allow-weak-password",
+        ];
+        if mode == "hidden" {
+            fs::write(&hidden, "inner").unwrap();
+            args.extend(["--hidden", hidden.to_str().unwrap(), "--container-mb", "1"]);
+        } else if mode == "shares" {
+            args.extend(["--recovery-shares", "2/3"]);
+        }
+        let flushed = Cell::new(0);
+        let mut out = Output {
+            bytes: Vec::new(),
+            flushed: &flushed,
+            failure,
+        };
+        let mut err = Vec::new();
+        let mut before_wipe = None;
+        let code = run_cli_args_with_pre_wipe_hook(
+            args,
+            &mut Cursor::new("pw\nother\n"),
+            &mut out,
+            &mut err,
+            Some(KdfParams::fast_test()),
+            false,
+            Some(|| before_wipe = Some(flushed.get())),
+        );
+        let stdout = std::str::from_utf8(&out.bytes).unwrap();
+        let stderr = std::str::from_utf8(&err).unwrap();
+        let vault = dir.path().join("outer.vault");
+        assert!(vault.is_file());
+        if failure.is_empty() {
+            assert_eq!(code, 0);
+            assert_eq!(before_wipe, Some(stdout.len()));
+            assert!(!src.exists() && !hidden.exists());
+            if mode == "shares" {
+                assert_eq!(stdout.lines().count(), 3);
+                assert!(stdout
+                    .lines()
+                    .all(|l| rpm_core::decode_recovery_share(l).is_ok()));
+                assert_eq!(stderr.matches("Encrypted:").count(), 1);
+                continue;
+            }
+            assert_eq!(stdout.matches("Encrypted:").count(), 1);
+            assert!(!stderr
+                .lines()
+                .any(|l| rpm_core::mnemonic_to_entropy(l).is_ok()));
+        } else {
+            assert_eq!(code, 1);
+            assert!(before_wipe.is_none());
+            assert_eq!(fs::read(src).unwrap(), b"original");
+            if mode == "hidden" {
+                assert_eq!(fs::read(hidden).unwrap(), b"inner");
+            }
+            if mode == "shares" {
+                assert!(stdout
+                    .lines()
+                    .all(|l| rpm_core::decode_recovery_share(l).is_ok()));
+            }
+        }
+        let words = if failure.is_empty() { stdout } else { stderr };
+        let label = if mode == "hidden" {
+            "Outer vault recovery phrase"
+        } else {
+            "Recovery phrase"
+        };
+        assert_eq!(words.matches(label).count(), 1);
+        let mut keys = words
+            .lines()
+            .filter_map(|l| rpm_core::mnemonic_to_entropy(l).ok());
+        let key = keys.next().unwrap();
+        assert!(keys.next().is_none());
+        rpm_core::unlock_seekable(
+            &mut rpm_storage::open_vault_reader(&vault).unwrap(),
+            rpm_core::Auth::RecoveryKey(&key),
+        )
+        .unwrap();
+    }
+}
+
+#[test]
 fn cli_wipe_aborts_if_post_encryption_vault_verification_fails() {
     // 1) Single vault corrupted right before wipe -> source preserved.
     let dir = tempfile::tempdir().unwrap();

@@ -52,6 +52,17 @@ struct FilesArgs {
 struct CredentialsArgs {
     #[arg(long, value_name = "PATH")]
     keyfile: Option<PathBuf>,
+    /// Bind the new password to this keyfile after recovery unlock.
+    #[arg(
+        long,
+        value_name = "PATH",
+        requires = "unlock_recovery",
+        conflicts_with = "clear_keyfile"
+    )]
+    new_keyfile: Option<PathBuf>,
+    /// Remove any keyfile binding after recovery unlock.
+    #[arg(long, requires = "unlock_recovery")]
+    clear_keyfile: bool,
     /// Line 1 is the unlock password, or the NEW password with recovery unlock.
     /// With --recovery-stdin or --keep-recovery-stdin, follow with the phrase
     /// or one Shamir share per line until EOF.
@@ -70,6 +81,12 @@ struct CredentialsArgs {
     /// Verify existing recovery from stdin after the optional password line.
     #[arg(long)]
     keep_recovery_stdin: bool,
+}
+
+impl CredentialsArgs {
+    fn output_keyfile(&self) -> Option<&Path> {
+        self.new_keyfile.as_deref().or(self.keyfile.as_deref())
+    }
 }
 
 #[derive(clap::Args, Debug)]
@@ -137,7 +154,8 @@ impl UpdateArgs {
             .map_or(self.files.vault.as_path(), |s| s.base.as_path());
         let out = self.files.output.as_deref().unwrap_or(source);
         let split_output = split.is_some() || (self.files.output.is_none() && set.is_some());
-        if let Some(key) = &self.credentials.keyfile {
+        let keyfile_path = self.credentials.output_keyfile();
+        if let Some(key) = keyfile_path {
             rpm_storage::workflow::check_rekey_keyfile(&self.files.vault, key)?;
             check_encrypt_output_conflicts(out, split_output, Some(key), None, &[])?;
             if self.runtime.wipe && self.files.add.iter().any(|p| path_is_within_dir(key, p)) {
@@ -157,8 +175,8 @@ impl UpdateArgs {
             .files
             .add
             .iter()
-            .chain(&self.credentials.keyfile)
             .map(PathBuf::as_path)
+            .chain(keyfile_path)
             .collect();
         let check_targets = |actual: &[PathBuf]| {
             let targets = || {
@@ -189,8 +207,7 @@ impl UpdateArgs {
             .prepare(self.files.force)
             .map_err(StorageError::InvalidInput)?;
 
-        let keyfile = load_keyfile(self.credentials.keyfile.as_deref())
-            .map_err(StorageError::InvalidInput)?;
+        let keyfile = load_keyfile(keyfile_path).map_err(StorageError::InvalidInput)?;
         let recovery = self.credentials.recovery || self.credentials.recovery_stdin;
         let password = read_secret_line(
             if recovery {
@@ -222,6 +239,8 @@ impl UpdateArgs {
         opts.force_overwrite_output = self.files.force;
         opts.split_part_size = split;
         opts.output_password = Some(password.as_bytes());
+        opts.output_keyfile_hash = keyfile.as_ref();
+        opts.allow_clear_keyfile = self.credentials.clear_keyfile;
         opts.recovery_mode =
             if self.credentials.keep_recovery || self.credentials.keep_recovery_stdin {
                 UpdateRecoveryMode::ReuseProvided(shares::read_recovery_key(
@@ -283,13 +302,14 @@ impl UpdateArgs {
                 Ok(())
             };
             if let Err(err) = save() {
-                if writeln!(
-                    stdout,
-                    "IMPORTANT - Recovery phrase (save these 24 words):\n  {}",
-                    phrase.as_str()
-                )
-                .and_then(|_| stdout.flush())
-                .is_err()
+                if self.runtime.json
+                    || writeln!(
+                        stdout,
+                        "IMPORTANT - Recovery phrase (save these 24 words):\n  {}",
+                        phrase.as_str()
+                    )
+                    .and_then(|_| stdout.flush())
+                    .is_err()
                 {
                     let _ = writeln!(stderr, "{}", phrase.as_str());
                 }
@@ -330,17 +350,13 @@ impl UpdateArgs {
                 );
                 return Err(err);
             }
-            if !rpm_storage::workflow::keyfile_matches(
-                self.credentials.keyfile.as_deref(),
-                keyfile.as_ref(),
-            ) {
+            if !rpm_storage::workflow::keyfile_matches(keyfile_path, keyfile.as_ref()) {
                 return Err(StorageError::InvalidInput(
                     "vault updated, keyfile changed or inaccessible, skipping --wipe".into(),
                 ));
             }
-            let report =
-                SecureWiper::new(result.wipe_passes).wipe_packed_plan(plan, Some(&cancel))?;
-            wipe_exit = emit_wipe_report(stderr, &report, "updated");
+            let report = SecureWiper::new(result.wipe_passes).wipe_packed_plan(plan, Some(&cancel));
+            wipe_exit = emit_wipe_result(stderr, report, "updated");
         }
         if self.runtime.json {
             writeln!(
@@ -392,7 +408,7 @@ impl UpdateArgs {
                 phrase,
                 vault_label: label.as_deref(),
                 created_at_utc: None,
-                has_keyfile: self.credentials.keyfile.is_some(),
+                has_keyfile: self.credentials.output_keyfile().is_some(),
                 language: self.export.recovery_sheet_lang.into(),
             };
             if self.files.force {
@@ -405,7 +421,7 @@ impl UpdateArgs {
             let generated = rpm_core::split_recovery_entropy(&mnemonic_to_entropy(phrase)?, m, n)?;
             shares.publish(
                 &generated,
-                self.credentials.keyfile.is_some(),
+                self.credentials.output_keyfile().is_some(),
                 self.export.recovery_sheet_lang.into(),
                 self.files.force,
                 stream,

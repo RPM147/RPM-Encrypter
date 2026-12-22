@@ -125,6 +125,35 @@ fn compressed_merge_long_names_filter_and_deferred_wipe() {
 }
 
 #[test]
+fn recovery_update_refuses_implicit_keyfile_removal_after_unlock() {
+    for (stealth, reed_solomon) in [(false, false), (false, true), (true, false)] {
+        let d = tempfile::tempdir().unwrap();
+        let vault = d.path().join("v.vault");
+        let output = d.path().join("out.vault");
+        let key = rpm_core::generate_recovery_entropy();
+        let opts = EncryptOptions {
+            recovery_key: Some(key.clone()),
+            keyfile_hash: Some(rpm_core::generate_recovery_entropy()),
+            stealth,
+            reed_solomon,
+            ..options()
+        };
+        create(&vault, &[write(d.path().join("a"), "one")], &opts);
+        let before = fs::read(&vault).unwrap();
+        let additions = [write(d.path().join("b"), "two")];
+        let mut update = VaultUpdateOptions::new(&vault, Auth::RecoveryKey(&key));
+        update.output_password = Some(b"new");
+        update.stealth_kdf = &opts.kdf;
+        update.output_path = stealth.then_some(output.as_path());
+        update.add_sources = &additions;
+        assert!(matches!(update_vault_v5_with_stealth_kdf(update),
+            Err(StorageError::InvalidInput(msg)) if msg.contains("--new-keyfile") && msg.contains("--clear-keyfile")));
+        assert!(before == fs::read(vault).unwrap());
+        assert!(!output.exists());
+    }
+}
+
+#[test]
 fn rotate_verify_reuse_and_recover_password() {
     let d = tempfile::tempdir().unwrap();
     let v = d.path().join("a.vault");

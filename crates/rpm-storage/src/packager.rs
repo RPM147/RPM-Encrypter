@@ -1430,11 +1430,15 @@ fn unpack_tar_stream<R: Read>(
             }
             out_file.flush()?;
             // Best-effort restore of original file modification timestamp (#20.9).
-            if let Ok(mtime) = entry.header().mtime() {
-                if mtime > 0 {
-                    let ts = std::time::UNIX_EPOCH + std::time::Duration::from_secs(mtime);
-                    let _ = out_file.set_modified(ts);
-                }
+            // The header can hold dates that the system cannot represent.
+            let modified = entry
+                .header()
+                .mtime()
+                .ok()
+                .filter(|secs| *secs > 0)
+                .and_then(|secs| UNIX_EPOCH.checked_add(std::time::Duration::from_secs(secs)));
+            if let Some(modified) = modified {
+                let _ = out_file.set_modified(modified);
             }
             file_count += 1;
         }
@@ -1683,6 +1687,22 @@ mod tests {
             .chain(std::iter::once(Err(io::ErrorKind::PermissionDenied.into())));
         let error = super::sorted_children(dir.path(), entries).unwrap_err();
         assert_eq!(error.kind(), io::ErrorKind::PermissionDenied);
+    }
+
+    #[test]
+    fn impossible_modification_dates_do_not_stop_extraction() {
+        for secs in [u64::MAX, i64::MAX as u64, 1 << 40] {
+            let mut tar = tar::Builder::new(Vec::new());
+            let mut header = tar::Header::new_gnu();
+            header.set_size(4);
+            header.set_mode(0o600);
+            header.set_mtime(secs);
+            tar.append_data(&mut header, "a.txt", &b"data"[..]).unwrap();
+            let tar = tar.into_inner().unwrap();
+            let dir = tempfile::tempdir().unwrap();
+            super::unpack_vault_stream(tar.as_slice(), dir.path(), false, None).unwrap();
+            assert_eq!(std::fs::read(dir.path().join("a.txt")).unwrap(), b"data");
+        }
     }
 
     #[test]

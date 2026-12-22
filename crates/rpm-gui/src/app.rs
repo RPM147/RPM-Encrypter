@@ -33,6 +33,8 @@ pub struct RpmApp {
     last_content_width: f32,
     #[cfg(test)]
     last_status_bar_width: f32,
+    #[cfg(test)]
+    last_status_bar_height: f32,
 }
 
 impl RpmApp {
@@ -56,6 +58,8 @@ impl RpmApp {
             last_content_width: 0.0,
             #[cfg(test)]
             last_status_bar_width: 0.0,
+            #[cfg(test)]
+            last_status_bar_height: 0.0,
         }
     }
 
@@ -958,101 +962,126 @@ impl RpmApp {
                     .inner_margin(egui::Margin::symmetric(16, 8)),
             )
             .show(ui, |ui| {
+                // Without a fixed height each row would take the whole panel, and the panel
+                // would grow in every frame.
+                let row = egui::vec2(ui.available_width(), ui.spacing().interact_size.y);
                 if let Some(last) = self.state.last_action.take() {
                     let mut dismiss = false;
-                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                        if ui.small_button("×").clicked() {
-                            dismiss = true;
-                        }
-                        if let Some(vault_path) = &last.verify_vault {
-                            let verify_btn = ui.add_enabled(
-                                !self.state.busy,
-                                egui::Button::new(s.btn_verify_now).small(),
-                            );
-                            if verify_btn.clicked() {
-                                self.state.select_tab(Tab::Inspect);
-                                self.state.inspect.vault_path = vault_path.display().to_string();
-                                self.state.clear_preview_and_busy();
-                                self.state.inspect.reset_manifest();
-                                let (scope, job_cancel) = self
-                                    .state
-                                    .begin_busy_job(s.status_checking_integrity, &self.cancel);
-                                worker::spawn_integrity_check_scoped(
-                                    ctx.clone(),
-                                    self.tx.clone(),
-                                    job_cancel,
-                                    Some(scope),
-                                    vault_path.clone(),
-                                    usize::from(self.state.config.pipeline_threads),
-                                    self.state.config.language,
+                    ui.allocate_ui_with_layout(
+                        row,
+                        egui::Layout::right_to_left(egui::Align::Center),
+                        |ui| {
+                            if ui.small_button("×").clicked() {
+                                dismiss = true;
+                            }
+                            if let Some(vault_path) = &last.verify_vault {
+                                let verify_btn = ui.add_enabled(
+                                    !self.state.busy,
+                                    egui::Button::new(s.btn_verify_now).small(),
                                 );
+                                if verify_btn.clicked() {
+                                    self.state.select_tab(Tab::Inspect);
+                                    self.state.inspect.vault_path =
+                                        vault_path.display().to_string();
+                                    self.state.clear_preview_and_busy();
+                                    self.state.inspect.reset_manifest();
+                                    let (scope, job_cancel) = self
+                                        .state
+                                        .begin_busy_job(s.status_checking_integrity, &self.cancel);
+                                    worker::spawn_integrity_check_scoped(
+                                        ctx.clone(),
+                                        self.tx.clone(),
+                                        job_cancel,
+                                        Some(scope),
+                                        vault_path.clone(),
+                                        usize::from(self.state.config.pipeline_threads),
+                                        self.state.config.language,
+                                    );
+                                }
                             }
-                        }
-                        if ui.small_button(s.btn_reveal_folder).clicked() {
-                            if let Err(err) = reveal::reveal_in_file_manager(&last.reveal_path) {
-                                self.state.set_status(format!("Error: {err}"), true);
+                            if ui.small_button(s.btn_reveal_folder).clicked() {
+                                if let Err(err) = reveal::reveal_in_file_manager(&last.reveal_path)
+                                {
+                                    self.state.set_status(format!("Error: {err}"), true);
+                                }
                             }
-                        }
-                        ui.with_layout(egui::Layout::left_to_right(egui::Align::Center), |ui| {
-                            ui.add(
-                                egui::Label::new(egui::RichText::new(&last.summary).small())
-                                    .truncate(),
-                            )
-                            .on_hover_text(&last.summary);
-                        });
-                    });
+                            ui.with_layout(
+                                egui::Layout::left_to_right(egui::Align::Center),
+                                |ui| {
+                                    ui.add(
+                                        egui::Label::new(
+                                            egui::RichText::new(&last.summary).small(),
+                                        )
+                                        .truncate(),
+                                    )
+                                    .on_hover_text(&last.summary);
+                                },
+                            );
+                        },
+                    );
                     if !dismiss {
                         self.state.last_action = Some(last);
                     }
                     ui.separator();
                 }
 
-                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    if self.state.busy && ui.button(s.btn_cancel).clicked() {
-                        self.request_cancel();
-                    }
-                    if self.state.busy || self.state.progress > 0.0 {
-                        let bar_resp =
-                            theme::slim_progress_bar(ui, self.state.progress, 170.0, accent, true);
-                        if let Some(snap) = self.state.transfer {
-                            let tip = format_transfer_tooltip(&snap, self.state.config.language);
-                            bar_resp.on_hover_text(tip);
-                            if self.state.busy {
-                                if let Some(summary) =
-                                    format_transfer_summary(&snap, self.state.config.language)
-                                {
-                                    ui.add_space(6.0);
-                                    ui.small(summary);
+                ui.allocate_ui_with_layout(
+                    row,
+                    egui::Layout::right_to_left(egui::Align::Center),
+                    |ui| {
+                        if self.state.busy && ui.button(s.btn_cancel).clicked() {
+                            self.request_cancel();
+                        }
+                        if self.state.busy || self.state.progress > 0.0 {
+                            let bar_resp = theme::slim_progress_bar(
+                                ui,
+                                self.state.progress,
+                                170.0,
+                                accent,
+                                true,
+                            );
+                            if let Some(snap) = self.state.transfer {
+                                let tip =
+                                    format_transfer_tooltip(&snap, self.state.config.language);
+                                bar_resp.on_hover_text(tip);
+                                if self.state.busy {
+                                    if let Some(summary) =
+                                        format_transfer_summary(&snap, self.state.config.language)
+                                    {
+                                        ui.add_space(6.0);
+                                        ui.small(summary);
+                                    }
                                 }
                             }
                         }
-                    }
-                    ui.with_layout(egui::Layout::left_to_right(egui::Align::Center), |ui| {
-                        let dot_color = if self.state.is_error {
-                            theme::semantic_err(&style.visuals)
-                        } else if self.state.busy {
-                            accent
-                        } else {
-                            style.visuals.weak_text_color()
-                        };
-                        let (dot_rect, _) =
-                            ui.allocate_exact_size(egui::vec2(8.0, 14.0), egui::Sense::hover());
-                        ui.painter()
-                            .circle_filled(dot_rect.center(), 3.5, dot_color);
-                        let status_text = if self.state.is_error {
-                            egui::RichText::new(&self.state.status)
-                                .color(theme::semantic_err(&style.visuals))
-                        } else {
-                            egui::RichText::new(&self.state.status)
-                        };
-                        ui.add(egui::Label::new(status_text).truncate())
-                            .on_hover_text(&self.state.status);
-                    });
-                });
+                        ui.with_layout(egui::Layout::left_to_right(egui::Align::Center), |ui| {
+                            let dot_color = if self.state.is_error {
+                                theme::semantic_err(&style.visuals)
+                            } else if self.state.busy {
+                                accent
+                            } else {
+                                style.visuals.weak_text_color()
+                            };
+                            let (dot_rect, _) =
+                                ui.allocate_exact_size(egui::vec2(8.0, 14.0), egui::Sense::hover());
+                            ui.painter()
+                                .circle_filled(dot_rect.center(), 3.5, dot_color);
+                            let status_text = if self.state.is_error {
+                                egui::RichText::new(&self.state.status)
+                                    .color(theme::semantic_err(&style.visuals))
+                            } else {
+                                egui::RichText::new(&self.state.status)
+                            };
+                            ui.add(egui::Label::new(status_text).truncate())
+                                .on_hover_text(&self.state.status);
+                        });
+                    },
+                );
             });
         #[cfg(test)]
         {
             self.last_status_bar_width = status_resp.response.rect.width();
+            self.last_status_bar_height = status_resp.response.rect.height();
         }
         let _ = status_resp;
 
@@ -1422,7 +1451,35 @@ mod preview_tests {
             last_central_width: 0.0,
             last_content_width: 0.0,
             last_status_bar_width: 0.0,
+            #[cfg(test)]
+            last_status_bar_height: 0.0,
         }
+    }
+
+    #[test]
+    fn status_bar_keeps_its_height_after_a_finished_job() {
+        let ctx = egui::Context::default();
+        let mut app = isolated_app();
+        app.state.last_action = Some(LastCompletedAction {
+            summary: "Parts restored: 5".into(),
+            reveal_path: "s.vault.001".into(),
+            verify_vault: Some("s.vault.001".into()),
+        });
+        let mut heights = Vec::new();
+        for _ in 0..30 {
+            let input = egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(
+                    egui::Pos2::ZERO,
+                    egui::vec2(1080.0, 760.0),
+                )),
+                ..Default::default()
+            };
+            let mut out = ctx.run_ui(input, |ui| app.render_ui(ui));
+            out.textures_delta.clear();
+            heights.push(app.last_status_bar_height);
+        }
+        assert!(heights.iter().all(|h| *h < 100.0), "{heights:?}");
+        assert_eq!(heights[5], heights[29]);
     }
 
     #[test]

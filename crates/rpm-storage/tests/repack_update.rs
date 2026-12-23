@@ -370,14 +370,20 @@ fn rejects_unsafe_plans_and_tampered_final_frame() {
     let same = write(root.join("other/Notes.txt"), "exact");
     let nested = write(root.join("c"), "c");
     let original = fs::read(&v).unwrap();
-    for (file, prefix, replace) in [
-        (&case, None, true),
+    let mut refused = vec![
         (&same, None, false),
         (&nested, Some("a/b"), true),
         (&nested, Some("../oops"), false),
-        (&nested, Some("CON"), false),
         (&v, None, false),
-    ] {
+    ];
+    if cfg!(windows) {
+        // Both would be one file here.
+        refused.push((&case, None, true));
+        refused.push((&nested, Some("A/B"), false));
+        refused.push((&nested, Some("nul"), false));
+        refused.push((&nested, Some("x:y"), false));
+    }
+    for (file, prefix, replace) in refused {
         let mut o = add(&v, file);
         o.dest_prefix = prefix;
         o.replace_existing = replace;
@@ -429,6 +435,110 @@ fn cancel_during_stream_does_not_publish() {
     o.progress = Arc::new(move |_, _| cancel.store(true, Ordering::Relaxed));
     assert!(matches!(update_vault_v5(o), Err(StorageError::Cancelled)));
     assert_eq!(fs::read(&v).unwrap(), original);
+}
+
+/// A vault with these entries, as another system can make it. A final slash means a folder.
+fn foreign_vault(path: &Path, entries: &[&str]) {
+    let mut tar = tar::Builder::new(Vec::new());
+    let mut manifest =
+        packager::collect_manifest(&[write(path.with_extension("tmp"), "")], false, None).unwrap();
+    manifest.files.clear();
+    for name in entries {
+        let folder = name.ends_with('/');
+        let data = if folder { "" } else { *name };
+        let mut header = tar::Header::new_gnu();
+        header.set_mode(0o600);
+        header.set_size(data.len() as u64);
+        header.set_entry_type(if folder {
+            tar::EntryType::Directory
+        } else {
+            tar::EntryType::Regular
+        });
+        header.as_mut_bytes()[..name.len()].copy_from_slice(name.as_bytes());
+        header.set_cksum();
+        tar.append(&header, data.as_bytes()).unwrap();
+        if !folder {
+            manifest.files.push(rpm_core::FileManifestEntry {
+                path: (*name).into(),
+                size: data.len() as u64,
+                modified_unix: 0,
+            });
+        }
+    }
+    manifest.file_count = manifest.files.len() as u64;
+    manifest.original_size = manifest.files.iter().map(|f| f.size).sum();
+    let tar = tar.into_inner().unwrap();
+    let mut wire = vec![];
+    let opts = EncryptOptions {
+        compressed: false,
+        ..options()
+    };
+    let (mut tar, mut quiet) = (tar.as_slice(), |_| {});
+    rpm_core::encrypt_stream(
+        &mut tar, &mut wire, &manifest, b"pw", &opts, &mut quiet, None,
+    )
+    .unwrap();
+    fs::write(path, wire).unwrap();
+}
+
+#[test]
+fn entries_from_another_system_do_not_block_an_update() {
+    let d = tempfile::tempdir().unwrap();
+    let v = d.path().join("a.vault");
+    let old = [
+        "docs/",
+        "docs/Not: 2024.txt",
+        "docs/what?.md",
+        "docs/end.",
+        "docs/aux.c",
+        "docs/nul",
+        "docs/README",
+        "docs/readme",
+        "Docs/",
+        "Docs/x",
+        "empty|/",
+    ];
+    let files: Vec<_> = old.into_iter().filter(|n| !n.ends_with('/')).collect();
+    let new = write(d.path().join("new.txt"), "new");
+    let listed = || {
+        let info = info(&v, pw(b"pw")).unwrap();
+        let names: std::collections::BTreeSet<_> =
+            info.metadata.files.iter().map(|f| f.path.clone()).collect();
+        names
+    };
+    foreign_vault(&v, &old);
+    let result = update_vault_v5(add(&v, &new)).unwrap();
+    assert_eq!((result.kept_files, result.added_files), (files.len(), 1));
+    let mut expected: std::collections::BTreeSet<_> = files.iter().map(|n| n.to_string()).collect();
+    expected.insert("new.txt".into());
+    assert_eq!(listed(), expected);
+    for name in &files {
+        assert_eq!(read(&v, pw(b"pw"), name), name.as_bytes(), "{name}");
+    }
+
+    // Each of them can be removed.
+    for name in files {
+        let selectors = [name.replace('?', "[?]")];
+        let mut o = VaultUpdateOptions::new(&v, pw(b"pw"));
+        o.remove_selectors = &selectors;
+        update_vault_v5(o).unwrap();
+        expected.remove(name);
+        assert_eq!(listed(), expected, "{name}");
+    }
+}
+
+#[test]
+fn an_escaping_entry_still_stops_an_update() {
+    let d = tempfile::tempdir().unwrap();
+    let v = d.path().join("a.vault");
+    let new = write(d.path().join("new.txt"), "new");
+    for bad in ["../up", "a/../../up", "/root", "C:/x"] {
+        foreign_vault(&v, &["ok", bad]);
+        let before = fs::read(&v).unwrap();
+        let err = update_vault_v5(add(&v, &new)).unwrap_err();
+        assert!(matches!(err, StorageError::InvalidPath(_)), "{bad}: {err}");
+        assert_eq!(fs::read(&v).unwrap(), before);
+    }
 }
 
 #[test]

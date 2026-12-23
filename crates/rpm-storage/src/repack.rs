@@ -2,6 +2,7 @@
 //! Only ciphertext reaches the publication sink.
 #![forbid(unsafe_code)]
 
+use std::borrow::Cow;
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fs::{self, File};
 use std::io::{self, Read, Write};
@@ -22,7 +23,7 @@ use tar::{EntryType, Header};
 use zeroize::Zeroizing;
 
 use crate::packager::{
-    append_sources_filtered, is_windows_unsafe_component, sanitize_archive_path, utc_now_rfc3339,
+    append_sources_filtered, check_creatable, sanitize_archive_path, utc_now_rfc3339,
     visit_tar_entries, with_tar_builder, with_tar_reader, OutputExclusion,
 };
 use crate::pipe::bounded_pipe;
@@ -152,13 +153,16 @@ fn normalize(raw: &str) -> Result<String> {
         Path::new(&raw.replace('\\', "/")),
         UnpackLimits::default().max_path_depth,
     )?;
-    let name = path.to_string_lossy().replace('\\', "/");
-    if name.split('/').any(is_windows_unsafe_component) {
-        return Err(StorageError::InvalidPath(format!(
-            "unsafe archive path: {raw}"
-        )));
+    Ok(path.to_string_lossy().replace('\\', "/"))
+}
+
+/// Two names with the same key would be one file on this system.
+fn name_key(path: &str) -> Cow<'_, str> {
+    if cfg!(windows) {
+        path.to_lowercase().into()
+    } else {
+        path.into()
     }
-    Ok(name)
 }
 
 fn prefix(raw: Option<&str>) -> Result<String> {
@@ -167,7 +171,11 @@ fn prefix(raw: Option<&str>) -> Result<String> {
         Some(s) if s.trim().is_empty() => {
             Err(StorageError::InvalidPath("empty destination prefix".into()))
         }
-        Some(s) => Ok(format!("{}/", normalize(s)?)),
+        Some(s) => {
+            let name = normalize(s)?;
+            check_creatable(Path::new(&name))?;
+            Ok(format!("{name}/"))
+        }
     }
 }
 
@@ -340,7 +348,8 @@ struct Plan {
     filter: Option<FrozenPathFilter>,
     prefix: String,
     selectors: Option<ArchiveSelector>,
-    files: HashSet<String>,
+    /// [`name_key`] of every file, and whether an added file has it.
+    files: HashMap<String, bool>,
 }
 
 impl Plan {
@@ -368,9 +377,22 @@ impl Plan {
     }
 }
 
-fn file_ancestor(files: &HashSet<String>, path: &str) -> bool {
-    path.match_indices('/')
-        .any(|(i, _)| files.contains(&path[..i]))
+/// Whether an entry would share a name with a file, or lie inside of it. Entries that were
+/// together in the vault before may stay, even if they come from a system with other rules.
+fn hits_file(files: &HashMap<String, bool>, key: &str, added: bool) -> bool {
+    let hit = |name: &str| {
+        files
+            .get(name)
+            .is_some_and(|file_added| added || *file_added)
+    };
+    hit(key) || inside_file(files, key, added)
+}
+fn inside_file(files: &HashMap<String, bool>, key: &str, added: bool) -> bool {
+    key.match_indices('/').any(|(i, _)| {
+        files
+            .get(&key[..i])
+            .is_some_and(|file_added| added || *file_added)
+    })
 }
 
 fn plan_update(
@@ -463,11 +485,25 @@ fn plan_update(
             "combined archive exceeds unpack limits".into(),
         ));
     }
-    let files: HashSet<_> = target.files.iter().map(|e| e.path.to_lowercase()).collect();
-    if files.len() != target.files.len() || files.iter().any(|name| file_ancestor(&files, name)) {
-        return Err(StorageError::InvalidPath(
-            "case-insensitive or file/directory collision in updated archive".into(),
-        ));
+    // Check the additions last, so that they meet every file that stays.
+    let added: HashSet<&str> = additions.iter().map(|e| e.path.as_str()).collect();
+    let mut files = HashMap::with_capacity(target.files.len());
+    for is_added in [false, true] {
+        for entry in &target.files {
+            if added.contains(entry.path.as_str()) == is_added {
+                let clash = files
+                    .insert(name_key(&entry.path).into_owned(), is_added)
+                    .is_some();
+                if clash && is_added {
+                    return Err(name_collision(&entry.path));
+                }
+            }
+        }
+    }
+    for (key, is_added) in &files {
+        if inside_file(&files, key, *is_added) {
+            return Err(name_collision(key));
+        }
     }
     target.compressed = info.compressed;
     target.created_at = utc_now_rfc3339();
@@ -500,6 +536,12 @@ fn plan_update(
         selectors,
         files,
     })
+}
+
+fn name_collision(path: &str) -> StorageError {
+    StorageError::InvalidPath(format!(
+        "a file or folder with the same name is already there / aynı adda bir dosya veya klasör zaten var: {path}"
+    ))
 }
 
 struct Stop<'a> {
@@ -566,27 +608,21 @@ impl Rebuild<'_> {
             .iter()
             .map(|(p, n)| (p.as_str(), *n))
             .collect();
-        let mut dirs = HashMap::new();
-        let mut directory = |path: &str| -> Result<bool> {
-            let key = path.to_lowercase();
-            if plan.files.contains(&key) || file_ancestor(&plan.files, &key) {
-                return Err(StorageError::InvalidPath(format!(
-                    "file/directory collision: {path}"
-                )));
+        // Tar can contain up to 500k empty directories with long extension
+        // records. Bound retained state independently of their name lengths.
+        let mut dirs = HashSet::new();
+        let mut keys = HashSet::new();
+        let mut directory = |path: &str, added: bool| -> Result<bool> {
+            let key = name_key(path);
+            if hits_file(&plan.files, &key, added) {
+                return Err(name_collision(path));
             }
-            // Tar can contain up to 500k empty directories with long extension
-            // records. Bound retained state independently of their name lengths.
-            let folded = Sha256::digest(key.as_bytes());
-            let exact = Sha256::digest(path.as_bytes());
-            if let Some(old) = dirs.get(&folded) {
-                if *old != exact {
-                    return Err(StorageError::InvalidPath(format!(
-                        "directory case collision: {path}"
-                    )));
-                }
+            if !dirs.insert(Sha256::digest(path.as_bytes())) {
                 return Ok(false);
             }
-            dirs.insert(folded, exact);
+            if cfg!(windows) && !keys.insert(Sha256::digest(key.as_bytes())) && added {
+                return Err(name_collision(path));
+            }
             if dirs.len() + plan.files.len() > limits.max_file_count as usize {
                 return Err(StorageError::LimitExceeded(
                     "too many archive entries".into(),
@@ -609,7 +645,7 @@ impl Rebuild<'_> {
                         let kind = entry.header().entry_type();
                         let dir = kind == EntryType::Directory;
                         if dir {
-                            if plan.obsolete_directory(&path) || !directory(&path)? {
+                            if plan.obsolete_directory(&path) || !directory(&path, false)? {
                                 return Ok(());
                             }
                         } else {
@@ -664,7 +700,7 @@ impl Rebuild<'_> {
                 Some(self.exclusion),
                 Some(&plan.additions),
                 self.capture_wipe,
-                |path| directory(&normalize(path)?),
+                |path| directory(&normalize(path)?, true),
                 |_| skipped += 1,
                 |_| {
                     self.stop.poll();

@@ -238,6 +238,11 @@ pub fn assign_unique_roots(paths: &[PathBuf]) -> Vec<(PathBuf, String)> {
     out
 }
 
+/// An I/O error alone does not say which of many files it belongs to.
+fn io_at(path: &Path) -> impl Fn(io::Error) -> io::Error + '_ {
+    move |err| io::Error::new(err.kind(), format!("{}: {err}", path.display()))
+}
+
 fn sorted_children(
     dir: &Path,
     entries: impl Iterator<Item = io::Result<fs::DirEntry>>,
@@ -267,9 +272,9 @@ fn collect_recursive(
     // Query type and size together. NTFS directory entries can have stale sizes
     // after a write via another hard link. On Unix, probing file_type() first
     // can cost a second lstat when d_type is DT_UNKNOWN.
-    let meta = fs::symlink_metadata(&fs_access)?;
+    let meta = fs::symlink_metadata(&fs_access).map_err(io_at(fs_path))?;
     let link = if on_skip.is_some() || meta.is_dir() {
-        crate::wiper::is_link_or_junction(fs_path, &meta)?
+        crate::wiper::is_link_or_junction(fs_path, &meta).map_err(io_at(fs_path))?
     } else {
         meta.file_type().is_symlink()
     };
@@ -298,6 +303,14 @@ fn collect_recursive(
     if cfg!(not(windows)) && on_skip.is_none() && arc_path.contains('\\') {
         return Err(StorageError::InvalidPath(format!(
             "file names containing a backslash are not supported, rename or exclude: {}",
+            fs_path.display()
+        )));
+    }
+    // Such names exist only through special paths or other systems. Refuse them before writing,
+    // so that every vault can be extracted where it was made.
+    if on_skip.is_none() && !can_create_name(arc_path.rsplit('/').next().unwrap_or(arc_path)) {
+        return Err(StorageError::InvalidPath(format!(
+            "this name could not be extracted again, rename or exclude / bu ad geri çıkarılamaz, yeniden adlandırın veya dışlayın: {}",
             fs_path.display()
         )));
     }
@@ -337,9 +350,10 @@ fn collect_recursive(
     }
     filter.load_directory(root, fs_path)?;
     let mut children = Vec::new();
-    for entry in fs::read_dir(&fs_access)? {
+    for entry in fs::read_dir(&fs_access).map_err(io_at(fs_path))? {
         check_cancelled(cancel)?;
-        children.push(fs_path.join(entry?.file_name()));
+        let entry = entry.map_err(io_at(fs_path))?;
+        children.push(fs_path.join(entry.file_name()));
     }
     children.sort_unstable();
     let mut seen_names = children
@@ -465,6 +479,13 @@ pub fn align_vault_and_folder_manifests(
     (vault, folder_meta.clone())
 }
 
+fn is_link(source: &Path) -> bool {
+    let path = crate::wiper::normalized_input(source);
+    fs::symlink_metadata(long_fs_path(path))
+        .and_then(|meta| crate::wiper::is_link_or_junction(path, &meta))
+        .unwrap_or(false)
+}
+
 /// Inspect `sources` without following symlinks and build authenticated metadata.
 pub fn collect_manifest(
     sources: &[PathBuf],
@@ -491,6 +512,14 @@ pub fn collect_manifest_with_filter(
                 s.display()
             )));
         }
+    }
+
+    // Links are not followed, so nothing would be packed. Say so instead of making an empty vault.
+    if sources.iter().all(|s| is_link(s)) {
+        return Err(StorageError::InvalidPath(format!(
+            "only a link was selected, choose the file or folder it points to / yalnızca bir bağlantı seçildi, gösterdiği dosyayı veya klasörü seçin: {}",
+            sources[0].display()
+        )));
     }
 
     let limits = UnpackLimits::default();
@@ -694,6 +723,7 @@ impl<W: Write> Write for BufferedOutput<W> {
 }
 
 struct PackFileReader<'a> {
+    path: &'a Path,
     inner: BufferedInput<'a, io::Take<File>>,
     hasher: Option<Sha256>,
     bytes_read: u64,
@@ -704,6 +734,7 @@ struct PackFileReader<'a> {
 
 impl<'a> PackFileReader<'a> {
     fn new(
+        path: &'a Path,
         file: File,
         buf: &'a mut [u8],
         expected_len: u64,
@@ -712,6 +743,7 @@ impl<'a> PackFileReader<'a> {
         on_bytes: &'a mut dyn FnMut(u64),
     ) -> Self {
         Self {
+            path,
             inner: BufferedInput::new(file.take(expected_len), buf),
             hasher: hash_contents.then(Sha256::new),
             bytes_read: 0,
@@ -744,7 +776,7 @@ impl Read for PackFileReader<'_> {
         if self.cancel.is_some_and(|c| c.load(Ordering::Relaxed)) {
             return Err(io::Error::other("operation cancelled by user"));
         }
-        let n = self.inner.read(buf)?;
+        let n = self.inner.read(buf).map_err(io_at(self.path))?;
         if n > 0 {
             if let Some(ref mut hasher) = self.hasher {
                 hasher.update(&buf[..n]);
@@ -794,7 +826,8 @@ fn append_recursive<W: Write>(
     };
 
     if meta.file_type().is_symlink()
-        || (meta.is_dir() && crate::wiper::is_link_or_junction(fs_path, &meta)?)
+        || (meta.is_dir()
+            && crate::wiper::is_link_or_junction(fs_path, &meta).map_err(io_at(fs_path))?)
     {
         (state.on_skip)(&format!("symlink skipped: {arc_path}"));
         return Ok(());
@@ -818,7 +851,7 @@ fn append_recursive<W: Write>(
                 (state.on_skip)(&format!("symlink skipped: {arc_path}"));
                 return Ok(());
             }
-            Err(OpenRegularError::Io(err)) => return Err(StorageError::Io(err)),
+            Err(OpenRegularError::Io(err)) => return Err(io_at(fs_path)(err).into()),
         };
 
         if !fmeta.is_file() {
@@ -871,7 +904,7 @@ fn append_recursive<W: Write>(
             .map(|e| &e.protected_files)
             .filter(|files| !files.is_empty());
         let identity = if capture_wipe || protected.is_some() {
-            let id = file_handle_info(&f)?.identity;
+            let id = file_handle_info(&f).map_err(io_at(fs_path))?.identity;
             if protected.is_some_and(|files| files.contains(&id)) {
                 return Err(StorageError::InvalidPath(
                     "added file aliases a protected vault".into(),
@@ -889,6 +922,7 @@ fn append_recursive<W: Write>(
         header.set_cksum();
 
         let mut pack_reader = PackFileReader::new(
+            fs_path,
             f,
             &mut state.read_buf,
             file_len,
@@ -961,7 +995,9 @@ fn append_recursive<W: Write>(
             plan.dirs.push(fs_path.to_path_buf());
         }
         let dir_key = state.excluded.map(|ex| ex.directory(fs_path));
-        let children = sorted_children(fs_path, fs::read_dir(&fs_access)?)?;
+        let children = fs::read_dir(&fs_access)
+            .and_then(|entries| sorted_children(fs_path, entries))
+            .map_err(io_at(fs_path))?;
         let mut seen_names = children
             .iter()
             .any(|p| p.file_name().is_some_and(|n| n.to_str().is_none()))
@@ -1251,47 +1287,37 @@ fn validate_archive_path(entry_path: &Path, max_depth: usize) -> Result<(), Stor
     Ok(())
 }
 
-/// Returns `true` if a single path component is unsafe on Windows filesystems:
-/// reserved DOS device names (`CON`, `PRN`, `AUX`, `NUL`, `COM1..9`, `LPT1..9`, `CONIN$`,
-/// `CONOUT$`, with or without extensions/trailing spaces), forbidden characters (`:`, `<`, `>`,
-/// `"`, `|`, `?`, `*`, ASCII control characters), or trailing `.` / space (silently stripped by Win32).
-#[cfg_attr(not(windows), allow(dead_code))]
-pub(crate) fn is_windows_unsafe_component(part: &str) -> bool {
-    if part.is_empty() || part.ends_with('.') || part.ends_with(' ') {
-        return true;
-    }
-    if part
-        .chars()
-        .any(|c| matches!(c, ':' | '<' | '>' | '"' | '|' | '?' | '*') || (c as u32) < 0x20)
+/// Whether this system can create a file or folder with exactly this name.
+///
+/// Windows itself decides, because the rules differ between versions: Windows 11 creates an
+/// ordinary `aux.c`, Windows 10 opens a device. A final dot or space is dropped by all of them.
+pub(crate) fn can_create_name(name: &str) -> bool {
+    #[cfg(windows)]
     {
-        return true;
-    }
-    let stem = part.split('.').next().unwrap_or("").trim_end();
-    match stem.len() {
-        3 => ["CON", "PRN", "AUX", "NUL"]
-            .iter()
-            .any(|name| stem.eq_ignore_ascii_case(name)),
-        4 => {
-            matches!(stem.as_bytes()[3], b'1'..=b'9')
-                && (stem.as_bytes()[..3].eq_ignore_ascii_case(b"COM")
-                    || stem.as_bytes()[..3].eq_ignore_ascii_case(b"LPT"))
+        if name.is_empty()
+            || name.chars().any(|c| {
+                matches!(c, '<' | '>' | ':' | '"' | '/' | '\\' | '|' | '?' | '*') || c < ' '
+            })
+        {
+            return false;
         }
-        6 => stem.eq_ignore_ascii_case("CONIN$"),
-        7 => stem.eq_ignore_ascii_case("CONOUT$"),
-        _ => false,
+        let path = Path::new(r"C:\x").join(name);
+        std::path::absolute(&path).is_ok_and(|p| p.as_os_str() == path.as_os_str())
+    }
+    #[cfg(not(windows))]
+    {
+        !name.is_empty() && !name.contains(['/', '\0'])
     }
 }
 
-/// Validate that every component of `rel` is safe to materialize on Windows filesystems.
-#[cfg_attr(not(windows), allow(dead_code))]
-pub(crate) fn validate_windows_extract_path(rel: &Path) -> Result<(), StorageError> {
+/// Refuse a path in an archive that cannot become a file here.
+pub(crate) fn check_creatable(rel: &Path) -> Result<(), StorageError> {
     for comp in rel.components() {
         if let Component::Normal(part) = comp {
-            let s = part.to_string_lossy();
-            if is_windows_unsafe_component(&s) {
+            let name = part.to_string_lossy();
+            if !can_create_name(&name) {
                 return Err(StorageError::InvalidPath(format!(
-                    "unsafe Windows filename component '{}' in archive path: {}",
-                    s,
+                    "this system cannot create the name '{name}'. Read the file with cat, or extract the vault on another system / bu sistem '{name}' adını oluşturamaz. Dosyayı cat ile okuyun veya kasayı başka bir sistemde çıkarın: {}",
                     rel.display()
                 )));
             }
@@ -1382,8 +1408,7 @@ fn unpack_tar_stream<R: Read>(
             }
         }
         let out_path = dest_dir.join(rel);
-        #[cfg(windows)]
-        validate_windows_extract_path(rel)?;
+        check_creatable(rel)?;
 
         if is_dir {
             ensure_dir(&out_path)?;
@@ -1714,13 +1739,13 @@ mod tests {
         assert_eq!(format_unix_rfc3339(1_767_225_600), "2026-01-01T00:00:00Z");
     }
 
+    /// The answer must match what the system really does with the name.
     #[test]
-    fn windows_unsafe_component_and_path_validation() {
-        use std::path::Path;
-        for bad in [
+    fn a_name_is_accepted_exactly_when_the_system_creates_it() {
+        let dir = tempfile::tempdir().unwrap();
+        for name in [
             "CON",
             "con",
-            "PRN",
             "AUX",
             "NUL",
             "aux.c",
@@ -1730,6 +1755,7 @@ mod tests {
             "COM1 .txt",
             "LPT1",
             "lpt9.dat",
+            "CONIN$",
             "notes:ads.txt",
             "bad<name.txt",
             "bad>name.txt",
@@ -1740,40 +1766,145 @@ mod tests {
             "trailing.",
             "trailing ",
             "ctrl\x07char.txt",
-        ] {
-            assert!(
-                super::is_windows_unsafe_component(bad),
-                "expected {bad:?} to be rejected as Windows-unsafe"
-            );
-            assert!(
-                super::validate_windows_extract_path(Path::new(&format!("safe/{bad}"))).is_err(),
-                "expected safe/{bad} to be rejected"
-            );
-        }
-
-        for good in [
             "console.txt",
             "aux_file.c",
             "COM0.txt",
-            "LPT0.txt",
             "COM10.txt",
             "normal.tar.gz",
             "Iğdır-ölçü.txt",
             ".hidden",
         ] {
-            assert!(
-                !super::is_windows_unsafe_component(good),
-                "expected {good:?} to be accepted"
+            let folder = dir.path().join("t");
+            std::fs::create_dir(&folder).unwrap();
+            let made = std::fs::write(folder.join(name), b"x").is_ok();
+            let listed: Vec<_> = std::fs::read_dir(&folder)
+                .unwrap()
+                .map(|e| e.unwrap().file_name().into_string().unwrap())
+                .collect();
+            assert_eq!(
+                super::can_create_name(name),
+                made && listed == [name],
+                "{name:?} {made} {listed:?}"
             );
-            assert!(
-                super::validate_windows_extract_path(Path::new(&format!("sub/{good}"))).is_ok(),
-                "expected sub/{good} to be accepted"
+            let rel = std::path::Path::new("sub").join(name);
+            assert_eq!(
+                super::check_creatable(&rel).is_ok(),
+                super::can_create_name(name)
+            );
+            std::fs::remove_dir_all(&folder).unwrap();
+        }
+        for never in ["", "a/b", "a\0b"] {
+            assert!(!super::can_create_name(never), "{never:?}");
+        }
+    }
+
+    #[test]
+    fn an_unreadable_file_or_folder_is_named_in_the_error() {
+        let dir = tempfile::tempdir().unwrap();
+        let folder = dir.path().join("docs");
+        std::fs::create_dir_all(folder.join("sub")).unwrap();
+        let closed = folder.join("sub").join("open.db");
+        std::fs::write(&closed, b"x").unwrap();
+        // Another program has the file open for itself.
+        #[cfg(windows)]
+        let _lock = {
+            use std::os::windows::fs::OpenOptionsExt;
+            let mut open = std::fs::OpenOptions::new();
+            open.read(true).share_mode(0).open(&closed).unwrap()
+        };
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let none = std::fs::Permissions::from_mode(0);
+            std::fs::set_permissions(&closed, none).unwrap();
+            if std::fs::File::open(&closed).is_ok() {
+                return; // Root can read everything.
+            }
+        }
+        let pack = || super::pack_sources(&[folder.clone()], std::io::sink(), false, None, |_| {});
+        let err = pack().unwrap_err().to_string();
+        assert!(err.contains("open.db"), "{err}");
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let sub = folder.join("sub");
+            let mode = |m| std::fs::set_permissions(&sub, std::fs::Permissions::from_mode(m));
+            mode(0).unwrap();
+            let errors = [
+                pack().unwrap_err(),
+                super::collect_manifest(&[folder.clone()], false, None).unwrap_err(),
+            ];
+            mode(0o700).unwrap();
+            for err in errors {
+                assert!(err.to_string().contains("sub"), "{err}");
+            }
+        }
+    }
+
+    #[test]
+    fn a_link_alone_is_refused_and_a_link_beside_a_file_is_skipped() {
+        let dir = tempfile::tempdir().unwrap();
+        let real = dir.path().join("real");
+        std::fs::create_dir(&real).unwrap();
+        std::fs::write(real.join("doc.txt"), b"x").unwrap();
+        let link = dir.path().join("link");
+        #[cfg(unix)]
+        std::os::unix::fs::symlink(&real, &link).unwrap();
+        #[cfg(windows)]
+        assert!(std::process::Command::new("cmd")
+            .args(["/c", "mklink", "/J"])
+            .args([&link, &real])
+            .output()
+            .unwrap()
+            .status
+            .success());
+        for sources in [vec![link.clone()], vec![link.clone(), link.join("")]] {
+            let err = super::collect_manifest(&sources, false, None).unwrap_err();
+            assert!(matches!(err, crate::StorageError::InvalidPath(_)), "{err}");
+            assert!(err.to_string().contains("link"), "{err}");
+        }
+        let both = [link.clone(), real.join("doc.txt")];
+        let manifest = super::collect_manifest(&both, false, None).unwrap();
+        assert_eq!(manifest.files.len(), 1);
+        // The folder behind the link is an ordinary source.
+        let inside = [link.join("doc.txt")];
+        assert_eq!(
+            super::collect_manifest(&inside, false, None)
+                .unwrap()
+                .files
+                .len(),
+            1
+        );
+    }
+
+    #[test]
+    fn what_is_packed_here_can_be_extracted_here() {
+        let dir = tempfile::tempdir().unwrap();
+        let folder = dir.path().join("code");
+        std::fs::create_dir(&folder).unwrap();
+        let names: Vec<_> = ["main.c", "aux.c", "con.txt", "com1.log", "a:b", "x?"]
+            .into_iter()
+            .filter(|name| super::can_create_name(name))
+            .collect();
+        assert!(names.contains(&"main.c"));
+        for name in &names {
+            std::fs::write(folder.join(name), name).unwrap();
+        }
+        let mut tar = Vec::new();
+        super::pack_sources(&[folder], &mut tar, false, None, |_| {}).unwrap();
+        let out = dir.path().join("out");
+        super::unpack_vault_stream(tar.as_slice(), &out, false, None).unwrap();
+        for name in names {
+            assert_eq!(
+                std::fs::read(out.join("code").join(name)).unwrap(),
+                name.as_bytes()
             );
         }
     }
 
     #[test]
-    fn unpack_tar_stream_rejects_duplicate_entries_and_windows_unsafe_names() {
+    fn unpack_tar_stream_rejects_duplicate_entries_and_impossible_names() {
         use std::io::Cursor;
 
         fn build_raw_tar(entries: &[(&str, &[u8])]) -> Vec<u8> {
@@ -1819,8 +1950,8 @@ mod tests {
                 "case-colliding entries on Windows must not silently overwrite each other"
             );
 
-            // Windows reserved device name & ADS colon must be rejected.
-            for bad_name in ["aux.c", "dir/notes:stream.txt", "sub/trailing."] {
+            // Names that Windows would change, or open as something else, must be rejected.
+            for bad_name in ["nul", "dir/notes:stream.txt", "sub/trailing."] {
                 let bad_tar = build_raw_tar(&[(bad_name, b"payload")]);
                 let dst_bad = tempfile::tempdir().unwrap();
                 let err =

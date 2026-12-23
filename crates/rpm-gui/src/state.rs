@@ -1563,6 +1563,8 @@ pub struct AppState {
     pub logs: Vec<String>,
     pub config: AppConfig,
     pub config_path: Option<PathBuf>,
+    /// The settings file could not be read, so this session must not replace it.
+    pub config_unreadable: bool,
     pub shell_status: ShellIntegrationStatus,
     pub show_shell_install_modal: bool,
     pub expensive_kdf_prompt: Option<ExpensiveKdfPrompt>,
@@ -1615,9 +1617,15 @@ impl AppState {
     /// Load `config.json` from `config_path`, preserving corrupt files aside as
     /// `config.json.corrupt-<timestamp>` and surfacing a visible warning in the status bar (#18).
     pub fn from_config_path(config_path: PathBuf) -> Self {
-        let (config, corrupt_backup) = load_config_with_status(&config_path);
-        let mut state = Self::from_config(config, Some(config_path));
-        if let Some(backup) = corrupt_backup {
+        let load = load_config_with_status(&config_path);
+        let mut state = Self::from_config(load.config, Some(config_path));
+        if let Some(err) = load.unreadable {
+            state.config_unreadable = true;
+            let msg = format!("{} ({err})", state.strings().warn_config_unreadable);
+            state.push_log(msg.clone());
+            state.set_status(msg, true);
+        }
+        if let Some(backup) = load.corrupt_backup {
             let msg = format!(
                 "{}: {}",
                 state.strings().warn_corrupt_config_backed_up,
@@ -1653,6 +1661,7 @@ impl AppState {
             logs: Vec::new(),
             config,
             config_path,
+            config_unreadable: false,
             shell_status: ShellIntegrationStatus {
                 supported: cfg!(windows),
                 installed: false,
@@ -1958,7 +1967,7 @@ impl AppState {
     }
 
     pub fn persist_config_best_effort(&self) {
-        if self.validate_kdf_params().is_err() {
+        if self.config_unreadable || self.validate_kdf_params().is_err() {
             return;
         }
         if let Some(ref path) = self.config_path {
@@ -2001,6 +2010,10 @@ impl AppState {
         }
         self.config.ui_scale_percent = clamp_ui_scale_percent(self.config.ui_scale_percent);
         self.config.idle_clear_minutes = self.config.idle_clear_minutes.min(MAX_IDLE_CLEAR_MINUTES);
+        if self.config_unreadable {
+            self.set_status(s.warn_config_unreadable, true);
+            return Err(s.warn_config_unreadable.into());
+        }
         if let Some(ref p) = self.config_path {
             match save_config_to(p, &self.config) {
                 Ok(()) => self.set_status(s.status_prefs_saved, false),
@@ -2282,6 +2295,10 @@ impl AppState {
 
         self.encrypt.selected_profile_name = Some(trimmed.to_owned());
         self.encrypt.profile_name_input.clear();
+        if self.config_unreadable {
+            self.set_status(s.warn_config_unreadable, true);
+            return Err(s.warn_config_unreadable);
+        }
         self.persist_config_best_effort();
         self.set_status(s.status_profile_saved, false);
         Ok(())
@@ -2305,8 +2322,12 @@ impl AppState {
             self.encrypt.selected_profile_name = None;
         }
         self.persist_config_best_effort();
-        let msg = self.strings().status_profile_deleted;
-        self.set_status(msg, false);
+        let s = self.strings();
+        if self.config_unreadable {
+            self.set_status(s.warn_config_unreadable, true);
+        } else {
+            self.set_status(s.status_profile_deleted, false);
+        }
         true
     }
 
@@ -2868,4 +2889,52 @@ fn a_locked_clipboard_is_retried_a_limited_number_of_times() {
         st.after_clipboard_clear(outcome, Zeroizing::new([0xAA; 32]));
         assert!(st.clipboard_secret_hash.is_none() && st.clipboard_deadline.is_none());
     }
+}
+
+#[test]
+fn an_unreadable_settings_file_is_never_replaced() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("config.json");
+    let mut first = AppState::from_config_path(path.clone());
+    first.config.language = AppLanguage::En;
+    first.save_current_encrypt_profile("work").unwrap();
+    let saved = std::fs::read(&path).unwrap();
+
+    // Another program holds the file while the app starts.
+    let mut state = {
+        #[cfg(windows)]
+        let _held = {
+            use std::os::windows::fs::OpenOptionsExt;
+            let mut open = std::fs::OpenOptions::new();
+            open.read(true).share_mode(0).open(&path).unwrap()
+        };
+        #[cfg(unix)]
+        let mode = |m| {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&path, std::fs::Permissions::from_mode(m)).unwrap();
+        };
+        #[cfg(unix)]
+        mode(0);
+        if std::fs::read(&path).is_ok() {
+            return; // Root can read everything.
+        }
+        let state = AppState::from_config_path(path.clone());
+        #[cfg(unix)]
+        mode(0o600);
+        state
+    };
+    assert!(state.config_unreadable && state.is_error);
+    assert_eq!(state.logs.len(), 1);
+    state.config.theme = ThemeMode::Light;
+    state.persist_config_best_effort();
+    state.save_preferences().unwrap_err();
+    state.save_current_encrypt_profile("other").unwrap_err();
+    assert!(state.is_error);
+    state.delete_encrypt_profile("other");
+    assert!(state.is_error);
+    assert_eq!(std::fs::read(&path).unwrap(), saved);
+
+    let mut again = AppState::from_config_path(path.clone());
+    assert_eq!(again.config.encrypt_profiles.len(), 1);
+    again.save_preferences().unwrap();
 }

@@ -276,16 +276,42 @@ fn backup_corrupt_config(path: &Path) -> Option<PathBuf> {
     None
 }
 
-/// Load `AppConfig` from `path`, returning `(config, Some(backup_path))` when the file
-/// contained corrupt JSON and was preserved aside before falling back to defaults.
-pub fn load_config_with_status(path: &Path) -> (AppConfig, Option<PathBuf>) {
-    match fs::read(path) {
+/// Settings read at startup. They are the defaults if the file is missing or unusable.
+#[derive(Debug, Default)]
+pub struct ConfigLoad {
+    pub config: AppConfig,
+    /// Where a file with corrupt JSON was moved.
+    pub corrupt_backup: Option<PathBuf>,
+    /// The file is there but could not be read or set aside. Saving now would destroy it.
+    pub unreadable: Option<std::io::Error>,
+}
+
+/// Another program can hold the file for a moment, such as a backup or a virus scanner.
+fn read_patiently(path: &Path) -> std::io::Result<Vec<u8>> {
+    let mut tries = 0;
+    loop {
+        match fs::read(path) {
+            Err(e) if e.kind() != std::io::ErrorKind::NotFound && tries < 5 => tries += 1,
+            result => return result,
+        }
+        std::thread::sleep(std::time::Duration::from_millis(100));
+    }
+}
+
+/// Load `AppConfig` from `path` and tell what happened to an unusable file.
+pub fn load_config_with_status(path: &Path) -> ConfigLoad {
+    match read_patiently(path) {
         Ok(bytes) => {
             let mut cfg: AppConfig = match serde_json::from_slice(&bytes) {
                 Ok(parsed) => parsed,
-                Err(_) => {
-                    let backup = backup_corrupt_config(path);
-                    return (AppConfig::default(), backup);
+                Err(err) => {
+                    let corrupt_backup = backup_corrupt_config(path);
+                    let unreadable = corrupt_backup.is_none().then(|| err.into());
+                    return ConfigLoad {
+                        corrupt_backup,
+                        unreadable,
+                        ..Default::default()
+                    };
                 }
             };
             cfg.ui_scale_percent = cfg.ui_scale_percent.clamp(80, 150);
@@ -299,14 +325,21 @@ pub fn load_config_with_status(path: &Path) -> (AppConfig, Option<PathBuf>) {
                 cfg.argon_iterations = defaults.iterations;
                 cfg.argon_parallelism = defaults.parallelism;
             }
-            (cfg, None)
+            ConfigLoad {
+                config: cfg,
+                ..Default::default()
+            }
         }
-        Err(_) => (AppConfig::default(), None),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => ConfigLoad::default(),
+        Err(e) => ConfigLoad {
+            unreadable: Some(e),
+            ..Default::default()
+        },
     }
 }
 
 pub fn load_config_from(path: &Path) -> AppConfig {
-    load_config_with_status(path).0
+    load_config_with_status(path).config
 }
 
 fn ensure_parent_dir(path: &Path) -> std::io::Result<()> {
@@ -499,9 +532,12 @@ mod config_loading_tests {
 
         // 1. Corrupt JSON is preserved aside as `config.json.corrupt-*` rather than silently lost.
         fs::write(&path, b"{corrupt json!!!").unwrap();
-        let (cfg, backup) = load_config_with_status(&path);
-        assert_eq!(cfg, AppConfig::default());
-        let backup_path = backup.expect("corrupt config must produce a backup path");
+        let load = load_config_with_status(&path);
+        assert_eq!(load.config, AppConfig::default());
+        assert!(load.unreadable.is_none());
+        let backup_path = load
+            .corrupt_backup
+            .expect("corrupt config must produce a backup path");
         assert!(
             backup_path
                 .file_name()
@@ -519,11 +555,23 @@ mod config_loading_tests {
             r#"{"theme":"Light","argon_memory_kib":16384,"argon_iterations":1,"argon_parallelism":4}"#,
         )
         .unwrap();
-        let (loaded, backup2) = load_config_with_status(&path);
-        assert!(backup2.is_none());
+        let load = load_config_with_status(&path);
+        assert!(load.corrupt_backup.is_none() && load.unreadable.is_none());
+        let loaded = load.config;
         assert_eq!(loaded.theme, ThemeMode::Light);
         assert_eq!(loaded.kdf_params(), KdfParams::owasp_default());
     }
+}
+
+#[test]
+fn a_file_that_cannot_be_read_is_not_treated_as_missing() {
+    let dir = tempfile::tempdir().unwrap();
+    let load = load_config_with_status(&dir.path().join("missing.json"));
+    assert!(load.unreadable.is_none() && load.corrupt_backup.is_none());
+    // A folder cannot be read like a file on any system.
+    let load = load_config_with_status(dir.path());
+    assert_eq!(load.config, AppConfig::default());
+    assert!(load.unreadable.is_some() && load.corrupt_backup.is_none());
 }
 
 #[test]

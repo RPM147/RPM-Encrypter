@@ -472,6 +472,7 @@ pub struct Strings {
     pub chk_allow_weak_pw: &'static str,
     pub err_weak_pw_confirm: &'static str,
     pub warn_corrupt_config_backed_up: &'static str,
+    pub warn_config_unreadable: &'static str,
 }
 
 pub const TR: Strings = Strings {
@@ -922,6 +923,7 @@ pub const TR: Strings = Strings {
     chk_allow_weak_pw: "Zayıf parolayla devam et (riski anlıyorum)",
     err_weak_pw_confirm: "Zayıf parola tespit edildi (zxcvbn < 2); devam etmek için daha güçlü bir parola girin veya 'Zayıf parolayla devam et' kutusunu işaretleyin",
     warn_corrupt_config_backed_up: "Uyarı: Bozuk config.json dosyası yedeklendi ve varsayılan ayarlar yüklendi",
+    warn_config_unreadable: "Ayar dosyası okunamadı. Kayıtlı profilleriniz silinmesin diye bu oturumda ayar kaydedilmez. Dosyayı kullanan programı kapatıp uygulamayı yeniden başlatın.",
 };
 
 pub const EN: Strings = Strings {
@@ -1372,6 +1374,7 @@ pub const EN: Strings = Strings {
     chk_allow_weak_pw: "Proceed with weak password (I understand the risk)",
     err_weak_pw_confirm: "Weak password detected (zxcvbn < 2); enter a stronger password or check 'Proceed with weak password' to continue",
     warn_corrupt_config_backed_up: "Warning: Corrupt config.json was backed up and defaults were loaded",
+    warn_config_unreadable: "The settings file could not be read. Nothing is saved in this session, so that your profiles are not lost. Close the program that uses the file and restart the app.",
 };
 
 pub fn strings(lang: AppLanguage) -> &'static Strings {

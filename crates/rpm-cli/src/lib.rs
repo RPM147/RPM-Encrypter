@@ -2,8 +2,10 @@
 
 mod audit;
 mod diff;
+mod password;
 mod shares;
 mod update;
+use password::VaultPassword;
 pub use shares::RecoveryShares;
 pub mod progress;
 
@@ -750,6 +752,26 @@ fn emit_wipe_report<W: Write>(stderr: &mut W, report: &WipeReport, action: &str)
     i32::from(report.cancelled || !report.errors.is_empty())
 }
 
+/// One line from stdin without the invisible mark that PowerShell can put in front of it, and
+/// whether the mark was there.
+fn read_piped_secret(stdin: &mut impl BufRead) -> Result<(Zeroizing<String>, bool), String> {
+    let _waiting = interrupt::SecretInput::begin();
+    let mut line = Zeroizing::new(String::new());
+    stdin
+        .read_line(&mut line)
+        .map_err(|e| format!("failed reading stdin: {e}"))?;
+    let len = line.trim_end_matches(&['\r', '\n'][..]).len();
+    line.truncate(len);
+    let had_mark = line.starts_with(password::MARK);
+    if had_mark {
+        line.remove(0);
+    }
+    if line.is_empty() {
+        return Err("empty secret input from stdin".into());
+    }
+    Ok((line, had_mark))
+}
+
 fn read_secret_line<R: BufRead>(
     prompt: &str,
     from_stdin: bool,
@@ -758,16 +780,7 @@ fn read_secret_line<R: BufRead>(
 ) -> Result<Zeroizing<String>, String> {
     let _waiting = interrupt::SecretInput::begin();
     if from_stdin {
-        let mut line = Zeroizing::new(String::new());
-        stdin
-            .read_line(&mut line)
-            .map_err(|e| format!("failed reading stdin: {e}"))?;
-        let len = line.trim_end_matches(&['\r', '\n'][..]).len();
-        line.truncate(len);
-        if line.is_empty() {
-            return Err("empty secret input from stdin".into());
-        }
-        return Ok(line);
+        return read_piped_secret(stdin).map(|(line, _)| line);
     }
 
     let first = Zeroizing::new(
@@ -1680,8 +1693,9 @@ where
                         .map_err(|e| StorageError::InvalidInput(e.to_string()))?;
                     Auth::RecoveryKey(&rec)
                 } else {
-                    pw = read_secret_line("Vault password: ", password_stdin, false, stdin)
-                        .map_err(StorageError::InvalidInput)?;
+                    pw = VaultPassword::read("Vault password: ", password_stdin, stdin)
+                        .map_err(StorageError::InvalidInput)?
+                        .for_vault(&vault, key.as_ref(), &kdf, allow_expensive_kdf, stderr);
                     Auth::Password {
                         password: pw.as_bytes(),
                         keyfile_hash: key.as_ref(),
@@ -1778,7 +1792,7 @@ where
             };
 
             let rec_key: Option<SecretKey>;
-            let pw: Option<Zeroizing<String>>;
+            let pw: Option<VaultPassword>;
             if recovery || recovery_stdin {
                 rec_key = Some(match shares::read_recovery_key(recovery_stdin, stdin) {
                     Ok(k) => k,
@@ -1790,7 +1804,7 @@ where
                 pw = None;
             } else {
                 pw = Some(
-                    match read_secret_line("Vault password: ", password_stdin, false, stdin) {
+                    match VaultPassword::read("Vault password: ", password_stdin, stdin) {
                         Ok(s) => s,
                         Err(e) => {
                             let _ = writeln!(stderr, "Error: {e}");
@@ -1801,15 +1815,6 @@ where
                 rec_key = None;
             }
 
-            let auth = if let Some(ref rk) = rec_key {
-                Auth::RecoveryKey(rk)
-            } else {
-                Auth::Password {
-                    password: pw.as_ref().unwrap().as_bytes(),
-                    keyfile_hash: keyfile_hash.as_ref(),
-                }
-            };
-
             let total_vaults = vaults.len();
             for (idx, v) in vaults.iter().enumerate() {
                 let target_root = output_dir.as_deref().unwrap_or_else(|| {
@@ -1817,14 +1822,15 @@ where
                         .filter(|p| !p.as_os_str().is_empty())
                         .unwrap_or_else(|| Path::new("."))
                 });
-                let auth_for_vault = match auth {
-                    Auth::RecoveryKey(r) => Auth::RecoveryKey(r),
-                    Auth::Password {
-                        password,
-                        keyfile_hash,
-                    } => Auth::Password {
-                        password,
-                        keyfile_hash,
+                let password = pw.as_ref().map(|pw| {
+                    let key = keyfile_hash.as_ref();
+                    pw.for_vault(v, key, &kdf, allow_expensive_kdf, stderr)
+                });
+                let auth = match (&rec_key, &password) {
+                    (Some(key), _) => Auth::RecoveryKey(key),
+                    (None, password) => Auth::Password {
+                        password: password.as_ref().map_or(&[][..], |p| p.as_bytes()),
+                        keyfile_hash: keyfile_hash.as_ref(),
                     },
                 };
                 let label = if total_vaults > 1 {
@@ -1838,7 +1844,7 @@ where
                 let dec_res = decrypt_vault_v5_with_options(
                     v,
                     target_root,
-                    auth_for_vault,
+                    auth,
                     (!only.is_empty()).then_some(only.as_slice()),
                     &kdf,
                     usize::from(threads),
@@ -1959,7 +1965,7 @@ where
             };
 
             let rec_key: Option<SecretKey>;
-            let pw: Option<Zeroizing<String>>;
+            let pw: Option<VaultPassword>;
             if recovery || recovery_stdin {
                 rec_key = Some(match shares::read_recovery_key(recovery_stdin, stdin) {
                     Ok(k) => k,
@@ -1971,7 +1977,7 @@ where
                 pw = None;
             } else {
                 pw = Some(
-                    match read_secret_line("Vault password: ", password_stdin, false, stdin) {
+                    match VaultPassword::read("Vault password: ", password_stdin, stdin) {
                         Ok(s) => s,
                         Err(e) => {
                             let _ = writeln!(stderr, "Error: {e}");
@@ -1982,13 +1988,16 @@ where
                 rec_key = None;
             }
 
-            let auth = if let Some(ref rk) = rec_key {
-                Auth::RecoveryKey(rk)
-            } else {
-                Auth::Password {
-                    password: pw.as_ref().unwrap().as_bytes(),
+            let password = pw.map(|pw| {
+                let key = keyfile_hash.as_ref();
+                pw.for_vault(&vault, key, &kdf, allow_expensive_kdf, stderr)
+            });
+            let auth = match (&rec_key, &password) {
+                (Some(key), _) => Auth::RecoveryKey(key),
+                (None, password) => Auth::Password {
+                    password: password.as_ref().map_or(&[][..], |p| p.as_bytes()),
                     keyfile_hash: keyfile_hash.as_ref(),
-                }
+                },
             };
 
             match inspect_header_seekable_with_options(
@@ -2164,8 +2173,7 @@ where
                 old_kf.clone()
             };
 
-            let old_pw = match read_secret_line("Current password: ", password_stdin, false, stdin)
-            {
+            let old_pw = match VaultPassword::read("Current password: ", password_stdin, stdin) {
                 Ok(s) => s,
                 Err(e) => {
                     let _ = writeln!(stderr, "Error: {e}");
@@ -2187,6 +2195,14 @@ where
                 return 1;
             }
 
+            // The new password is stored without the mark, so there is nothing to explain.
+            let old_pw = old_pw.for_vault(
+                &vault,
+                old_kf.as_ref(),
+                &kdf,
+                allow_expensive_kdf,
+                &mut std::io::sink(),
+            );
             warn_low_space(stderr, low_space_for_copy(&vault, None, true));
             match rekey_vault_v5_with_policy(
                 &vault,

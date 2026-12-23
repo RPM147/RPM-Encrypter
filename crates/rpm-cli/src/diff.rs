@@ -1,4 +1,4 @@
-use super::{load_keyfile, read_secret_line, MAX_PIPELINE_THREADS_I64};
+use super::{load_keyfile, password::VaultPassword, MAX_PIPELINE_THREADS_I64};
 use clap::Args;
 use rpm_core::{
     diff_metadata_with_options, inspect_header_seekable_with_options, Auth, DiffOptions, KdfParams,
@@ -41,6 +41,7 @@ pub struct DiffArgs {
 }
 
 impl DiffArgs {
+    #[allow(clippy::too_many_arguments)]
     fn unlock_vault_side(
         &self,
         label: &str,
@@ -49,6 +50,7 @@ impl DiffArgs {
         recovery: bool,
         kdf: &KdfParams,
         stdin: &mut impl BufRead,
+        stderr: &mut impl Write,
     ) -> Result<VaultMetadata, StorageError> {
         if !path.is_file() {
             return Err(StorageError::InvalidPath(format!(
@@ -63,18 +65,20 @@ impl DiffArgs {
         } else {
             "password"
         };
-        let secret = read_secret_line(
+        let typed = VaultPassword::read(
             &format!("Vault {label} {kind}: "),
             self.password_stdin,
-            false,
             stdin,
         )
         .map_err(|message| std::io::Error::new(std::io::ErrorKind::InvalidInput, message))?;
         let entropy;
+        let secret;
         let auth = if recovery {
-            entropy = super::shares::unlock(&secret, self.password_stdin, Some(label), stdin)?;
+            entropy = super::shares::unlock(typed.text(), self.password_stdin, Some(label), stdin)?;
             Auth::RecoveryKey(&entropy)
         } else {
+            let expensive = self.allow_expensive_kdf;
+            secret = typed.for_vault(path, keyfile.as_ref(), kdf, expensive, stderr);
             Auth::Password {
                 password: secret.as_bytes(),
                 keyfile_hash: keyfile.as_ref(),
@@ -98,6 +102,9 @@ impl DiffArgs {
         stderr: &mut impl Write,
         kdf: &KdfParams,
     ) -> Result<(), StorageError> {
+        type Messages<'a> = &'a mut dyn Write;
+        let mut stderr: Messages = stderr;
+        let stderr = &mut stderr;
         let a_is_dir = rpm_storage::is_real_directory(&self.vault_a);
         let b_is_dir = rpm_storage::is_real_directory(&self.vault_b);
         for (path, real) in [(&self.vault_a, a_is_dir), (&self.vault_b, b_is_dir)] {
@@ -129,7 +136,7 @@ impl DiffArgs {
                 "--keyfile-b and --recovery-b cannot be used for a folder".into(),
             ));
         }
-        let unlock_a = |stdin: &mut _| {
+        let unlock_a = |stdin: &mut _, stderr: &mut Messages| {
             self.unlock_vault_side(
                 "A",
                 &self.vault_a,
@@ -137,9 +144,10 @@ impl DiffArgs {
                 self.recovery_a,
                 kdf,
                 stdin,
+                stderr,
             )
         };
-        let unlock_b = |stdin: &mut _| {
+        let unlock_b = |stdin: &mut _, stderr: &mut Messages| {
             self.unlock_vault_side(
                 "B",
                 &self.vault_b,
@@ -147,9 +155,10 @@ impl DiffArgs {
                 self.recovery_b,
                 kdf,
                 stdin,
+                stderr,
             )
         };
-        let mut local = |path: &Path| {
+        let local = |path: &Path, stderr: &mut Messages| {
             const WARNING_LIMIT: usize = 100;
             let mut skipped = 0;
             let result = rpm_storage::collect_directory_contents_manifest_with_filter(
@@ -174,15 +183,16 @@ impl DiffArgs {
             result
         };
         let (a, b) = if a_is_dir {
-            let vault = unlock_b(stdin)?;
-            let (b, a) =
-                rpm_storage::align_vault_and_folder_manifests(&vault, &local(&self.vault_a)?);
+            let vault = unlock_b(stdin, stderr)?;
+            let folder = local(&self.vault_a, stderr)?;
+            let (b, a) = rpm_storage::align_vault_and_folder_manifests(&vault, &folder);
             (a, b)
         } else if b_is_dir {
-            let vault = unlock_a(stdin)?;
-            rpm_storage::align_vault_and_folder_manifests(&vault, &local(&self.vault_b)?)
+            let vault = unlock_a(stdin, stderr)?;
+            let folder = local(&self.vault_b, stderr)?;
+            rpm_storage::align_vault_and_folder_manifests(&vault, &folder)
         } else {
-            (unlock_a(stdin)?, unlock_b(stdin)?)
+            (unlock_a(stdin, stderr)?, unlock_b(stdin, stderr)?)
         };
         let diff = diff_metadata_with_options(
             &a,

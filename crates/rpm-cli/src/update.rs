@@ -210,21 +210,24 @@ impl UpdateArgs {
 
         let keyfile = load_keyfile(keyfile_path).map_err(StorageError::InvalidInput)?;
         let recovery = self.credentials.recovery || self.credentials.recovery_stdin;
-        let password = read_secret_line(
-            if recovery {
-                "New password: "
-            } else {
-                "Password: "
-            },
-            self.credentials.password_stdin,
-            recovery,
-            stdin,
-        )
-        .map_err(StorageError::InvalidInput)?;
-        if recovery {
-            check_weak_password_policy("New password", &password, self.runtime.allow_weak_password)
+        let piped = self.credentials.password_stdin;
+        let password = if recovery {
+            let new = read_secret_line("New password: ", piped, true, stdin)
                 .map_err(StorageError::InvalidInput)?;
-        }
+            check_weak_password_policy("New password", &new, self.runtime.allow_weak_password)
+                .map_err(StorageError::InvalidInput)?;
+            new
+        } else {
+            VaultPassword::read("Password: ", piped, stdin)
+                .map_err(StorageError::InvalidInput)?
+                .for_vault(
+                    &self.files.vault,
+                    keyfile.as_ref(),
+                    kdf,
+                    self.runtime.allow_expensive_kdf,
+                    stderr,
+                )
+        };
         let unlock_key = recovery
             .then(|| shares::read_recovery_key(self.credentials.recovery_stdin, stdin))
             .transpose()?;

@@ -1247,6 +1247,16 @@ fn is_same_part(path: &Path, id: PartId, print: Option<&String>) -> io::Result<b
         || print.is_some_and(|p| part_print(path).is_ok_and(|now| now == *p)))
 }
 
+/// Like [`is_same_part`], for a journal that another run has written. Meanwhile the system can
+/// have given the number of a deleted file to a new one, so the content decides if it is known.
+fn is_recorded_part(path: &Path, id: PartId, print: Option<&String>) -> io::Result<bool> {
+    let now = current_id(path)?;
+    match print {
+        Some(print) => Ok(part_print(path)? == *print),
+        None => Ok(now == id),
+    }
+}
+
 /// A network client can show a removed file for a while. Opening it asks the server.
 fn is_there(path: &Path) -> io::Result<bool> {
     let shown = path.try_exists()?;
@@ -2047,7 +2057,7 @@ fn settle(
 /// Every new part is in place, so only the removal of the journal was missing.
 fn is_complete(j: &SplitCommitJournal, ids: &[PartId], prints: &[String]) -> io::Result<bool> {
     for (i, path) in j.promoted_targets.iter().enumerate() {
-        match is_same_part(path, ids[i], prints.get(i)) {
+        match is_recorded_part(path, ids[i], prints.get(i)) {
             Ok(true) => {}
             Err(e) if e.kind() != io::ErrorKind::NotFound => return Err(e),
             _ => return Ok(false),
@@ -2141,19 +2151,19 @@ pub fn recover_split_volume(journal_path: &Path) -> Result<SplitRecovery, Storag
     if let Some(ids) = ids.as_ref().filter(|_| !kept_new) {
         for (i, (orig, bak)) in j.pairs.iter().enumerate() {
             let part = if present[i] { bak } else { orig };
-            if !is_same_part(part, originals[i], original_prints.get(i))? {
+            if !is_recorded_part(part, originals[i], original_prints.get(i))? {
                 return Err(conflict().into());
             }
         }
         for (i, path) in j.promoted_targets.iter().enumerate() {
             if present.get(i).copied().unwrap_or(true)
                 && regular_or_missing(path)?
-                && !is_same_part(path, ids[i], prints.get(i))?
+                && !is_recorded_part(path, ids[i], prints.get(i))?
             {
                 let Some((_, bak)) = j.pairs.get(i) else {
                     return Err(conflict().into());
                 };
-                both_names[i] = is_same_part(path, originals[i], original_prints.get(i))?
+                both_names[i] = is_recorded_part(path, originals[i], original_prints.get(i))?
                     && current_id(path)? == current_id(bak)?;
                 if !both_names[i] {
                     return Err(conflict().into());
@@ -2164,7 +2174,7 @@ pub fn recover_split_volume(journal_path: &Path) -> Result<SplitRecovery, Storag
         for (i, (orig, bak)) in j.pairs.iter().enumerate().skip(j.promoted_targets.len()) {
             both_names[i] = present[i]
                 && regular_or_missing(orig)?
-                && is_same_part(orig, originals[i], original_prints.get(i))?
+                && is_recorded_part(orig, originals[i], original_prints.get(i))?
                 && current_id(orig)? == current_id(bak)?;
         }
     }
@@ -3172,12 +3182,18 @@ mod journal_guards {
             |_| Err(io::ErrorKind::PermissionDenied.into()),
         )
         .unwrap_err();
-        fs::remove_file(&part).unwrap();
-        fs::write(&part, b"foreign").unwrap();
         let journal = publication_path(&base);
-        recover_split_journal(&journal).unwrap_err();
-        assert_eq!(fs::read(&part).unwrap(), b"foreign");
-        assert!(journal.exists());
+        // Written in place, the other file even has the recorded identity. The same happens when
+        // the system reuses the number of a deleted file.
+        for in_place in [true, false] {
+            if !in_place {
+                fs::remove_file(&part).unwrap();
+            }
+            fs::write(&part, b"foreign").unwrap();
+            recover_split_journal(&journal).unwrap_err();
+            assert_eq!(fs::read(&part).unwrap(), b"foreign");
+            assert!(journal.exists());
+        }
     }
 
     #[test]

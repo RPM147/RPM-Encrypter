@@ -159,15 +159,33 @@ pub(crate) struct Stamp {
     pub(crate) id: PartId,
     len: u64,
     modified: SystemTime,
+    /// The time of the server before this stamp was read, see [`server_time`].
+    since: Option<SystemTime>,
+}
+
+/// The current time by the clock of an NFS server. `None` for every other disk.
+///
+/// The client of NFS shows its own time for a file that it has just written, and later the time
+/// of the server. That looks like a change. A real change gets a time after this one.
+fn server_time(dir: &Path) -> Option<SystemTime> {
+    if crate::atomic::disk_kind(dir) != crate::atomic::DiskKind::Nfs {
+        return None;
+    }
+    // Only the server sets the time of a folder.
+    let probe = dir.join(format!(".rpm_tmp_{}.part", crate::split::random_hex_6()));
+    File::create_new(&probe).ok()?;
+    fs::remove_file(&probe).ok()?;
+    fs::metadata(dir).ok()?.modified().ok()
 }
 
 impl Stamp {
-    fn read(file: &File) -> io::Result<Self> {
+    fn read(file: &File, since: Option<SystemTime>) -> io::Result<Self> {
         let meta = file.metadata()?;
         Ok(Self {
             id: part_id(file)?,
             len: meta.len(),
             modified: meta.modified()?,
+            since,
         })
     }
 
@@ -176,14 +194,15 @@ impl Stamp {
             io::ErrorKind::NotFound => changed_file(path, "missing"),
             _ => err,
         })?;
-        let now = Self::read(&file)?;
+        let now = Self::read(&file, self.since)?;
         if now.id != self.id {
             return Err(changed_file(path, "another file"));
         }
         if now.len != self.len {
             return Err(changed_file(path, "size"));
         }
-        if now.modified != self.modified {
+        let written_before = self.since.is_some_and(|since| now.modified < since);
+        if now.modified != self.modified && !written_before {
             let (new, old) = (now.modified, self.modified);
             let later = new.duration_since(old).map(|d| format!("+{d:?}"));
             let shift = later.unwrap_or_else(|err| format!("-{:?}", err.duration()));
@@ -215,13 +234,14 @@ impl VaultLock {
             .as_ref()
             .map_or(path, SplitVolumeSet::first_part)
             .to_owned();
+        let since = server_time(crate::split::parent_or_dot(&first));
         let handle = open_locked(&first)?;
-        let initial = Stamp::read(&handle)?;
+        let initial = Stamp::read(&handle, since)?;
         initial.open(&first)?;
         let mut stamps = vec![initial];
         if let Some(set) = &set {
             for p in set.parts.iter().skip(1) {
-                stamps.push(Stamp::read(&open_input(&p.path)?)?);
+                stamps.push(Stamp::read(&open_input(&p.path)?, since)?);
             }
             if set.parts.iter().zip(&stamps).any(|(p, s)| p.len != s.len) {
                 return Err(changed());
@@ -328,9 +348,9 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("a.vault");
         fs::write(&path, b"data").unwrap();
-        let stamp = Stamp::read(&open_input(&path).unwrap()).unwrap();
+        let mut stamp = Stamp::read(&open_input(&path).unwrap(), None).unwrap();
         stamp.open(&path).unwrap();
-        let expect = |what: &str| {
+        let expect = |stamp: &Stamp, what: &str| {
             let err = stamp.open(&path).unwrap_err();
             assert_eq!(err.kind(), io::ErrorKind::AlreadyExists);
             assert!(
@@ -341,15 +361,22 @@ mod tests {
         let file = File::options().write(true).open(&path).unwrap();
         file.set_modified(stamp.modified + std::time::Duration::from_secs(2))
             .unwrap();
-        expect("time +2s");
+        expect(&stamp, "time +2s");
+        // An NFS server: the last write was before the operation, or not.
+        let after = |s| Some(stamp.modified + std::time::Duration::from_secs(s));
+        let (earlier, same) = (after(3), after(2));
+        stamp.since = same;
+        expect(&stamp, "time +2s");
+        stamp.since = earlier;
+        stamp.open(&path).unwrap();
         file.set_len(9).unwrap();
-        expect("size");
+        expect(&stamp, "size");
         drop(file);
         fs::write(dir.path().join("b"), b"data").unwrap();
         fs::rename(dir.path().join("b"), &path).unwrap();
-        expect("another file");
+        expect(&stamp, "another file");
         fs::remove_file(&path).unwrap();
-        expect("missing");
+        expect(&stamp, "missing");
     }
 
     #[test]

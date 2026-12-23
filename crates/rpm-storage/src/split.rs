@@ -86,7 +86,7 @@ pub(crate) fn os_name_key(name: &OsStr) -> OsNameKey {
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub struct PathDedupKey(OsNameKey);
 
-fn parent_or_dot(path: &Path) -> &Path {
+pub(crate) fn parent_or_dot(path: &Path) -> &Path {
     path.parent()
         .filter(|p| !p.as_os_str().is_empty())
         .unwrap_or_else(|| Path::new("."))
@@ -1170,7 +1170,7 @@ pub fn check_vault_integrity(path: &Path) -> Result<IntegrityReport, StorageErro
     Ok(report)
 }
 
-fn random_hex_6() -> String {
+pub(crate) fn random_hex_6() -> String {
     let mut rand_bytes = [0u8; 6];
     OsRng.fill_bytes(&mut rand_bytes);
     let mut hex = String::with_capacity(12);

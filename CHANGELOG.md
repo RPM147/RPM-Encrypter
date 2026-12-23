@@ -16,6 +16,7 @@ This release fixes split vault recovery on removable and network drives and a di
 
 - The status bar no longer grows until it covers the whole window after a job finishes.
 - A file with an impossible modification date inside a vault no longer stops the extraction.
+- On Linux, extraction now fails if a network drive reports only at the end that a file could not be written. It used to be ignored.
 - A failed in-place `repair` no longer suggests `--force`, which does not apply there.
 
 ## v4.10.1

@@ -16,6 +16,7 @@ Bu sürüm, çıkarılabilir disklerde ve ağ sürücülerinde parçalı kasa ku
 
 - Bir iş bitince durum çubuğu artık büyüyüp bütün pencereyi kaplamaz.
 - Kasadaki bir dosyanın değiştirme tarihi geçersizse çözme işlemi durmaz.
+- Linux’ta ağ sürücüsü bir dosyanın yazılamadığını ancak en sonda bildirirse çözme işlemi artık hata verir. Önceden bu yok sayılıyordu.
 - Yerinde yapılan `repair` başarısız olunca, orada geçerli olmayan `--force` önerilmez.
 
 ## v4.10.1

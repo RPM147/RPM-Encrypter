@@ -2,6 +2,22 @@
 
 > **English** (default) · [Türkçe](CHANGELOG.tr.md)
 
+## v4.10.3
+
+This release shows problems that used to stay hidden: files left by a stopped program, an app window that cannot open, and a disk that is too small. Vault Format v5 is unchanged and existing vaults keep opening.
+
+**Changes that can affect scripts**
+
+- `audit` now reports `.rpm_tmp_*` files that a stopped program left behind. If such a file may hold unencrypted recovery words or a key, it is listed as `LeftoverPlaintext` and the command exits with 1. Unfinished encrypted copies are listed as `LeftoverEncrypted` and do not change the exit code. `audit` never deletes these files. The JSON output has a new `leftover_encrypted_count` field.
+
+**Disk space**
+
+- `encrypt`, `decrypt`, `update`, `rekey`, `repair`, `split` and `join` warn before writing if the target disk may be too small. The app shows the warning in the status bar while the job runs, so you can cancel it. The operation is not blocked, because some disks compress data or report wrong numbers.
+
+**App**
+
+- On Windows, a message box now explains why the app window could not open, or that the app closed because of an unexpected error. The app used to disappear without a message.
+
 ## v4.10.2
 
 This release fixes split vault recovery on removable and network drives and a display error in the app. Vault Format v5 is unchanged and existing vaults keep opening.

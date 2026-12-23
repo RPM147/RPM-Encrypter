@@ -50,12 +50,13 @@ Bu belge, RPM Encrypter (`v4.4.0+`) için **taviz verilemez mimari, kriptografik
 
 ### `INV-09` — CI Kapıları, Bağımlılık Denetimi ve Tek Geliştirici `main` Güvenli Modu
 - CI; `cargo fmt --all -- --check`, `cargo clippy --locked --workspace --all-targets -- -D warnings`, `cargo test --locked --workspace --lib`, `cargo test --locked --workspace` (Windows + Linux) ve `cargo-deny` denetimlerini koşar.
-- Her sürümden önce `hardening.yml` aday commit’te geçmelidir: exFAT, FAT32, SMB ve FUSE disklerinde süreç hataları ve zorla kapatma, yazma sırasında diski ayırma, kapsam izleyen fuzz testi ve Linux penceresi. `fuzz/` paketi workspace dışında kalır, böylece programa fuzz bağımlılığı girmez.
+- Her sürümden önce `hardening.yml` aday commit’te geçmelidir: exFAT, FAT32, SMB ve FUSE disklerinde süreç hataları ve zorla kapatma, yazma sırasında diski ayırma, dolu diskler, kapsam izleyen fuzz testi ve Linux penceresi. `fuzz/` paketi workspace dışında kalır, böylece programa fuzz bağımlılığı girmez.
 - Bağımlılık güncellemeleri otomatik Dependabot PR dalları açılmadan doğrudan `main` üzerinde `cargo update` ile yapılır; her gönderimde `cargo-deny` güvenlik açığı, lisans ve kaynak denetimini zorunlu kılar.
 - **GitHub `main` Dal Koruması (Tek Geliştirici Güvenli Mod):** **Repository Settings -> Rules -> Rulesets** altında **Default branch (`main`)** için **Restrict deletions** ve **Block force pushes** kuralları **Active** tutulur; böylece normal push akışı yavaşlamadan geçmiş silme/ezme kazaları önlenir.
 
 ### `INV-10` — Yerinde Değiştirme, Silme ve Kesinti
 - Yerinde `update`, `rekey` ve `repair` kasanın kendi dosyasını kilitlemeli (yan dosya yok), yalnızca bütün girdiler hâlâ aynı ve değişmemişse yayımlamalı, dosya izinlerini korumalı ve son bileşendeki sembolik bağlantıyı gerçek dosyaya kadar izlemelidir.
 - Yeni kasa yayımlandıktan sonraki temizlik sorunları sonucu hataya çevirmemeli ve kurtarma kelimelerini gizlememelidir. O ana kadar parçalı kasa günlüğü önceki parçaları geri yükleyebilmelidir. Disk yeniden takılmış veya dosya sistemi dosya kimliklerini değiştirmiş olsa da bu geçerlidir.
+- Disk dolarsa komut hata vermeli, eski kasayı ve kaynakları değiştirmemeli, geçici dosya bırakmamalıdır. Boş alan kontrolü yalnızca uyarır, işlemi engellememelidir.
 - Kaynak dosyanın üzerine yazma başladıysa iptal, süren geçişi bitirip dosyayı silmelidir. Kaynak ya sağlamdır ya da silinmiştir. `--wipe` yalnızca kurtarma çıktısı yazıldıktan sonra başlar.
 - Ctrl+C ve pencere kapatma, süreç bitmeden geçici klasörlerin silinmesine izin vermelidir. Yalnızca ikinci istek hemen çıkabilir.

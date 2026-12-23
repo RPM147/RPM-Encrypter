@@ -2,6 +2,22 @@
 
 > [English](CHANGELOG.md) (varsayılan) · **Türkçe**
 
+## v4.10.3
+
+Bu sürüm, önceden fark edilmeyen sorunları görünür yapar: durdurulan programdan kalan dosyalar, açılamayan uygulama penceresi ve yetersiz disk alanı. Kasa Biçimi v5 değişmedi, eski kasalar açılmaya devam eder.
+
+**Betikleri etkileyebilecek değişiklikler**
+
+- `audit` artık durdurulan programdan kalan `.rpm_tmp_*` dosyalarını bildirir. Dosya açık kurtarma kelimeleri veya anahtar içerebilecekse `LeftoverPlaintext` olarak listelenir ve komut 1 koduyla çıkar. Yarım kalmış şifreli kopyalar `LeftoverEncrypted` olarak listelenir ve çıkış kodunu değiştirmez. `audit` bu dosyaları hiçbir zaman silmez. JSON çıktısına `leftover_encrypted_count` alanı eklendi.
+
+**Disk alanı**
+
+- `encrypt`, `decrypt`, `update`, `rekey`, `repair`, `split` ve `join`, hedef diskte yer yetmeyebilecekse yazmaya başlamadan önce uyarır. Uygulama uyarıyı iş sürerken durum çubuğunda gösterir, isterseniz işi iptal edebilirsiniz. İşlem engellenmez, çünkü bazı diskler veriyi sıkıştırır veya boş alanı yanlış bildirir.
+
+**Uygulama**
+
+- Windows’ta uygulama penceresi açılamazsa veya uygulama beklenmedik bir hatayla kapanırsa artık bir mesaj kutusu nedenini açıklar. Önceden uygulama mesaj vermeden kayboluyordu.
+
 ## v4.10.2
 
 Bu sürüm, çıkarılabilir disklerde ve ağ sürücülerinde parçalı kasa kurtarmayı ve uygulamadaki bir görüntü hatasını düzeltir. Kasa Biçimi v5 değişmedi, eski kasalar açılmaya devam eder.

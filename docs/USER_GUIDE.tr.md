@@ -6,7 +6,7 @@ RPM Encrypter, dosya ve klasörlerinizi bilgisayarınızda şifreleyip `.vault` 
 
 ## Uygulamayı açma
 
-Windows’ta indirdiğiniz ZIP paketini bir klasöre çıkarın ve `rpm-encrypter.exe` dosyasına çift tıklayın. Linux’ta `.tar.gz` paketini çıkarın, o klasörde bir terminal açın ve `./rpm-encrypter` komutunu çalıştırın. `libxkbcommon-x11.so` yüklenemedi hatası alırsanız `libxkbcommon-x11-0` (Debian, Ubuntu) veya `libxkbcommon-x11` (Fedora, Arch) paketini kurun.
+Windows’ta indirdiğiniz ZIP paketini bir klasöre çıkarın ve `rpm-encrypter.exe` dosyasına çift tıklayın. Pencere açılamazsa bir mesaj kutusu nedenini gösterir. Çoğu zaman ekran kartı sürücüsünü güncellemek yeterlidir, ayrıca `rpm-encrypter-cli.exe` pencere olmadan da çalışır. Linux’ta `.tar.gz` paketini çıkarın, o klasörde bir terminal açın ve `./rpm-encrypter` komutunu çalıştırın. `libxkbcommon-x11.so` yüklenemedi hatası alırsanız `libxkbcommon-x11-0` (Debian, Ubuntu) veya `libxkbcommon-x11` (Fedora, Arch) paketini kurun.
 
 Uygulama varsayılan olarak Türkçe arayüzle açılır; sol menünün altından veya **Ayarlar** sekmesinden dili (`TR / EN`) ve temayı (**Açık / Koyu**) değiştirebilirsiniz. Windows kullanıcıları **Ayarlar** sekmesinden yönetici izni gerektirmeden (yalnızca kendi oturumu için) Explorer sağ tık **Encrypt with RPM Encrypter** menüsünü ve `.vault` çift tık açma ilişkisini ekleyip kaldırabilir.
 
@@ -56,7 +56,7 @@ Tüm kasayı açmadan içeriği kontrol etmek veya yalnızca belirli dosyaları 
 - **Parçalı Kasa Bölme / Birleştirme (Split / Join):** **Şifrele** sekmesinden **Parçalı Bölme (Split)** boyutunu (`4000 MiB (FAT32 Güvenli)` veya özel MiB; profillere kaydedilebilir) seçerek ya da CLI’da `--split-mb <MiB>` vererek çıktıyı doğrudan `.vault.001`, `.vault.002`, ... parçalarına bölebilirsiniz. Mevcut bir `.vault` dosyasını bölmek veya parçaları yeniden birleştirmek için **İncele → Parçalı Kasa Böl / Birleştir** aracını (ya da CLI `split` / `join`) kullanabilirsiniz. **Çöz**, **İncele**, **Kasa Karşılaştırma**, **Anahtar Değiştir** ve **Onar** `.vault.001` açıldığında tüm parçaları diske geçici birleştirme dosyası yazmadan sanal olarak okur. Birleştirme, kaydetme penceresinde onaylamadığınız sürece var olan bir dosyanın üzerine yazmaz (CLI: `--force`).
 - **Yarım Kalan Parçalı Kasayı Kurtarma:** Parçalı kasa güncellenirken, onarılırken veya parolası değiştirilirken bilgisayar kapanırsa parçalar eksik kalabilir. Klasörü **Soğuk Depolama Sağlık Tarayıcısı** ile tarayıp yarım kalan işlemin yanındaki **Parçaları kurtar** düğmesine basın (veya `rpm-encrypter-cli split-recover <herhangi bir parça>` çalıştırın). Önceki kasa geri gelir ve önceki parolasıyla açılır.
 - **Shamir Kurtarma Payları (Böl / Birleştir):** Mevcut bir 24 kelimelik kurtarma cümlesini `M-of-N` `RPM-S1-...` paylarına ve gömülü SVG QR kodlu çevrimdışı HTML kartlarına bölmek veya `M` payı tekrar 24 kelimeye birleştirmek için **İncele → Shamir Kurtarma Payları** bölümünü (ya da CLI `recovery-shares split` / `combine` komutlarını) kullanabilirsiniz.
-- **Soğuk Depolama Sağlık Tarayıcısı:** `.vault` ve parçalı `.vault.NNN` kasalarını (ve yeniden adlandırılmış Stealth kasalar için isteğe bağlı **Tüm dosyaları tara** / `--all-files`) özyinelemeli tarayıp eksik parçaları, yarım kalmış bölme günlüklerini, çözülmüş dosya içerebilecek `.rpm_unpack_*` klasörlerini, yapısal bozulmaları ve Reed-Solomon bit-rot hasarını görmek için **İncele → Soğuk Depolama Sağlık Tarayıcısı** bölümünü (veya CLI `audit <klasor>`) kullanın. Varsayılan olarak salt-okunurdur; **Bozuk RS Kasalarını Onar** (`--auto-repair`) yalnızca onarılabilir RS kasalarını atomik olarak yerinde onarıp kalan bozuk baytın `0` olduğunu yeniden doğrular.
+- **Soğuk Depolama Sağlık Tarayıcısı:** `.vault` ve parçalı `.vault.NNN` kasalarını (ve yeniden adlandırılmış Stealth kasalar için isteğe bağlı **Tüm dosyaları tara** / `--all-files`) özyinelemeli tarayıp eksik parçaları, yarım kalmış bölme günlüklerini, çözülmüş dosya içerebilecek `.rpm_unpack_*` klasörlerini, kalmış `.rpm_tmp_*` dosyalarını, yapısal bozulmaları ve Reed-Solomon bit-rot hasarını görmek için **İncele → Soğuk Depolama Sağlık Tarayıcısı** bölümünü (veya CLI `audit <klasor>`) kullanın. Varsayılan olarak salt-okunurdur; **Bozuk RS Kasalarını Onar** (`--auto-repair`) yalnızca onarılabilir RS kasalarını atomik olarak yerinde onarıp kalan bozuk baytın `0` olduğunu yeniden doğrular. Kalmış bir `.rpm_tmp_*` dosyası ya yalnızca yer kaplayan yarım bir şifreli kopyadır ya da açık kurtarma kelimeleri veya anahtar içerebilir. Tarayıcı dosyanın türünü yazar ve dosyayı hiçbir zaman silmez. Çalışan bir işlem yoksa dosyayı siz silin. Kurtarma kelimeleri veya anahtar içerebiliyorsa Geri Dönüşüm Kutusu’nu da boşaltın.
 
 ## Kasa ve klasör karşılaştırma (Vault Diff)
 
@@ -176,15 +176,17 @@ Bu işlem yalnızca standart (dolgusuz) kasalarda kasa anahtarını yeni parolay
 
 Windows’ta `--exclude` hem `alt/dosya.txt` hem `alt\dosya.txt` yazımını kabul eder. `.rpmignore` dosyalarında klasörleri yalnızca `/` ayırır, `\` ise sonraki karakteri kaçışlar. Hiçbir şeyle eşleşmeyen dışlama için uyarı gösterilir.
 
+**Boş alan:** Hedef diskte yer yetmeyebilecekse program yazmaya başlamadan önce uyarır, sonra devam eder. Kasayı yerinde değiştirmek yeni kopyanın tamamı kadar boş yer ister, çünkü yeni kasa bitene kadar eskisi silinmez. Disk dolarsa komut hata verir, eski kasa ve dosyalarınız olduğu gibi kalır.
+
 **Komutu durdurma:** Durdurmak için Ctrl+C’ye bir kez basın. Komut geçici dosyalarını siler ve `130` koduyla çıkar. İkinci kez basarsanız hemen çıkar, bu durumda çözülmüş dosyalar içeren bir `.rpm_unpack_*` klasörü kalabilir. `--wipe` sırasında durdurursanız o an üzerine yazılan dosya yine silinir, kalan kaynak dosyalar sağlam kalır. Çıkış kodları: `0` başarılı, `1` hata (silinemeyen kaynak dosya dahil), `2` yanlış kimlik bilgisi veya komut kullanımı, `130` Ctrl+C ile durdurma.
 
 ## Windows için WinGet manifesti oluşturma
 
-Windows ZIP paketini ve `SHA256SUMS.txt` dosyasını `dist/` klasörüne koyun. Proje kökünde PowerShell ile aşağıdaki komutları çalıştırın. Betik, manifestleri `dist/winget/RPM147.RPMEncrypter/4.10.2/` klasörüne yazar.
+Windows ZIP paketini ve `SHA256SUMS.txt` dosyasını `dist/` klasörüne koyun. Proje kökünde PowerShell ile aşağıdaki komutları çalıştırın. Betik, manifestleri `dist/winget/RPM147.RPMEncrypter/4.10.3/` klasörüne yazar.
 
 ```powershell
-.\packaging\winget\generate-manifests.ps1 -Version 4.10.2
-winget validate --manifest .\dist\winget\RPM147.RPMEncrypter\4.10.2
+.\packaging\winget\generate-manifests.ps1 -Version 4.10.3
+winget validate --manifest .\dist\winget\RPM147.RPMEncrypter\4.10.3
 ```
 
 WinGet’e gönderim adımları için paketleme belgesine bakın. [WinGet paketleme belgesi](../packaging/winget/README.tr.md)

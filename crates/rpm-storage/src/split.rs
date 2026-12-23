@@ -13,7 +13,7 @@ use std::fs::{self, File};
 use std::io::{self, BufReader, BufWriter, Read, Seek, SeekFrom, Write};
 use std::path::{Component, Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 
 use rand::rngs::OsRng;
 use rand::RngCore;
@@ -22,7 +22,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::error::StorageError;
 use crate::packager::{create_dir_all_tracked, OutputExclusion};
-use crate::vault_lock::{Stamp, VaultLock};
+use crate::vault_lock::{ReadLog, Stamp, VaultLock};
 use crate::wiper::{is_link_or_junction, long_fs_path};
 use crate::workflow::unique_path;
 
@@ -928,6 +928,7 @@ pub(crate) fn with_recovery_hint(err: StorageError, journal: &Path) -> StorageEr
 pub struct SplitVolumeReader {
     set: SplitVolumeSet,
     stamps: Option<Arc<[Stamp]>>,
+    log: Option<Arc<[Mutex<ReadLog>]>>,
     cum_ends: Vec<u64>,
     pos: u64,
     active_idx: Option<usize>,
@@ -949,6 +950,7 @@ impl SplitVolumeReader {
             set,
             cum_ends,
             stamps: None,
+            log: None,
             pos: 0,
             active_idx: None,
             active_file: None,
@@ -1037,6 +1039,10 @@ impl Read for SplitVolumeReader {
                 ),
             ));
         }
+        if let Some(log) = &self.log {
+            let mut log = log[idx].lock().unwrap_or_else(|e| e.into_inner());
+            log.add(offset_in_part, &buf[..n]);
+        }
         self.pos += n as u64;
         self.active_file_pos += n as u64;
         Ok(n)
@@ -1114,10 +1120,21 @@ pub(crate) fn checked_reader(
     path: &Path,
     set: Option<&SplitVolumeSet>,
     stamps: Arc<[Stamp]>,
+    log: Option<Arc<[Mutex<ReadLog>]>>,
 ) -> io::Result<VaultReader> {
-    if let Some(set) = set {
-        let mut reader = SplitVolumeReader::new(set.clone());
+    // The reader of split volumes writes the log, so it also reads a single file if there is one.
+    let single = || SplitVolumeSet {
+        base: path.to_owned(),
+        parts: vec![SplitVolumePart {
+            path: path.to_owned(),
+            len: stamps[0].len,
+        }],
+        total_len: stamps[0].len,
+    };
+    if let Some(set) = set.cloned().or_else(|| log.is_some().then(single)) {
+        let mut reader = SplitVolumeReader::new(set);
         reader.stamps = Some(stamps);
+        reader.log = log;
         return Ok(VaultReader::Split(reader));
     }
     Ok(VaultReader::Single(BufReader::with_capacity(
@@ -1170,7 +1187,7 @@ pub fn check_vault_integrity(path: &Path) -> Result<IntegrityReport, StorageErro
     Ok(report)
 }
 
-pub(crate) fn random_hex_6() -> String {
+fn random_hex_6() -> String {
     let mut rand_bytes = [0u8; 6];
     OsRng.fill_bytes(&mut rand_bytes);
     let mut hex = String::with_capacity(12);

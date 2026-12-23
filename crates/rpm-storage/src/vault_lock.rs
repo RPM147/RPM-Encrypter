@@ -3,8 +3,10 @@
 use std::fs::{self, File};
 use std::io::{self, Write};
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::time::SystemTime;
+
+use sha2::{Digest, Sha256};
 
 use crate::packager::OutputExclusion;
 use crate::split::{part_id, PartId, SplitVolumeSet, VaultReader};
@@ -157,58 +159,90 @@ fn lock(file: &File) -> io::Result<()> {
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(crate) struct Stamp {
     pub(crate) id: PartId,
-    len: u64,
+    pub(crate) len: u64,
     modified: SystemTime,
-    /// The time of the server before this stamp was read, see [`server_time`].
-    since: Option<SystemTime>,
-}
-
-/// The current time by the clock of an NFS server. `None` for every other disk.
-///
-/// The client of NFS shows its own time for a file that it has just written, and later the time
-/// of the server. That looks like a change. A real change gets a time after this one.
-fn server_time(dir: &Path) -> Option<SystemTime> {
-    if crate::atomic::disk_kind(dir) != crate::atomic::DiskKind::Nfs {
-        return None;
-    }
-    // Only the server sets the time of a folder.
-    let probe = dir.join(format!(".rpm_tmp_{}.part", crate::split::random_hex_6()));
-    File::create_new(&probe).ok()?;
-    fs::remove_file(&probe).ok()?;
-    fs::metadata(dir).ok()?.modified().ok()
+    /// `false` on NFS. The client first shows its own time for a file that it has written, and
+    /// the server can set the time once more when it takes back control of the file.
+    time_counts: bool,
 }
 
 impl Stamp {
-    fn read(file: &File, since: Option<SystemTime>) -> io::Result<Self> {
+    fn read(file: &File, time_counts: bool) -> io::Result<Self> {
         let meta = file.metadata()?;
         Ok(Self {
             id: part_id(file)?,
             len: meta.len(),
             modified: meta.modified()?,
-            since,
+            time_counts,
         })
     }
 
     pub(crate) fn open(&self, path: &Path) -> io::Result<File> {
+        match self.compare(path)? {
+            (_, Some(shift)) if self.time_counts => Err(changed_file(path, &shift)),
+            (file, _) => Ok(file),
+        }
+    }
+
+    /// Open the same file again. Also tells how its time differs.
+    fn compare(&self, path: &Path) -> io::Result<(File, Option<String>)> {
         let file = open_input(path).map_err(|err| match err.kind() {
             io::ErrorKind::NotFound => changed_file(path, "missing"),
             _ => err,
         })?;
-        let now = Self::read(&file, self.since)?;
+        let now = Self::read(&file, self.time_counts)?;
         if now.id != self.id {
             return Err(changed_file(path, "another file"));
         }
         if now.len != self.len {
             return Err(changed_file(path, "size"));
         }
-        let written_before = self.since.is_some_and(|since| now.modified < since);
-        if now.modified != self.modified && !written_before {
-            let (new, old) = (now.modified, self.modified);
-            let later = new.duration_since(old).map(|d| format!("+{d:?}"));
-            let shift = later.unwrap_or_else(|err| format!("-{:?}", err.duration()));
-            return Err(changed_file(path, &format!("time {shift}")));
+        let shift = match now.modified.duration_since(self.modified) {
+            Ok(later) if later.is_zero() => None,
+            Ok(later) => Some(format!("time +{later:?}")),
+            Err(err) => Some(format!("time -{:?}", err.duration())),
+        };
+        Ok((file, shift))
+    }
+
+    /// The last check before the file is replaced. Where its time does not count, a file with
+    /// another time must still have the content that the operation has read.
+    fn check(&self, path: &Path, log: Option<&Mutex<ReadLog>>) -> io::Result<()> {
+        let (mut file, Some(shift)) = self.compare(path)? else {
+            return Ok(());
+        };
+        if let Some(log) = log.filter(|_| !self.time_counts) {
+            let log = log.lock().unwrap_or_else(|e| e.into_inner());
+            if log.matches(&mut file, self.len)? {
+                return Ok(());
+            }
         }
-        Ok(file)
+        Err(changed_file(path, &shift))
+    }
+}
+
+/// A hash of what an operation has read from one input file.
+#[derive(Default)]
+pub(crate) struct ReadLog {
+    hasher: Sha256,
+    end: u64,
+}
+
+impl ReadLog {
+    /// Parts of a file that are read again count once.
+    pub(crate) fn add(&mut self, at: u64, data: &[u8]) {
+        let end = at + data.len() as u64;
+        if at <= self.end && end > self.end {
+            self.hasher.update(&data[(self.end - at) as usize..]);
+            self.end = end;
+        }
+    }
+
+    fn matches(&self, file: &mut File, len: u64) -> io::Result<bool> {
+        let mut now = Sha256::new();
+        Ok(self.end == len
+            && io::copy(file, &mut now)? == len
+            && now.finalize() == self.hasher.clone().finalize())
     }
 }
 
@@ -226,6 +260,8 @@ pub(crate) struct VaultLock {
     first: PathBuf,
     set: Option<SplitVolumeSet>,
     pub(crate) stamps: Arc<[Stamp]>,
+    /// Kept only where the time of a file does not count.
+    log: Option<Arc<[Mutex<ReadLog>]>>,
 }
 
 impl VaultLock {
@@ -234,29 +270,40 @@ impl VaultLock {
             .as_ref()
             .map_or(path, SplitVolumeSet::first_part)
             .to_owned();
-        let since = server_time(crate::split::parent_or_dot(&first));
+        let disk = crate::atomic::disk_kind(crate::split::parent_or_dot(&first));
+        let time_counts = disk != crate::atomic::DiskKind::Nfs;
+        #[cfg(test)]
+        let time_counts = time_counts && tests::LIKE_NFS.get().is_none();
         let handle = open_locked(&first)?;
-        let initial = Stamp::read(&handle, since)?;
+        let initial = Stamp::read(&handle, time_counts)?;
         initial.open(&first)?;
         let mut stamps = vec![initial];
         if let Some(set) = &set {
             for p in set.parts.iter().skip(1) {
-                stamps.push(Stamp::read(&open_input(&p.path)?, since)?);
+                stamps.push(Stamp::read(&open_input(&p.path)?, time_counts)?);
             }
             if set.parts.iter().zip(&stamps).any(|(p, s)| p.len != s.len) {
                 return Err(changed());
             }
         }
+        #[cfg(test)]
+        tests::like_nfs(set.as_ref(), &first);
         Ok(Self {
             handle,
             first,
             set,
+            log: (!time_counts).then(|| stamps.iter().map(|_| Mutex::default()).collect()),
             stamps: stamps.into(),
         })
     }
 
     pub(crate) fn reader(&self) -> io::Result<VaultReader> {
-        crate::split::checked_reader(&self.first, self.set.as_ref(), self.stamps.clone())
+        crate::split::checked_reader(
+            &self.first,
+            self.set.as_ref(),
+            self.stamps.clone(),
+            self.log.clone(),
+        )
     }
 
     pub(crate) fn permission_source(&self, index: usize) -> &Path {
@@ -275,13 +322,15 @@ impl VaultLock {
             }
         }
         drop(self.handle);
-        if let Some(set) = self.set {
-            // Check the first part last, immediately before its rename.
-            for (p, stamp) in set.parts.iter().zip(self.stamps.iter()).rev() {
-                stamp.open(&p.path)?;
-            }
-        } else {
-            self.stamps[0].open(&self.first)?;
+        #[cfg(test)]
+        tests::before_check();
+        let paths: Vec<&Path> = match &self.set {
+            Some(set) => set.parts.iter().map(|p| p.path.as_path()).collect(),
+            None => vec![&self.first],
+        };
+        // Check the first part last, immediately before its rename.
+        for (i, (path, stamp)) in paths.iter().zip(self.stamps.iter()).enumerate().rev() {
+            stamp.check(path, self.log.as_ref().map(|log| &log[i]))?;
         }
         Ok(())
     }
@@ -343,12 +392,139 @@ impl VaultLock {
 mod tests {
     use super::*;
 
+    thread_local! {
+        /// Imitate NFS: the times of the input change after the lock was taken. With `true`
+        /// the content of the last part changes as well.
+        pub(super) static LIKE_NFS: std::cell::Cell<Option<bool>> =
+            const { std::cell::Cell::new(None) };
+    }
+
+    pub(super) fn like_nfs(set: Option<&SplitVolumeSet>, first: &Path) {
+        let Some(content) = LIKE_NFS.get() else {
+            return;
+        };
+        let parts = set.map(|s| s.parts.iter().map(|p| p.path.clone()).collect());
+        let parts = parts.unwrap_or_else(|| vec![first.to_owned()]);
+        for path in &parts {
+            let file = File::options().write(true).open(path).unwrap();
+            let time = file.metadata().unwrap().modified().unwrap();
+            file.set_modified(time + std::time::Duration::from_secs(5))
+                .unwrap();
+        }
+        AFTER_READ.set(content.then(|| parts.last().unwrap().clone()));
+    }
+
+    thread_local! {
+        static AFTER_READ: std::cell::RefCell<Option<PathBuf>> =
+            const { std::cell::RefCell::new(None) };
+    }
+
+    /// Another program changes one byte after the operation has read everything.
+    pub(super) fn before_check() {
+        if let Some(path) = AFTER_READ.take() {
+            let mut data = fs::read(&path).unwrap();
+            *data.last_mut().unwrap() ^= 1;
+            use std::io::Seek;
+            let mut file = File::options().write(true).open(path).unwrap();
+            file.rewind().unwrap();
+            file.write_all(&data).unwrap();
+        }
+    }
+
+    #[test]
+    fn on_nfs_only_the_content_decides_whether_a_vault_changed() {
+        use rpm_core::{Auth, EncryptOptions, KdfParams};
+        let pw = Auth::Password {
+            password: b"pw",
+            keyfile_hash: None,
+        };
+        for (split, changes) in [(false, false), (true, false), (false, true), (true, true)] {
+            for command in ["rekey", "repair", "update"] {
+                let dir = tempfile::tempdir().unwrap();
+                let source = dir.path().join("a.bin");
+                // Different bytes, so that every part is different.
+                let data: Vec<u8> = (0..2_500_000u32)
+                    .map(|i| (i / 7) as u8 ^ (i >> 9) as u8)
+                    .collect();
+                fs::write(&source, &data).unwrap();
+                let whole = dir.path().join("a.vault");
+                let opts = EncryptOptions {
+                    kdf: KdfParams::fast_test(),
+                    reed_solomon: command == "repair",
+                    compressed: false,
+                    ..Default::default()
+                };
+                crate::encrypt_sources_v5(
+                    std::slice::from_ref(&source),
+                    &whole,
+                    b"pw",
+                    &opts,
+                    Arc::new(|_, _| {}),
+                    Arc::default(),
+                    |_| {},
+                )
+                .unwrap();
+                let vault = if split {
+                    let parts = crate::split_vault_file(
+                        &whole,
+                        None,
+                        1 << 20,
+                        Arc::new(|_, _| {}),
+                        Arc::default(),
+                    )
+                    .unwrap();
+                    fs::remove_file(&whole).unwrap();
+                    parts[0].clone()
+                } else {
+                    whole
+                };
+                let sum = |path: &Path| {
+                    let mut reader = crate::open_vault_reader(path).unwrap();
+                    let mut hash = Sha256::new();
+                    io::copy(&mut reader, &mut hash).unwrap();
+                    hash.finalize()
+                };
+                let before = sum(&vault);
+                LIKE_NFS.set(Some(changes));
+                let result = match command {
+                    "rekey" => crate::rekey_vault_v5_with_policy(
+                        &vault,
+                        b"pw",
+                        b"pw",
+                        None,
+                        None,
+                        Some(KdfParams::fast_test()),
+                        false,
+                        None,
+                    ),
+                    "repair" => crate::repair_vault_v5(&vault, None, Arc::default()).map(drop),
+                    _ => {
+                        let mut opts = crate::VaultUpdateOptions::new(&vault, pw);
+                        opts.add_sources = std::slice::from_ref(&source);
+                        opts.dest_prefix = Some("more");
+                        crate::update_vault_v5(opts).map(drop)
+                    }
+                };
+                LIKE_NFS.set(None);
+                let what = format!("{command} split {split} changes {changes}");
+                if changes {
+                    let err = result.unwrap_err().to_string();
+                    assert!(err.contains("(time +"), "{what}: {err}");
+                } else {
+                    result.unwrap_or_else(|err| panic!("{what}: {err}"));
+                    // The new version is there.
+                    assert_eq!(sum(&vault) == before, command == "repair", "{what}");
+                }
+            }
+        }
+    }
+
     #[test]
     fn a_changed_input_is_named_with_the_difference() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("a.vault");
         fs::write(&path, b"data").unwrap();
-        let mut stamp = Stamp::read(&open_input(&path).unwrap(), None).unwrap();
+        let mut stamp = Stamp::read(&open_input(&path).unwrap(), true).unwrap();
         stamp.open(&path).unwrap();
         let expect = |stamp: &Stamp, what: &str| {
             let err = stamp.open(&path).unwrap_err();
@@ -362,13 +538,27 @@ mod tests {
         file.set_modified(stamp.modified + std::time::Duration::from_secs(2))
             .unwrap();
         expect(&stamp, "time +2s");
-        // An NFS server: the last write was before the operation, or not.
-        let after = |s| Some(stamp.modified + std::time::Duration::from_secs(s));
-        let (earlier, same) = (after(3), after(2));
-        stamp.since = same;
-        expect(&stamp, "time +2s");
-        stamp.since = earlier;
+        // On NFS the content that was read decides.
+        stamp.time_counts = false;
         stamp.open(&path).unwrap();
+        let log = |parts: &[(u64, &[u8])]| {
+            let mut log = ReadLog::default();
+            parts.iter().for_each(|(at, data)| log.add(*at, data));
+            Mutex::new(log)
+        };
+        let whole = log(&[(0, b"da"), (0, b"dat"), (1, b"a"), (3, b"a")]);
+        stamp.check(&path, Some(&whole)).unwrap();
+        for other in [
+            log(&[(0, b"dat")]),
+            log(&[(0, b"d"), (2, b"ta")]),
+            log(&[(0, b"date")]),
+        ] {
+            let err = stamp.check(&path, Some(&other)).unwrap_err();
+            assert!(err.to_string().contains("time +2s"), "{err}");
+        }
+        stamp.check(&path, None).unwrap_err();
+        stamp.time_counts = true;
+        stamp.check(&path, Some(&whole)).unwrap_err();
         file.set_len(9).unwrap();
         expect(&stamp, "size");
         drop(file);

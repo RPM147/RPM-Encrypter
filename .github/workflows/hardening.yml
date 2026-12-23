@@ -191,6 +191,10 @@ jobs:
     if: ${{ !inputs.only || inputs.only == 'linux-remote-disks' }}
     runs-on: ubuntu-latest
     timeout-minutes: 90
+    strategy:
+      fail-fast: false
+      matrix:
+        disk: [nfs, sshfs]
     env:
       RPM_KILL_POINTS: ${{ inputs.kill_points || '15' }}
     steps:
@@ -204,7 +208,6 @@ jobs:
       - run: cargo test --locked -p rpm-cli --no-run
 
       - name: Create an NFS disk and an SSH disk without hard links
-        id: disks
         run: |
           set -eux
           sudo apt-get update -o Acquire::Retries=3
@@ -234,12 +237,13 @@ jobs:
           uname -r
 
       - name: NFS
+        if: ${{ matrix.disk == 'nfs' }}
         shell: pwsh
         env:
           RPM_TEST_SERVER: /disks/nfs-share
         run: ./scripts/test-on-disk.ps1 -Root /disks/nfs -Name 'Linux NFS'
       - name: SSH disk without hard links
-        if: ${{ !cancelled() && steps.disks.outcome == 'success' }}
+        if: ${{ matrix.disk == 'sshfs' }}
         shell: pwsh
         env:
           RPM_TEST_SERVER: /disks/ssh-share

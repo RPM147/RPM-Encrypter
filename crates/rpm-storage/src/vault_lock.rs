@@ -70,8 +70,33 @@ pub(crate) fn input_error(err: io::Error) -> io::Error {
     }
 }
 
+/// Open a file and lock it for this program. Closing the returned handle releases the lock.
+pub(crate) fn open_locked(path: &Path) -> io::Result<File> {
+    lock_with(path, lock)
+}
+
+fn lock_with(path: &Path, lock: impl Fn(&File) -> io::Result<()>) -> io::Result<File> {
+    let file = open_input(path)?;
+    let Err(err) = lock(&file) else {
+        return Ok(file);
+    };
+    // NFS locks a file exclusively only through a handle that can write.
+    #[cfg(unix)]
+    if err.raw_os_error() == Some(libc::EBADF) {
+        let Ok(writable) = File::options().read(true).write(true).open(path) else {
+            // A read-only file cannot be locked there at all.
+            return Ok(file);
+        };
+        return match lock(&writable) {
+            Err(e) if e.raw_os_error() != Some(libc::EBADF) => Err(e),
+            _ => Ok(writable),
+        };
+    }
+    Err(err)
+}
+
 #[cfg(windows)]
-pub(crate) fn lock(file: &File) -> io::Result<()> {
+fn lock(file: &File) -> io::Result<()> {
     use std::os::windows::io::AsRawHandle;
     use windows_sys::Win32::{
         Foundation::{ERROR_INVALID_FUNCTION, ERROR_LOCK_VIOLATION, ERROR_NOT_SUPPORTED},
@@ -104,7 +129,7 @@ pub(crate) fn lock(file: &File) -> io::Result<()> {
 }
 
 #[cfg(unix)]
-pub(crate) fn lock(file: &File) -> io::Result<()> {
+fn lock(file: &File) -> io::Result<()> {
     use std::os::fd::AsRawFd;
     // SAFETY: the borrowed descriptor stays open for the call and owns the lock.
     if unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) } == 0 {
@@ -170,8 +195,7 @@ impl VaultLock {
             .as_ref()
             .map_or(path, SplitVolumeSet::first_part)
             .to_owned();
-        let handle = open_input(&first)?;
-        lock(&handle)?;
+        let handle = open_locked(&first)?;
         let initial = Stamp::read(&handle)?;
         initial.open(&first)?;
         let mut stamps = vec![initial];
@@ -274,5 +298,58 @@ impl VaultLock {
             write(out)
         })?;
         Ok(if split { vec![path] } else { vec![] })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_second_lock_of_the_same_file_is_refused() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("a.vault");
+        fs::write(&path, b"data").unwrap();
+        let held = open_locked(&path).unwrap();
+        let err = open_locked(&path).unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::WouldBlock);
+        drop(held);
+        open_locked(&path).unwrap();
+    }
+
+    /// NFS answers `EBADF` to an exclusive lock through a read-only handle.
+    #[cfg(unix)]
+    #[test]
+    fn a_file_system_that_needs_a_writable_handle_is_locked_through_one() {
+        use std::os::fd::AsRawFd;
+        use std::os::unix::fs::PermissionsExt;
+        let writable = |file: &File| {
+            // SAFETY: plain query on an open descriptor.
+            let flags = unsafe { libc::fcntl(file.as_raw_fd(), libc::F_GETFL) };
+            flags & libc::O_ACCMODE == libc::O_RDWR
+        };
+        let error = |code| Err(io::Error::from_raw_os_error(code));
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("a.vault");
+        fs::write(&path, b"data").unwrap();
+        let nfs = |file: &File| {
+            if writable(file) {
+                lock(file)
+            } else {
+                error(libc::EBADF)
+            }
+        };
+        let held = lock_with(&path, nfs).unwrap();
+        assert!(writable(&held));
+        let err = lock_with(&path, nfs).unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::WouldBlock);
+        drop(held);
+
+        // No way to lock is like a file system without locks. Other errors stay errors.
+        lock_with(&path, |_| error(libc::EBADF)).unwrap();
+        lock_with(&path, |_| error(libc::EIO)).unwrap_err();
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o400)).unwrap();
+        lock_with(&path, nfs).unwrap();
+        assert_eq!(fs::read(&path).unwrap(), b"data");
     }
 }

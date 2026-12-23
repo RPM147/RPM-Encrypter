@@ -1491,10 +1491,7 @@ impl SplitVolumeWriter {
         })?;
         // Holding the journal keeps recover_split_journal away from a running publication.
         // Windows shares delete access here, so the journal can be removed while it is held.
-        let journal_lock = match File::open(&jp).and_then(|f| {
-            crate::vault_lock::lock(&f)?;
-            Ok(f)
-        }) {
+        let journal_lock = match crate::vault_lock::open_locked(&jp) {
             Ok(file) => file,
             Err(err) => {
                 fs::remove_file(&jp)?;
@@ -1980,8 +1977,7 @@ pub fn recover_split_volume(journal_path: &Path) -> Result<SplitRecovery, Storag
     if !regular_or_missing(journal_path)? {
         return Ok(SplitRecovery::default());
     }
-    let mut file = File::open(journal_path)?;
-    crate::vault_lock::lock(&file)?;
+    let mut file = crate::vault_lock::open_locked(journal_path)?;
     // The writer may have finished and removed its journal while we waited to open it.
     if !regular_or_missing(journal_path)? {
         return Ok(SplitRecovery::default());

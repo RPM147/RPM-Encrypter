@@ -1821,7 +1821,15 @@ mod tests {
                 return; // Root can read everything.
             }
         }
-        let pack = || super::pack_sources(&[folder.clone()], std::io::sink(), false, None, |_| {});
+        let pack = || {
+            super::pack_sources(
+                std::slice::from_ref(&folder),
+                std::io::sink(),
+                false,
+                None,
+                |_| {},
+            )
+        };
         let err = pack().unwrap_err().to_string();
         assert!(err.contains("open.db"), "{err}");
 
@@ -1833,7 +1841,7 @@ mod tests {
             mode(0).unwrap();
             let errors = [
                 pack().unwrap_err(),
-                super::collect_manifest(&[folder.clone()], false, None).unwrap_err(),
+                super::collect_manifest(std::slice::from_ref(&folder), false, None).unwrap_err(),
             ];
             mode(0o700).unwrap();
             for err in errors {

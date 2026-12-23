@@ -269,19 +269,34 @@ pub(crate) fn rename_noreplace(src: &Path, dst: &Path) -> io::Result<()> {
 
 #[cfg(unix)]
 fn rename_noreplace_unix_fallback(src: &Path, dst: &Path) -> io::Result<()> {
+    rename_noreplace_with_link(src, dst, |src, dst| fs::hard_link(src, dst))
+}
+
+#[cfg(unix)]
+fn rename_noreplace_with_link(
+    src: &Path,
+    dst: &Path,
+    link: impl FnOnce(&Path, &Path) -> io::Result<()>,
+) -> io::Result<()> {
     let src_is_dir = fs::symlink_metadata(src)
         .map(|m| m.is_dir())
         .unwrap_or(false);
     if !src_is_dir {
-        match fs::hard_link(src, dst) {
+        match link(src, dst) {
             Ok(()) => {
                 let _ = fs::remove_file(src);
                 return Ok(());
             }
-            Err(e) if e.kind() == io::ErrorKind::AlreadyExists => return Err(e),
+            // Shared folders of virtual machines and some FUSE disks have no hard links either.
+            Err(e)
+                if matches!(
+                    e.raw_os_error(),
+                    Some(libc::EPERM | libc::ENOSYS | libc::EOPNOTSUPP)
+                ) => {}
             Err(e) => return Err(e),
         }
     }
+    // Neither way to rename without replacing exists here. Look first, then rename.
     if fs::symlink_metadata(dst).is_ok() {
         return Err(io::Error::new(
             io::ErrorKind::AlreadyExists,
@@ -774,6 +789,31 @@ mod tests {
         assert!(SourceDacl::read(&path).unwrap().is_none());
         atomic_write_private(&path, |_| Ok(())).unwrap();
         assert!(SourceDacl::read(&path).unwrap().is_some());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn rename_without_hard_links_still_never_replaces_a_file() {
+        for code in [libc::EPERM, libc::ENOSYS, libc::EOPNOTSUPP, libc::EIO] {
+            let dir = tempfile::tempdir().unwrap();
+            let [src, dst] = ["src", "dst"].map(|name| dir.path().join(name));
+            fs::write(&src, b"new").unwrap();
+            let no_link = |_: &Path, _: &Path| Err(io::Error::from_raw_os_error(code));
+            let result = rename_noreplace_with_link(&src, &dst, no_link);
+            if code == libc::EIO {
+                assert_eq!(result.unwrap_err().raw_os_error(), Some(code));
+                assert!(src.exists() && !dst.exists());
+                continue;
+            }
+            result.unwrap();
+            assert_eq!(fs::read(&dst).unwrap(), b"new");
+            assert!(!src.exists());
+            fs::write(&src, b"other").unwrap();
+            let err = rename_noreplace_with_link(&src, &dst, no_link).unwrap_err();
+            assert_eq!(err.kind(), io::ErrorKind::AlreadyExists);
+            assert_eq!(fs::read(&dst).unwrap(), b"new");
+            assert_eq!(fs::read(&src).unwrap(), b"other");
+        }
     }
 
     #[cfg(unix)]

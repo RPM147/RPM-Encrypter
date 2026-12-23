@@ -229,13 +229,13 @@ pub fn ui(
         }
 
         form.row(ui, s.lbl_output_folder, |ui| {
-            theme::form_text_edit(
+            theme::form_folder_edit(
                 ui,
                 "decrypt_creds",
                 &mut state.decrypt.output_dir,
+                s.hint_own_folder,
                 form.field_w,
                 form.row_h,
-                false,
             );
             if theme::form_action_button(ui, "decrypt_creds", s.btn_browse, form.row_h).clicked() {
                 if let Some(dir) = rfd::FileDialog::new().pick_folder() {

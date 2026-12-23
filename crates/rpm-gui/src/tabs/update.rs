@@ -421,6 +421,7 @@ pub(crate) fn prepare(state: &mut AppState) -> Result<Option<UpdateRetryRequest>
             entropy: request.recovery.clone(),
             confirmed: false,
             queue_after_confirm: false,
+            planned_output: None,
             share_threshold: 2,
             share_total: 3,
             share_status: None,

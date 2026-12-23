@@ -1,9 +1,10 @@
 //! Background worker thread launchers bridging `rpm-core`/`rpm-storage` to `egui`.
 
+use std::collections::HashSet;
 use std::fs::File;
 use std::panic::{catch_unwind, AssertUnwindSafe};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{mpsc, Arc, Mutex};
 use std::thread;
 use std::time::{Duration, Instant};
@@ -20,9 +21,10 @@ use rpm_storage::{
     check_wipe_targets, decrypt_vault_v5_with_options, discover_split_parts,
     encrypt_hidden_sources_v5_with_filter, encrypt_sources_v5_with_filter,
     extract_entry_to_memory_v5_with_options, join_vault_parts_with_overwrite, low_space_for_copy,
-    open_vault_reader, rekey_vault_v5_with_policy, repair_vault_v5_with_threads, split_vault_file,
-    unique_path, unique_split_base, verify_encrypted_vault_for_wipe, EncryptRunOptions, LowSpace,
-    PackedWipePlan, PathFilterConfig, SecureWiper, StorageError, WipePreservedReason, WipeReport,
+    open_vault_reader, path_dedup_key, rekey_vault_v5_with_policy, repair_vault_v5_with_threads,
+    split_vault_file, unique_path, unique_split_base, verify_encrypted_vault_for_wipe,
+    EncryptRunOptions, LowSpace, PackedWipePlan, PathDedupKey, PathFilterConfig, SecureWiper,
+    StorageError, WipePreservedReason, WipeReport,
 };
 use zeroize::Zeroizing;
 
@@ -667,10 +669,12 @@ fn resolve_output_dir(sources: &[PathBuf], output_dir: Option<PathBuf>) -> PathB
     })
 }
 
-fn resolve_output_vault_path(
+/// The first free name for the new vault. `taken` names are promised to other jobs.
+pub(crate) fn plan_output_vault(
     sources: &[PathBuf],
     output_dir: Option<PathBuf>,
     split_mode: bool,
+    taken: &HashSet<PathDedupKey>,
 ) -> PathBuf {
     let base_dir = resolve_output_dir(sources, output_dir);
     let base_name = if sources.len() == 1 {
@@ -681,12 +685,75 @@ fn resolve_output_vault_path(
     } else {
         "Archive".into()
     };
-    let candidate = base_dir.join(format!("{base_name}.vault"));
-    if split_mode {
-        unique_split_base(&candidate)
-    } else {
-        unique_path(&candidate)
+    let free = |path: &Path| is_output_free(path, split_mode, taken);
+    let first = base_dir.join(format!("{base_name}.vault"));
+    if free(&first) {
+        return first;
     }
+    (1usize..)
+        .map(|n| base_dir.join(format!("{base_name}_{n}.vault")))
+        .find(|path| free(path))
+        .unwrap_or(first)
+}
+
+pub(crate) fn is_output_free(path: &Path, split_mode: bool, taken: &HashSet<PathDedupKey>) -> bool {
+    let on_disk = if split_mode {
+        unique_split_base(path) != path
+    } else {
+        unique_path(path) != path
+    };
+    !on_disk && !taken.contains(&path_dedup_key(path))
+}
+
+/// Use the promised path if it is still free. Also returns a note for the status if not.
+fn choose_output(
+    sources: &[PathBuf],
+    output_dir: Option<PathBuf>,
+    planned: Option<PathBuf>,
+    split_mode: bool,
+    lang: AppLanguage,
+) -> (PathBuf, Option<String>) {
+    let taken = HashSet::new();
+    let planned = match planned {
+        Some(path) if is_output_free(&path, split_mode, &taken) => return (path, None),
+        other => other,
+    };
+    let path = plan_output_vault(sources, output_dir, split_mode, &taken);
+    let Some(planned) = planned else {
+        return (path, None);
+    };
+    let name = |path: &Path| {
+        let name = path.file_name().unwrap_or_default().to_string_lossy();
+        name.into_owned()
+    };
+    let (old, new) = (name(&planned), name(&path));
+    let note = match lang {
+        AppLanguage::Tr => format!(
+            "Bu ad o arada kullanıldı. Kurtarma kartınızda {old} yazıyorsa {new} olarak düzeltin"
+        ),
+        AppLanguage::En => format!(
+            "The name was taken meanwhile. If your recovery card says {old}, correct it to {new}"
+        ),
+    };
+    (path, Some(note))
+}
+
+/// Tells in the status what a plain success message would hide.
+fn append_encrypt_notes(
+    status: &mut String,
+    skipped: &AtomicUsize,
+    renamed: Option<String>,
+    lang: AppLanguage,
+) -> bool {
+    let skipped = skipped.load(Ordering::Relaxed);
+    if skipped > 0 {
+        let label = crate::i18n::strings(lang).upd_skipped;
+        status.push_str(&format!(". {label}: {skipped}"));
+    }
+    if let Some(note) = &renamed {
+        status.push_str(&format!(". {note}"));
+    }
+    skipped > 0 || renamed.is_some()
 }
 
 fn format_safety_error(err: StorageError, overlap: bool, lang: AppLanguage) -> String {
@@ -992,6 +1059,7 @@ pub fn spawn_encrypt_with_split_and_threads(
         recovery_entropy,
         keyfile,
         output_dir,
+        None,
         compress,
         container_size_bytes,
         split_part_bytes,
@@ -1017,6 +1085,7 @@ pub(crate) fn spawn_encrypt_scoped(
     recovery_entropy: SecretKey,
     keyfile: Option<PathBuf>,
     output_dir: Option<PathBuf>,
+    planned: Option<PathBuf>,
     compress: bool,
     container_size_bytes: Option<u64>,
     split_part_bytes: Option<u64>,
@@ -1040,6 +1109,7 @@ pub(crate) fn spawn_encrypt_scoped(
         keyfile,
         None,
         output_dir,
+        planned,
         compress,
         container_size_bytes,
         split_part_bytes,
@@ -1066,6 +1136,7 @@ pub(crate) fn spawn_encrypt_scoped_with_keyfile_hash(
     keyfile: Option<PathBuf>,
     prehashed_keyfile: Option<SecretKey>,
     output_dir: Option<PathBuf>,
+    planned: Option<PathBuf>,
     compress: bool,
     container_size_bytes: Option<u64>,
     split_part_bytes: Option<u64>,
@@ -1162,7 +1233,8 @@ pub(crate) fn spawn_encrypt_scoped_with_keyfile_hash(
             );
             return;
         }
-        let out_vault = resolve_output_vault_path(&sources, output_dir, split_part_bytes.is_some());
+        let split = split_part_bytes.is_some();
+        let (out_vault, renamed) = choose_output(&sources, output_dir, planned, split, lang);
         let start_log = match (lang, split_part_bytes.is_some()) {
             (AppLanguage::Tr, true) => {
                 format!("Parçalı şifreleniyor -> {}.001...", out_vault.display())
@@ -1179,7 +1251,10 @@ pub(crate) fn spawn_encrypt_scoped_with_keyfile_hash(
 
         let tx_skip = tx.clone();
         let ctx_skip = ctx.clone();
+        let skipped = Arc::new(AtomicUsize::new(0));
+        let count_skip = Arc::clone(&skipped);
         let on_skip = move |msg: &str| {
+            count_skip.fetch_add(1, Ordering::Relaxed);
             let line = match lang {
                 AppLanguage::Tr => format!("Atlandı: {msg}"),
                 AppLanguage::En => format!("Skipped: {msg}"),
@@ -1238,9 +1313,9 @@ pub(crate) fn spawn_encrypt_scoped_with_keyfile_hash(
                         }
                     }
                 };
-                let mut warning = false;
+                let mut keep_sources = false;
                 if let Some(material) = verify_material {
-                    warning = finish_secure_wipe(
+                    keep_sources = finish_secure_wipe(
                         &mut status,
                         &wipe_plan,
                         wipe_passes,
@@ -1262,6 +1337,7 @@ pub(crate) fn spawn_encrypt_scoped_with_keyfile_hash(
                         keys_match,
                     );
                 }
+                let notes = append_encrypt_notes(&mut status, &skipped, renamed, lang);
                 send_scoped(
                     &tx,
                     &ctx,
@@ -1269,7 +1345,8 @@ pub(crate) fn spawn_encrypt_scoped_with_keyfile_hash(
                     WorkerUpdate::EncryptDone {
                         status,
                         output_path: primary_out,
-                        warning,
+                        warning: keep_sources || notes,
+                        keep_sources,
                     },
                 );
             }
@@ -1421,6 +1498,7 @@ pub fn spawn_encrypt_hidden_with_split_and_threads(
         decoy_keyfile,
         hidden_keyfile,
         output_dir,
+        None,
         decoy_compressed,
         hidden_compressed,
         container_size_bytes,
@@ -1450,6 +1528,7 @@ pub(crate) fn spawn_encrypt_hidden_scoped(
     decoy_keyfile: Option<PathBuf>,
     hidden_keyfile: Option<PathBuf>,
     output_dir: Option<PathBuf>,
+    planned: Option<PathBuf>,
     decoy_compressed: bool,
     hidden_compressed: bool,
     container_size_bytes: u64,
@@ -1478,6 +1557,7 @@ pub(crate) fn spawn_encrypt_hidden_scoped(
         hidden_keyfile,
         None,
         output_dir,
+        planned,
         decoy_compressed,
         hidden_compressed,
         container_size_bytes,
@@ -1509,6 +1589,7 @@ pub(crate) fn spawn_encrypt_hidden_scoped_with_keyfile_hashes(
     hidden_keyfile: Option<PathBuf>,
     prehashed_hidden_keyfile: Option<SecretKey>,
     output_dir: Option<PathBuf>,
+    planned: Option<PathBuf>,
     decoy_compressed: bool,
     hidden_compressed: bool,
     container_size_bytes: u64,
@@ -1642,8 +1723,8 @@ pub(crate) fn spawn_encrypt_hidden_scoped_with_keyfile_hashes(
             );
             return;
         }
-        let out_vault =
-            resolve_output_vault_path(&decoy_sources, output_dir, split_part_bytes.is_some());
+        let split = split_part_bytes.is_some();
+        let (out_vault, renamed) = choose_output(&decoy_sources, output_dir, planned, split, lang);
         let start_log = match (lang, split_part_bytes.is_some()) {
             (AppLanguage::Tr, true) => format!(
                 "Parçalı gizli kasa konteyneri yazılıyor -> {}.001...",
@@ -1665,7 +1746,10 @@ pub(crate) fn spawn_encrypt_hidden_scoped_with_keyfile_hashes(
         let progress = make_progress_cb(tx.clone(), ctx.clone(), scope, None);
         let tx_skip = tx.clone();
         let ctx_skip = ctx.clone();
+        let skipped = Arc::new(AtomicUsize::new(0));
+        let count_skip = Arc::clone(&skipped);
         let on_skip = move |msg: &str| {
+            count_skip.fetch_add(1, Ordering::Relaxed);
             let line = match lang {
                 AppLanguage::Tr => format!("Atlandı: {msg}"),
                 AppLanguage::En => format!("Skipped: {msg}"),
@@ -1733,9 +1817,9 @@ pub(crate) fn spawn_encrypt_hidden_scoped_with_keyfile_hashes(
                         ),
                     }
                 };
-                let mut warning = false;
+                let mut keep_sources = false;
                 if let Some(material) = verify_material {
-                    warning = finish_secure_wipe(
+                    keep_sources = finish_secure_wipe(
                         &mut status,
                         &wipe_plan,
                         wipe_passes,
@@ -1757,6 +1841,7 @@ pub(crate) fn spawn_encrypt_hidden_scoped_with_keyfile_hashes(
                         keys_match,
                     );
                 }
+                let notes = append_encrypt_notes(&mut status, &skipped, renamed, lang);
                 send_scoped(
                     &tx,
                     &ctx,
@@ -1764,7 +1849,8 @@ pub(crate) fn spawn_encrypt_hidden_scoped_with_keyfile_hashes(
                     WorkerUpdate::EncryptDone {
                         status,
                         output_path: primary_out,
-                        warning,
+                        warning: keep_sources || notes,
+                        keep_sources,
                     },
                 );
             }
@@ -2384,13 +2470,16 @@ pub struct VaultDiffTarget {
 
 pub enum DiffTargetB {
     Vault(VaultDiffTarget),
-    LocalFolder(PathBuf),
+    LocalFolder {
+        path: PathBuf,
+        respect_rpmignore: bool,
+    },
 }
 impl DiffTargetB {
     pub(crate) fn path(&self) -> &Path {
         match self {
             Self::Vault(v) => &v.path,
-            Self::LocalFolder(p) => p,
+            Self::LocalFolder { path, .. } => path,
         }
     }
 }
@@ -2599,7 +2688,7 @@ pub(crate) fn spawn_vault_diff_scoped_with_options(
         let mut skipped = 0usize;
         let manifests = (|| {
             // The folder may have changed while waiting for KDF consent.
-            if let DiffTargetB::LocalFolder(path) = &target_b {
+            if let DiffTargetB::LocalFolder { path, .. } = &target_b {
                 if !rpm_storage::is_real_directory(path) {
                     return Err(DiffUnlockError::Message(
                         crate::i18n::strings(lang).audit_invalid.into(),
@@ -2628,9 +2717,17 @@ pub(crate) fn spawn_vault_diff_scoped_with_options(
                     .metadata;
                     Ok((a, b))
                 }
-                DiffTargetB::LocalFolder(path) => {
-                    let folder = rpm_storage::collect_directory_contents_manifest(
+                DiffTargetB::LocalFolder {
+                    path,
+                    respect_rpmignore,
+                } => {
+                    let filter = PathFilterConfig {
+                        respect_rpmignore: *respect_rpmignore,
+                        ..PathFilterConfig::none()
+                    };
+                    let folder = rpm_storage::collect_directory_contents_manifest_with_filter(
                         path,
+                        &filter,
                         Some(&cancel),
                         &mut |_| skipped += 1,
                     )
@@ -3047,6 +3144,15 @@ pub(crate) fn spawn_rekey_scoped(
     );
 }
 
+/// The vault's own KDF values if `new_kdf` would weaken them. The unlock proves them later.
+fn stronger_vault_kdf(vault: &Path, new_kdf: &KdfParams) -> Option<KdfParams> {
+    let mut reader = open_vault_reader(vault).ok()?;
+    let (header, ..) = rpm_core::header::read_header_and_meta(&mut reader).ok()?;
+    let old = header.kdf_params().for_rekey();
+    let weaker = new_kdf.memory_kib < old.memory_kib || new_kdf.iterations < old.iterations;
+    weaker.then_some(old)
+}
+
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn spawn_rekey_scoped_with_options(
     ctx: egui::Context,
@@ -3132,18 +3238,32 @@ pub(crate) fn spawn_rekey_scoped_with_options(
         if let Some(low) = low_space_for_copy(&primary_vault, None, true) {
             low_space_notice(lang, &tx, &ctx, scope)(low);
         }
+        let kept = stronger_vault_kdf(&primary_vault, &new_kdf);
         match rekey_vault_v5_with_policy(
             &primary_vault,
             old_password.as_bytes(),
             new_password.as_bytes(),
             old_kf.as_ref(),
             new_kf.as_ref(),
-            Some(new_kdf),
+            Some(kept.unwrap_or(new_kdf)),
             rpm_core::header::KdfPolicy::Interactive(&approvals[0]),
             Some(&cancel),
         ) {
             Ok(()) => {
                 log_split_backups(&primary_vault, lang, &tx, &ctx, scope);
+                if let Some(kdf) = kept {
+                    let mib = kdf.memory_kib / 1024;
+                    let rounds = kdf.iterations;
+                    let line = match lang {
+                        AppLanguage::Tr => format!(
+                            "Kasanın Argon2 değeri Ayarlar'dakinden güçlü olduğu için korundu: {mib} MiB, {rounds} tekrar"
+                        ),
+                        AppLanguage::En => format!(
+                            "Kept the vault's Argon2 values because Settings are weaker: {mib} MiB, {rounds} iterations"
+                        ),
+                    };
+                    send_scoped(&tx, &ctx, scope, WorkerUpdate::Log(line));
+                }
                 let status = match lang {
                     AppLanguage::Tr => {
                         format!("Anahtar güncelleme tamamlandı: {}", primary_vault.display())
@@ -3865,6 +3985,7 @@ pub(crate) fn spawn_queued_job_scoped(
             keyfile,
             keyfile_hash,
             output_dir,
+            planned_output,
             compress,
             container_size_bytes,
             split_part_bytes,
@@ -3886,6 +4007,7 @@ pub(crate) fn spawn_queued_job_scoped(
                 keyfile,
                 keyfile_hash,
                 output_dir,
+                planned_output,
                 compress,
                 container_size_bytes,
                 split_part_bytes,
@@ -3911,6 +4033,7 @@ pub(crate) fn spawn_queued_job_scoped(
             hidden_keyfile,
             hidden_keyfile_hash,
             output_dir,
+            planned_output,
             decoy_compressed,
             hidden_compressed,
             container_size_bytes,
@@ -3937,6 +4060,7 @@ pub(crate) fn spawn_queued_job_scoped(
                 hidden_keyfile,
                 hidden_keyfile_hash,
                 output_dir,
+                planned_output,
                 decoy_compressed,
                 hidden_compressed,
                 container_size_bytes,
@@ -4589,6 +4713,176 @@ mod key_policy_tests {
         ));
     }
     #[test]
+    fn a_promised_name_is_used_unless_something_took_it() {
+        let dir = tempfile::tempdir().unwrap();
+        let folder = Some(dir.path().to_owned());
+        let sources = [dir.path().join("Docs")];
+        let first = dir.path().join("Docs.vault");
+        let second = dir.path().join("Docs_1.vault");
+        for split in [false, true] {
+            let plan = |taken: &[&Path]| {
+                let taken = taken.iter().map(|p| path_dedup_key(p)).collect();
+                plan_output_vault(&sources, folder.clone(), split, &taken)
+            };
+            assert_eq!(plan(&[]), first);
+            assert_eq!(plan(&[&first]), second);
+            assert_eq!(plan(&[&second]), first);
+            let choose = |planned: Option<&PathBuf>| {
+                let planned = planned.cloned();
+                choose_output(&sources, folder.clone(), planned, split, AppLanguage::En)
+            };
+            assert_eq!(choose(None), (first.clone(), None));
+            // An earlier job failed. The card still names the second path.
+            assert_eq!(choose(Some(&second)), (second.clone(), None));
+
+            let on_disk = dir
+                .path()
+                .join(["Docs.vault", "Docs.vault.001"][usize::from(split)]);
+            fs::write(&on_disk, b"other").unwrap();
+            assert_eq!(plan(&[]), second);
+            let (path, note) = choose(Some(&first));
+            assert_eq!(path, second);
+            let note = note.unwrap();
+            assert!(note.contains("Docs.vault") && note.contains("Docs_1.vault"));
+            fs::remove_file(on_disk).unwrap();
+        }
+    }
+
+    #[test]
+    fn a_link_that_is_left_out_is_part_of_the_result() {
+        let dir = tempfile::tempdir().unwrap();
+        let docs = dir.path().join("Docs");
+        let real = dir.path().join("Real");
+        fs::create_dir(&docs).unwrap();
+        fs::create_dir(&real).unwrap();
+        fs::write(docs.join("a.txt"), b"a").unwrap();
+        #[cfg(unix)]
+        std::os::unix::fs::symlink(&real, docs.join("link")).unwrap();
+        #[cfg(windows)]
+        assert!(std::process::Command::new("cmd")
+            .args(["/c", "mklink", "/J"])
+            .args([&docs.join("link"), &real])
+            .output()
+            .unwrap()
+            .status
+            .success());
+        let run = |wipe| {
+            let (tx, rx) = mpsc::channel();
+            spawn_encrypt_scoped(
+                Default::default(),
+                Default::default(),
+                tx,
+                Arc::default(),
+                None,
+                vec![docs.clone()],
+                Zeroizing::new("pw".into()),
+                rpm_core::generate_recovery_entropy(),
+                None,
+                None,
+                Some(dir.path().join("promised.vault")),
+                false,
+                None,
+                None,
+                false,
+                false,
+                wipe,
+                1,
+                KdfParams::fast_test(),
+                1,
+                AppLanguage::En,
+            );
+            loop {
+                match rx.recv_timeout(Duration::from_secs(60)).unwrap() {
+                    WorkerUpdate::EncryptDone {
+                        status,
+                        output_path,
+                        warning,
+                        keep_sources,
+                    } => return (status, output_path, warning, keep_sources),
+                    WorkerUpdate::Error(e) => panic!("{e}"),
+                    _ => {}
+                }
+            }
+        };
+        let (status, output, warning, keep) = run(false);
+        assert!(
+            status.contains(&format!("{}: 1", crate::i18n::EN.upd_skipped)),
+            "{status}"
+        );
+        assert_eq!(output, dir.path().join("promised.vault"));
+        assert!(warning && !keep);
+        fs::remove_dir(docs.join("link"))
+            .or_else(|_| fs::remove_file(docs.join("link")))
+            .unwrap();
+        let (status, output, warning, _) = run(false);
+        assert!(!status.contains(crate::i18n::EN.upd_skipped));
+        // The promised name is taken by the first vault now.
+        assert_eq!(output, dir.path().join("Docs.vault"));
+        assert!(warning && status.contains("promised.vault"), "{status}");
+    }
+
+    #[test]
+    fn rekey_never_lowers_the_key_cost_of_a_vault() {
+        let dir = tempfile::tempdir().unwrap();
+        let kdf = |memory_kib, iterations| KdfParams {
+            memory_kib,
+            iterations,
+            parallelism: 1,
+        };
+        for (old, settings, expected) in [
+            (kdf(65536, 3), kdf(19456, 2), kdf(65536, 3)),
+            (kdf(19456, 5), kdf(65536, 2), kdf(19456, 5)),
+            (kdf(19456, 2), kdf(65536, 3), kdf(65536, 3)),
+            (kdf(8192, 1), kdf(19456, 2), kdf(19456, 2)),
+        ] {
+            let vault = dir.path().join("a.vault");
+            let _ = fs::remove_file(&vault);
+            let source = dir.path().join("a.txt");
+            fs::write(&source, b"data").unwrap();
+            rpm_storage::encrypt_sources_v5(
+                &[source],
+                &vault,
+                b"old",
+                &EncryptOptions {
+                    kdf: old,
+                    ..Default::default()
+                },
+                Arc::new(|_, _| {}),
+                Arc::default(),
+                |_| {},
+            )
+            .unwrap();
+            let (tx, rx) = mpsc::channel();
+            spawn_rekey(
+                Default::default(),
+                tx,
+                Arc::default(),
+                vault.clone(),
+                Zeroizing::new("old".into()),
+                Zeroizing::new("new".into()),
+                None,
+                None,
+                settings,
+                AppLanguage::En,
+            );
+            let mut logs = Vec::new();
+            loop {
+                match rx.recv_timeout(Duration::from_secs(60)).unwrap() {
+                    WorkerUpdate::RekeyDone { .. } => break,
+                    WorkerUpdate::Error(e) => panic!("{e}"),
+                    WorkerUpdate::Log(line) => logs.push(line),
+                    _ => {}
+                }
+            }
+            let mut file = File::open(&vault).unwrap();
+            let (header, ..) = rpm_core::header::read_header_and_meta(&mut file).unwrap();
+            assert_eq!(header.kdf_params(), expected);
+            let kept = logs.iter().any(|line| line.contains("Settings are weaker"));
+            assert_eq!(kept, expected != settings, "{logs:?}");
+        }
+    }
+
+    #[test]
     fn queued_wipe_refuses_stale_keyfile_before_publication() {
         let tmp = tempfile::tempdir().unwrap();
         let root = tmp.path();
@@ -4611,6 +4905,7 @@ mod key_policy_tests {
             Some(key),
             cached,
             Some(root.to_owned()),
+            None,
             true,
             None,
             None,

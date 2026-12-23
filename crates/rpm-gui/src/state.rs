@@ -2,7 +2,7 @@
 
 use std::collections::{HashSet, VecDeque};
 use std::ops::RangeInclusive;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{mpsc, Arc};
 use std::time::{Duration, Instant};
@@ -440,8 +440,10 @@ pub enum WorkerUpdate {
     EncryptDone {
         status: String,
         output_path: PathBuf,
-        /// The vault exists, but a requested secure wipe did not finish cleanly.
+        /// The vault exists, but the user should read the status.
         warning: bool,
+        /// The wipe did not finish, so the sources that are left stay in the list.
+        keep_sources: bool,
     },
     DecryptDone {
         status: String,
@@ -723,6 +725,16 @@ pub struct RecoveryPrompt {
     pub entropy: SecretKey,
     pub confirmed: bool,
     pub queue_after_confirm: bool,
+    /// The vault path that the recovery cards name. Only for a new vault.
+    pub planned_output: Option<PathBuf>,
+}
+
+/// What the running encryption started with. The lists on screen can change meanwhile.
+#[derive(Default)]
+pub struct LaunchedEncrypt {
+    pub sources: Vec<PathBuf>,
+    pub hidden_sources: Vec<PathBuf>,
+    pub output: PathBuf,
 }
 
 impl Drop for RecoveryPrompt {
@@ -902,6 +914,7 @@ pub struct EncryptFields {
     pub save_next_to_source: bool,
     pub output_dir: String,
     pub recovery_prompt: Option<RecoveryPrompt>,
+    pub launched: Option<LaunchedEncrypt>,
     pub container_preset: ContainerSizePreset,
     pub container_custom_mb: String,
     pub split_preset: SplitSizePreset,
@@ -1171,11 +1184,6 @@ impl InspectFields {
     }
     pub fn set_manifest(&mut self, vault: PathBuf, entries: Vec<FileManifestEntry>) {
         self.reset_manifest();
-        if self.extract_output_dir.trim().is_empty() {
-            if let Some(parent) = vault.parent().filter(|p| !p.as_os_str().is_empty()) {
-                self.extract_output_dir = parent.display().to_string();
-            }
-        }
         self.tree_default_open = entries.len() <= 200;
         self.explorer = crate::explorer::ExplorerCache::new(&entries, self.tree_default_open);
         self.manifest = entries;
@@ -1352,6 +1360,7 @@ pub struct DiffFields {
     pub last_diff: Option<DiffExportData>,
     pub target_b_kind: DiffTargetKind,
     pub folder_b: String,
+    pub respect_rpmignore: bool,
     pub ignore_mtime: bool,
     pub vault_a_path: String,
     pub keyfile_a: Option<PathBuf>,
@@ -1708,6 +1717,7 @@ impl AppState {
                 save_next_to_source: true,
                 output_dir: String::new(),
                 recovery_prompt: None,
+                launched: None,
                 container_preset: ContainerSizePreset::Auto,
                 container_custom_mb: "100".into(),
                 split_preset: SplitSizePreset::None,
@@ -1745,6 +1755,7 @@ impl AppState {
             update: UpdateFields::default(),
             audit: AuditFields::default(),
             diff: DiffFields {
+                respect_rpmignore: true,
                 last_diff: None,
                 target_b_kind: DiffTargetKind::Vault,
                 folder_b: String::new(),
@@ -1812,6 +1823,28 @@ impl AppState {
         id
     }
 
+    /// Where a new vault of the current sources will be written: `promised` while it is free.
+    /// Names that running or waiting jobs will use are not free either.
+    pub(crate) fn plan_encrypt_output(&self, promised: Option<&Path>) -> PathBuf {
+        let e = &self.encrypt;
+        let folder = (!e.save_next_to_source).then(|| PathBuf::from(e.output_dir.trim()));
+        let split = !matches!(e.split_preset, SplitSizePreset::None);
+        let running = e.launched.as_ref().filter(|_| self.busy);
+        let taken: HashSet<_> = self
+            .job_queue
+            .iter()
+            .map(|job| &job.kind)
+            .chain(&self.active_queue_job_kind)
+            .filter_map(QueuedJobKind::planned_output)
+            .chain(running.map(|job| job.output.as_path()))
+            .map(path_dedup_key)
+            .collect();
+        match promised.filter(|path| crate::worker::is_output_free(path, split, &taken)) {
+            Some(path) => path.to_path_buf(),
+            None => crate::worker::plan_output_vault(&e.sources, folder, split, &taken),
+        }
+    }
+
     pub(crate) fn begin_job(
         &mut self,
         legacy_cancel: &Arc<AtomicBool>,
@@ -1820,6 +1853,7 @@ impl AppState {
             prev.store(true, Ordering::Relaxed);
         }
         legacy_cancel.store(false, Ordering::Relaxed);
+        self.encrypt.launched = None;
         let job_id = self.alloc_job_id();
         let job_cancel = Arc::new(AtomicBool::new(false));
         self.job_tokens.retain(|token| token.strong_count() > 0);
@@ -2141,6 +2175,7 @@ impl AppState {
         self.transfer = None;
         self.encrypt.cancel_preflight_scan();
         self.encrypt.preflight_scanned_key = Default::default();
+        self.encrypt.launched = None;
         self.decrypt.only_filter_text.zeroize();
         self.encrypt.preflight_outer = SourceSizeSummary::default();
         self.encrypt.preflight_hidden = SourceSizeSummary::default();
@@ -2624,11 +2659,6 @@ impl AppState {
                         added += 1;
                     }
                 }
-                if self.decrypt.output_dir.trim().is_empty() {
-                    if let Some(parent) = self.decrypt.vaults.first().and_then(|v| v.parent()) {
-                        self.decrypt.output_dir = parent.display().to_string();
-                    }
-                }
                 if let Some(err_msg) = first_split_err {
                     let msg = if added > 0 {
                         match lang {
@@ -2937,4 +2967,19 @@ fn an_unreadable_settings_file_is_never_replaced() {
     let mut again = AppState::from_config_path(path.clone());
     assert_eq!(again.config.encrypt_profiles.len(), 1);
     again.save_preferences().unwrap();
+}
+
+#[test]
+fn an_empty_output_folder_stays_empty_for_every_vault() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut st = AppState::from_config(AppConfig::default(), None);
+    for name in ["one", "two"] {
+        let folder = dir.path().join(name);
+        std::fs::create_dir(&folder).unwrap();
+        let vault = folder.join("a.vault");
+        std::fs::write(&vault, b"x").unwrap();
+        st.add_dropped_paths(vec![vault], Some(Tab::Decrypt));
+    }
+    assert_eq!(st.decrypt.vaults.len(), 2);
+    assert!(st.decrypt.output_dir.is_empty());
 }

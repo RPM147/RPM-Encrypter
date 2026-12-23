@@ -473,6 +473,8 @@ pub struct Strings {
     pub err_weak_pw_confirm: &'static str,
     pub warn_corrupt_config_backed_up: &'static str,
     pub warn_config_unreadable: &'static str,
+    pub warn_vault_renamed: &'static str,
+    pub hint_own_folder: &'static str,
 }
 
 pub const TR: Strings = Strings {
@@ -769,7 +771,7 @@ pub const TR: Strings = Strings {
     argon_512: "512 MiB (Çok Yüksek)",
     err_invalid_kdf: "Geçersiz Argon2id parametreleri",
     err_save_prefs: "Ayarlar kaydedilemedi",
-    set_argon_scope_note: "Not: Bu ayarlar yalnızca yeni standart/dolgulu/RS kasalarını ve Anahtar Değiştir'i etkiler; mevcut kasaları değiştirmez. Stealth kasalar her zaman sabit 64 MiB / 3 / 4 profilini kullanır.",
+    set_argon_scope_note: "Not: Bu ayarlar yalnızca yeni standart/dolgulu/RS kasalarını ve Anahtar Değiştir'i etkiler; mevcut kasaları değiştirmez. Anahtar Değiştir, kasanın daha güçlü değerini düşürmez. Stealth kasalar her zaman sabit 64 MiB / 3 / 4 profilini kullanır.",
     chk_default_compress: "Varsayılan olarak gzip sıkıştırmayı açık başlat",
     lbl_pipeline_threads: "AEAD / Reed-Solomon İş Parçacığı:",
     pipeline_threads_auto: "Otomatik",
@@ -924,6 +926,8 @@ pub const TR: Strings = Strings {
     err_weak_pw_confirm: "Zayıf parola tespit edildi (zxcvbn < 2); devam etmek için daha güçlü bir parola girin veya 'Zayıf parolayla devam et' kutusunu işaretleyin",
     warn_corrupt_config_backed_up: "Uyarı: Bozuk config.json dosyası yedeklendi ve varsayılan ayarlar yüklendi",
     warn_config_unreadable: "Ayar dosyası okunamadı. Kayıtlı profilleriniz silinmesin diye bu oturumda ayar kaydedilmez. Dosyayı kullanan programı kapatıp uygulamayı yeniden başlatın.",
+    warn_vault_renamed: "Kasanın adı değişti. Kurtarma kartı kaydettiyseniz yeniden kaydedin, sonra onaylayın:",
+    hint_own_folder: "Boşsa: kasanın kendi klasörü",
 };
 
 pub const EN: Strings = Strings {
@@ -1220,7 +1224,7 @@ pub const EN: Strings = Strings {
     argon_512: "512 MiB (Very High)",
     err_invalid_kdf: "Invalid Argon2id parameters",
     err_save_prefs: "Failed to save settings",
-    set_argon_scope_note: "Note: Applies only to newly created standard/padded/RS vaults and Re-Key; existing vaults are unchanged. Stealth vaults always use fixed 64 MiB / 3 / 4.",
+    set_argon_scope_note: "Note: Applies only to newly created standard/padded/RS vaults and Re-Key; existing vaults are unchanged. Re-Key never lowers a vault's stronger values. Stealth vaults always use fixed 64 MiB / 3 / 4.",
     chk_default_compress: "Enable gzip compression by default",
     lbl_pipeline_threads: "AEAD / Reed-Solomon Threads:",
     pipeline_threads_auto: "Auto",
@@ -1375,6 +1379,8 @@ pub const EN: Strings = Strings {
     err_weak_pw_confirm: "Weak password detected (zxcvbn < 2); enter a stronger password or check 'Proceed with weak password' to continue",
     warn_corrupt_config_backed_up: "Warning: Corrupt config.json was backed up and defaults were loaded",
     warn_config_unreadable: "The settings file could not be read. Nothing is saved in this session, so that your profiles are not lost. Close the program that uses the file and restart the app.",
+    warn_vault_renamed: "The vault gets another name now. If you saved a recovery card, save it again, then confirm:",
+    hint_own_folder: "If empty: the vault's own folder",
 };
 
 pub fn strings(lang: AppLanguage) -> &'static Strings {

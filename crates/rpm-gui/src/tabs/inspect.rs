@@ -981,13 +981,13 @@ pub fn ui(
                 theme::FORM_MAX_FIELD_WIDTH,
             );
             extract_form.row(ui, s.lbl_output_folder, |ui| {
-                theme::form_text_edit(
+                theme::form_folder_edit(
                     ui,
                     "inspect_extract",
                     &mut state.inspect.extract_output_dir,
+                    s.hint_own_folder,
                     extract_form.field_w,
                     extract_form.row_h,
-                    false,
                 );
                 if theme::form_action_button(
                     ui,
@@ -1115,6 +1115,9 @@ pub fn ui(
                 state.diff.set_target_b_kind(kind);
             }
             ui.checkbox(&mut state.diff.ignore_mtime, s.ignore_mtime);
+            if kind == DiffTargetKind::LocalFolder {
+                ui.checkbox(&mut state.diff.respect_rpmignore, s.enc_respect_ignore);
+            }
         });
         let folder = state.diff.target_b_kind == DiffTargetKind::LocalFolder;
         let diff_w = ui.available_width().floor();
@@ -1275,7 +1278,10 @@ pub fn ui(
                             .flatten(),
                     };
                     let target_b = if folder {
-                        worker::DiffTargetB::LocalFolder(path_b)
+                        worker::DiffTargetB::LocalFolder {
+                            path: path_b,
+                            respect_rpmignore: state.diff.respect_rpmignore,
+                        }
                     } else {
                         worker::DiffTargetB::Vault(VaultDiffTarget {
                             path: path_b,

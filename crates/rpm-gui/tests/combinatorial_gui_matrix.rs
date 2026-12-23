@@ -167,6 +167,7 @@ fn gui_settings_theme_lang_scale_and_all_tabs_headless_render_matrix() {
                 entropy: SecretKey::new([7u8; 32]),
                 confirmed: true,
                 queue_after_confirm: false,
+                planned_output: None,
             });
             st.show_shell_install_modal = true;
 
@@ -418,6 +419,7 @@ fn gui_drag_drop_shortcuts_launch_and_manifest_filter_matrix() {
         entropy: SecretKey::new([1u8; 32]),
         confirmed: false,
         queue_after_confirm: false,
+        planned_output: None,
     });
     assert!(st.dismiss_modals());
     assert!(!st.show_shell_install_modal);
@@ -1055,7 +1057,10 @@ fn folder_worker_compares_relative_metadata_in_both_modes() {
                 secret: Zeroizing::new("pw".into()),
                 keyfile: None,
             },
-            worker::DiffTargetB::LocalFolder(folder.clone()),
+            worker::DiffTargetB::LocalFolder {
+                path: folder.clone(),
+                respect_rpmignore: true,
+            },
             ignore,
             1,
             AppLanguage::En,
@@ -1073,5 +1078,54 @@ fn folder_worker_compares_relative_metadata_in_both_modes() {
         } else {
             "CHANGED (1)"
         }));
+    }
+}
+
+#[test]
+fn comparing_with_a_folder_can_respect_rpmignore() {
+    let dir = tempfile::tempdir().unwrap();
+    let folder = dir.path().join("Docs");
+    fs::create_dir(&folder).unwrap();
+    fs::write(folder.join("a.txt"), b"a").unwrap();
+    fs::write(folder.join(".rpmignore"), b"*.log\n").unwrap();
+    let vault = dir.path().join("Docs.vault");
+    rpm_storage::encrypt_sources_v5(
+        std::slice::from_ref(&folder),
+        &vault,
+        b"pw",
+        &rpm_core::EncryptOptions {
+            kdf: KdfParams::fast_test(),
+            ..Default::default()
+        },
+        Arc::new(|_, _| {}),
+        Arc::default(),
+        |_| {},
+    )
+    .unwrap();
+    fs::write(folder.join("big.log"), b"log").unwrap();
+    for respect_rpmignore in [true, false] {
+        let (tx, rx) = mpsc::channel();
+        worker::spawn_vault_diff_with_options(
+            Default::default(),
+            tx,
+            worker::VaultDiffTarget {
+                path: vault.clone(),
+                use_recovery: false,
+                secret: Zeroizing::new("pw".into()),
+                keyfile: None,
+            },
+            worker::DiffTargetB::LocalFolder {
+                path: folder.clone(),
+                respect_rpmignore,
+            },
+            false,
+            1,
+            AppLanguage::En,
+        );
+        let WorkerUpdate::DiffDone { export, .. } = recv_done(&rx) else {
+            panic!("expected comparison")
+        };
+        let added = &export.diff.added;
+        assert_eq!(added.len(), usize::from(!respect_rpmignore), "{added:?}");
     }
 }

@@ -20,7 +20,8 @@ use crate::progress::format_bytes;
 use crate::queue::QueuedJobKind;
 use crate::state::{
     strength_label_and_color_from_score, AppState, BuiltinEncryptPreset, ContainerSizeError,
-    ContainerSizePreset, RecoveryPrompt, SplitSizeError, SplitSizePreset, Tab, WorkerUpdate,
+    ContainerSizePreset, LaunchedEncrypt, RecoveryPrompt, SplitSizeError, SplitSizePreset, Tab,
+    WorkerUpdate,
 };
 use crate::{theme, worker};
 
@@ -74,20 +75,36 @@ fn split_size_error_msg(err: SplitSizeError, s: &'static Strings) -> &'static st
     }
 }
 
-fn suggested_vault_label_for_sheet(sources: &[PathBuf], is_split: bool) -> String {
-    let base_name = if sources.len() == 1 {
-        sources[0]
-            .file_name()
-            .map(|n| n.to_string_lossy().into_owned())
-            .unwrap_or_else(|| "Archive".into())
-    } else {
-        "Archive".into()
-    };
+/// The file name of the new vault, as it is printed on the recovery cards.
+fn card_label(output: &Path, is_split: bool) -> String {
+    let name = output.file_name().unwrap_or_default().to_string_lossy();
     if is_split {
-        format!("{base_name}.vault.001")
+        format!("{name}.001")
     } else {
-        format!("{base_name}.vault")
+        name.into_owned()
     }
+}
+
+/// The cards name the vault. If its name changed after they were shown, ask again.
+fn confirm_output(state: &mut AppState, s: &'static Strings) -> Option<PathBuf> {
+    let old = state
+        .encrypt
+        .recovery_prompt
+        .as_mut()?
+        .planned_output
+        .take();
+    let output = state.plan_encrypt_output(old.as_deref());
+    let is_split = !matches!(state.encrypt.split_preset, SplitSizePreset::None);
+    let prompt = state.encrypt.recovery_prompt.as_mut()?;
+    prompt.planned_output = Some(output.clone());
+    if old.is_some_and(|old| old.file_name() != output.file_name()) {
+        prompt.confirmed = false;
+        prompt.share_status.zeroize();
+        let name = card_label(&output, is_split);
+        state.set_status(format!("{} {name}", s.warn_vault_renamed), true);
+        return None;
+    }
+    Some(output)
 }
 
 /// Whether the recovery confirmation modal's primary launch button may execute right now.
@@ -341,6 +358,7 @@ fn open_recovery_prompt(state: &mut AppState, s: &'static Strings, queue_after_c
         return;
     }
     let entropy = generate_recovery_entropy();
+    let planned_output = Some(state.plan_encrypt_output(None));
     match entropy_to_mnemonic(&entropy) {
         Ok(phrase) => {
             state.encrypt.recovery_prompt = Some(RecoveryPrompt {
@@ -352,6 +370,7 @@ fn open_recovery_prompt(state: &mut AppState, s: &'static Strings, queue_after_c
                 entropy,
                 confirmed: false,
                 queue_after_confirm,
+                planned_output,
             });
         }
         Err(e) => state.set_status(e.to_string(), true),
@@ -1198,8 +1217,8 @@ pub fn ui(
     }
 
     if let (Some(folder), Some(prompt)) = (share_folder, state.encrypt.recovery_prompt.as_ref()) {
-        let label = suggested_vault_label_for_sheet(
-            &state.encrypt.sources,
+        let label = card_label(
+            prompt.planned_output.as_deref().unwrap_or(Path::new("")),
             !matches!(state.encrypt.split_preset, SplitSizePreset::None),
         );
         let status = rpm_core::split_recovery_entropy(
@@ -1231,7 +1250,9 @@ pub fn ui(
 
     if let Some(phrase) = save_sheet_phrase {
         let is_split = !matches!(state.encrypt.split_preset, SplitSizePreset::None);
-        let vault_label = suggested_vault_label_for_sheet(&state.encrypt.sources, is_split);
+        let prompt = state.encrypt.recovery_prompt.as_ref();
+        let planned = prompt.and_then(|p| p.planned_output.as_deref());
+        let vault_label = card_label(planned.unwrap_or(Path::new("")), is_split);
         let default_name = suggested_recovery_sheet_filename(Some(&vault_label));
         if let Some(path) = rfd::FileDialog::new()
             .add_filter("HTML Printable Sheet", &["html"])
@@ -1305,6 +1326,10 @@ pub fn ui(
                 return;
             }
         };
+        let Some(output) = confirm_output(state, s) else {
+            return;
+        };
+        let planned_output = Some(output.clone());
         if let Some(prompt) = state.encrypt.recovery_prompt.take() {
             let out_dir = if state.encrypt.save_next_to_source {
                 None
@@ -1334,6 +1359,7 @@ pub fn ui(
                         hidden_keyfile: state.encrypt.hidden_keyfile.clone(),
                         hidden_keyfile_hash: None,
                         output_dir: out_dir,
+                        planned_output,
                         decoy_compressed: state.encrypt.compress,
                         hidden_compressed: state.encrypt.hidden_compress,
                         container_size_bytes,
@@ -1360,6 +1386,7 @@ pub fn ui(
                         keyfile: state.encrypt.keyfile.clone(),
                         keyfile_hash: None,
                         output_dir: out_dir,
+                        planned_output,
                         compress: state.encrypt.compress,
                         container_size_bytes: container_size,
                         split_part_bytes,
@@ -1385,6 +1412,11 @@ pub fn ui(
                     };
                     let (scope, job_cancel) =
                         state.begin_transfer_job(s.status_enc_hidden_running, cancel);
+                    state.encrypt.launched = Some(LaunchedEncrypt {
+                        sources: state.encrypt.sources.clone(),
+                        hidden_sources: state.encrypt.hidden_sources.clone(),
+                        output,
+                    });
                     let decoy_pw = Zeroizing::new(std::mem::take(&mut state.encrypt.password));
                     let hidden_pw =
                         Zeroizing::new(std::mem::take(&mut state.encrypt.hidden_password));
@@ -1403,6 +1435,7 @@ pub fn ui(
                         state.encrypt.keyfile.clone(),
                         state.encrypt.hidden_keyfile.clone(),
                         out_dir,
+                        planned_output,
                         state.encrypt.compress,
                         state.encrypt.hidden_compress,
                         container_size_bytes,
@@ -1418,6 +1451,11 @@ pub fn ui(
                 } else {
                     let (scope, job_cancel) =
                         state.begin_transfer_job(s.status_enc_running, cancel);
+                    state.encrypt.launched = Some(LaunchedEncrypt {
+                        sources: state.encrypt.sources.clone(),
+                        hidden_sources: Vec::new(),
+                        output,
+                    });
                     let pw = Zeroizing::new(std::mem::take(&mut state.encrypt.password));
                     state.clear_encrypt_secrets();
                     worker::spawn_encrypt_scoped(
@@ -1431,6 +1469,7 @@ pub fn ui(
                         prompt.entropy.clone(),
                         state.encrypt.keyfile.clone(),
                         out_dir,
+                        planned_output,
                         state.encrypt.compress,
                         container_size,
                         split_part_bytes,
@@ -1522,4 +1561,76 @@ mod tests {
             Ok(())
         );
     }
+}
+
+#[test]
+fn the_card_names_the_vault_that_will_be_written() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut st = AppState::from_config(rpm_storage::AppConfig::default(), None);
+    let s = st.strings();
+    st.encrypt.sources = vec![dir.path().join("Docs")];
+    st.encrypt.save_next_to_source = true;
+    st.encrypt.split_preset = SplitSizePreset::None;
+    std::fs::write(dir.path().join("Docs.vault"), b"old").unwrap();
+    let prompt = |st: &mut AppState, planned| {
+        st.encrypt.recovery_prompt = Some(RecoveryPrompt {
+            share_threshold: 2,
+            share_total: 3,
+            share_status: None,
+            share_status_error: false,
+            phrase: String::new(),
+            entropy: generate_recovery_entropy(),
+            confirmed: true,
+            queue_after_confirm: true,
+            planned_output: planned,
+        });
+    };
+    let first = st.plan_encrypt_output(None);
+    assert_eq!(first, dir.path().join("Docs_1.vault"));
+    assert_eq!(card_label(&first, false), "Docs_1.vault");
+    assert_eq!(card_label(&first, true), "Docs_1.vault.001");
+    prompt(&mut st, Some(first.clone()));
+    assert_eq!(confirm_output(&mut st, s).unwrap(), first);
+
+    // The same folder waits in the queue, so its name is not free any more.
+    let job = |planned_output| QueuedJobKind::Encrypt {
+        filter: Default::default(),
+        sources: vec![dir.path().join("Docs")],
+        password: Zeroizing::new("QueuePass!1".into()),
+        recovery_entropy: generate_recovery_entropy(),
+        keyfile: None,
+        keyfile_hash: None,
+        output_dir: None,
+        planned_output,
+        compress: false,
+        container_size_bytes: None,
+        split_part_bytes: None,
+        stealth: false,
+        reed_solomon: false,
+        secure_wipe: false,
+        wipe_passes: 1,
+        kdf: rpm_core::KdfParams::fast_test(),
+    };
+    st.active_queue_job_kind = Some(job(Some(first.clone())));
+    let second = dir.path().join("Docs_2.vault");
+    assert_eq!(st.plan_encrypt_output(None), second);
+
+    // It was promised before: the card must be saved again.
+    assert!(confirm_output(&mut st, s).is_none());
+    assert!(st.is_error && st.status.contains("Docs_2.vault"));
+    let shown = st.encrypt.recovery_prompt.as_mut().unwrap();
+    assert!(!shown.confirmed);
+    shown.confirmed = true;
+    // The other job failed. The new card stays valid although the first name is free again.
+    st.active_queue_job_kind = None;
+    assert_eq!(confirm_output(&mut st, s).unwrap(), second);
+
+    // A running direct job keeps its name too, but only while it runs.
+    st.encrypt.launched = Some(LaunchedEncrypt {
+        output: first.clone(),
+        ..Default::default()
+    });
+    assert_eq!(st.plan_encrypt_output(None), first);
+    st.busy = true;
+    assert_eq!(st.plan_encrypt_output(None), second);
 }

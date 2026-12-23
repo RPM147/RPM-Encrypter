@@ -268,16 +268,25 @@ impl RpmApp {
                     status,
                     output_path,
                     warning,
+                    keep_sources,
                 } => {
                     let was_queued = self.finish_committed_job();
                     self.state.progress = 1.0;
                     if !was_queued {
-                        // After an unfinished wipe, keep what is still on disk for a retry.
-                        for list in [
-                            &mut self.state.encrypt.sources,
-                            &mut self.state.encrypt.hidden_sources,
-                        ] {
-                            list.retain(|p| warning && p.exists());
+                        // Sources that were added during the job are not in the vault. After an
+                        // unfinished wipe, keep what is still on disk for a retry.
+                        let e = &mut self.state.encrypt;
+                        let job = e.launched.take();
+                        let job = job.as_ref();
+                        let lists = [
+                            (&mut e.sources, job.map(|j| &j.sources)),
+                            (&mut e.hidden_sources, job.map(|j| &j.hidden_sources)),
+                        ];
+                        for (list, packed) in lists {
+                            list.retain(|p| {
+                                packed.is_some_and(|packed| !packed.contains(p))
+                                    || (keep_sources && p.exists())
+                            });
                         }
                     }
                     self.state.last_action = Some(LastCompletedAction {
@@ -1897,7 +1906,10 @@ mod preview_tests {
                 secret: zeroize::Zeroizing::new("pw".into()),
                 keyfile: None,
             },
-            worker::DiffTargetB::LocalFolder(folder),
+            worker::DiffTargetB::LocalFolder {
+                path: folder,
+                respect_rpmignore: true,
+            },
             true,
             1,
             Default::default(),
@@ -2135,6 +2147,7 @@ mod preview_tests {
                 status: "ok".into(),
                 output_path: PathBuf::from("out.vault"),
                 warning: false,
+                keep_sources: false,
             })
             .unwrap();
         app.drain_updates(&ctx);
@@ -2152,6 +2165,7 @@ mod preview_tests {
                 status: "queued ok".into(),
                 output_path: PathBuf::from("queued.vault"),
                 warning: false,
+                keep_sources: false,
             })
             .unwrap();
         app.drain_updates(&ctx);
@@ -2256,6 +2270,7 @@ mod preview_tests {
                     keyfile: None,
                     keyfile_hash: None,
                     output_dir: Some(out_dir),
+                    planned_output: None,
                     compress: true,
                     container_size_bytes: None,
                     split_part_bytes: None,
@@ -2390,18 +2405,47 @@ mod preview_tests {
         let kept = dir.path().join("kept.txt");
         std::fs::write(&kept, b"data").unwrap();
         let mut app = isolated_app();
+        let added = dir.path().join("added-meanwhile.txt");
         app.state.encrypt.sources = vec![dir.path().join("wiped.txt"), kept.clone()];
+        app.state.encrypt.launched = Some(crate::state::LaunchedEncrypt {
+            sources: app.state.encrypt.sources.clone(),
+            ..Default::default()
+        });
+        app.state.encrypt.sources.push(added.clone());
+        app.state.encrypt.hidden_sources.push(added.clone());
         app.tx
             .send(WorkerUpdate::EncryptDone {
                 status: "a.vault. Verification failed".into(),
                 output_path: dir.path().join("a.vault"),
                 warning: true,
+                keep_sources: true,
             })
             .unwrap();
         app.drain_updates(&egui::Context::default());
         assert!(app.state.is_error);
-        assert_eq!(app.state.encrypt.sources, [kept]);
+        assert_eq!(app.state.encrypt.sources, [kept.clone(), added.clone()]);
+        assert_eq!(
+            app.state.encrypt.hidden_sources,
+            std::slice::from_ref(&added)
+        );
         assert!(app.state.last_action.is_some());
+
+        // A note about skipped files is a warning too, but the job is done with its sources.
+        app.state.encrypt.launched = Some(crate::state::LaunchedEncrypt {
+            sources: vec![kept],
+            ..Default::default()
+        });
+        app.tx
+            .send(WorkerUpdate::EncryptDone {
+                status: "a.vault. Skipped: 1".into(),
+                output_path: dir.path().join("a.vault"),
+                warning: true,
+                keep_sources: false,
+            })
+            .unwrap();
+        app.drain_updates(&egui::Context::default());
+        assert!(app.state.is_error);
+        assert_eq!(app.state.encrypt.sources, [added]);
     }
 
     #[test]
@@ -2481,6 +2525,7 @@ mod preview_tests {
                 status: "enc".into(),
                 output_path: dir.path().join("a.vault"),
                 warning: false,
+                keep_sources: false,
             },
             WorkerUpdate::DecryptDone {
                 status: "dec".into(),
@@ -2514,6 +2559,10 @@ mod preview_tests {
             app.state.inspect.manifest_vault = Some(dir.path().join("a.vault"));
             app.state.encrypt.sources.push(precious.clone());
             let (scope, _) = app.state.begin_transfer_job("working", &app.cancel);
+            app.state.encrypt.launched = Some(crate::state::LaunchedEncrypt {
+                sources: vec![precious.clone()],
+                ..Default::default()
+            });
             app.request_cancel();
             app.tx
                 .send(WorkerUpdate::Scoped {
@@ -2553,6 +2602,7 @@ mod preview_tests {
             keyfile: None,
             keyfile_hash: None,
             output_dir: Some(dir.path().to_path_buf()),
+            planned_output: None,
             compress: false,
             container_size_bytes: None,
             split_part_bytes: None,
@@ -2580,6 +2630,7 @@ mod preview_tests {
                     status: "raced done".into(),
                     output_path: dir.path().join("raced.vault"),
                     warning: false,
+                    keep_sources: false,
                 }),
             })
             .unwrap();
@@ -2734,6 +2785,7 @@ mod preview_tests {
             rpm_core::generate_recovery_entropy(),
             None,
             Some(dir.path().to_path_buf()),
+            None,
             false,
             None,
             None,
@@ -2825,6 +2877,7 @@ mod preview_tests {
                 status: "LEAKED ENC".into(),
                 output_path: PathBuf::from("leaked.vault"),
                 warning: false,
+                keep_sources: false,
             },
             WorkerUpdate::DecryptDone {
                 status: "LEAKED DEC".into(),
@@ -3087,6 +3140,7 @@ mod preview_tests {
                 keyfile: None,
                 keyfile_hash: None,
                 output_dir: Some(dir.path().to_path_buf()),
+                planned_output: None,
                 compress: false,
                 container_size_bytes: None,
                 split_part_bytes: None,
@@ -3124,6 +3178,7 @@ mod preview_tests {
                     status: "raced".into(),
                     output_path: dir.path().join("raced.vault"),
                     warning: false,
+                    keep_sources: false,
                 }),
             })
             .unwrap();
@@ -3190,6 +3245,7 @@ mod preview_tests {
             keyfile: None,
             keyfile_hash: None,
             output_dir: Some(dir.path().to_path_buf()),
+            planned_output: None,
             compress: false,
             container_size_bytes: None,
             split_part_bytes: None,
@@ -3287,6 +3343,7 @@ mod preview_tests {
             entropy: rpm_core::SecretKey::new([0x33; 32]),
             confirmed: true,
             queue_after_confirm: false,
+            planned_output: None,
         });
         // Prime layout then send click across the modal's button row.
         run_frame(&ctx, &mut app3, vec![]);
@@ -3420,6 +3477,7 @@ mod preview_tests {
             rpm_core::generate_recovery_entropy(),
             None,
             Some(out_dir.clone()),
+            None,
             true,
             None,
             None,
@@ -3894,6 +3952,7 @@ mod preview_tests {
                 entropy: rpm_core::SecretKey::new([0x33; 32]),
                 confirmed: true,
                 queue_after_confirm: false,
+                planned_output: None,
             });
             if keyfile {
                 state.pwgen.last_keyfile_path = Some("test.key".into());
@@ -4384,6 +4443,7 @@ mod preview_tests {
                 keyfile: Some(safe_kf.clone()),
                 keyfile_hash: None,
                 output_dir: Some(other_dir.clone()),
+                planned_output: None,
                 compress: false,
                 container_size_bytes: None,
                 split_part_bytes: None,
@@ -4452,6 +4512,7 @@ mod preview_tests {
                 keyfile: None,
                 keyfile_hash: None,
                 output_dir: Some(other_dir.clone()),
+                planned_output: None,
                 compress: false,
                 container_size_bytes: None,
                 split_part_bytes: None,
@@ -4474,6 +4535,7 @@ mod preview_tests {
                 keyfile: Some(kf_in_wipe.clone()),
                 keyfile_hash: None,
                 output_dir: Some(other_dir.clone()),
+                planned_output: None,
                 compress: false,
                 container_size_bytes: None,
                 split_part_bytes: None,
@@ -4516,6 +4578,7 @@ mod preview_tests {
                 keyfile: None,
                 keyfile_hash: None,
                 output_dir: Some(other_dir.clone()),
+                planned_output: None,
                 compress: false,
                 container_size_bytes: None,
                 split_part_bytes: None,
@@ -4536,6 +4599,7 @@ mod preview_tests {
                 keyfile: None,
                 keyfile_hash: None,
                 output_dir: Some(other_dir.clone()),
+                planned_output: None,
                 compress: false,
                 container_size_bytes: None,
                 split_part_bytes: None,

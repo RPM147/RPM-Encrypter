@@ -19,6 +19,8 @@ pub enum QueuedJobKind {
         keyfile: Option<PathBuf>,
         keyfile_hash: Option<SecretKey>,
         output_dir: Option<PathBuf>,
+        /// The vault path that was promised when the recovery words were shown.
+        planned_output: Option<PathBuf>,
         compress: bool,
         container_size_bytes: Option<u64>,
         split_part_bytes: Option<u64>,
@@ -40,6 +42,8 @@ pub enum QueuedJobKind {
         hidden_keyfile: Option<PathBuf>,
         hidden_keyfile_hash: Option<SecretKey>,
         output_dir: Option<PathBuf>,
+        /// The vault path that was promised when the recovery words were shown.
+        planned_output: Option<PathBuf>,
         decoy_compressed: bool,
         hidden_compressed: bool,
         container_size_bytes: u64,
@@ -124,6 +128,15 @@ impl QueuedJobKind {
             Self::Repair { .. } | Self::IntegrityCheck { .. } => {}
         }
         Ok(())
+    }
+
+    pub(crate) fn planned_output(&self) -> Option<&Path> {
+        match self {
+            Self::Encrypt { planned_output, .. } | Self::EncryptHidden { planned_output, .. } => {
+                planned_output.as_deref()
+            }
+            _ => None,
+        }
     }
 
     fn wipe_roots(&self) -> Vec<&Path> {
@@ -437,6 +450,7 @@ mod tests {
             keyfile: None,
             keyfile_hash: None,
             output_dir: Some(output.to_owned()),
+            planned_output: None,
             compress: false,
             container_size_bytes: None,
             split_part_bytes: None,

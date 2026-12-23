@@ -661,6 +661,21 @@ pub fn form_text_edit(
     resp
 }
 
+/// Output folder field. The hint tells where the files go while it is empty.
+pub fn form_folder_edit(
+    ui: &mut egui::Ui,
+    _group: &'static str,
+    text: &mut String,
+    hint: &'static str,
+    field_w: f32,
+    row_h: f32,
+) -> egui::Response {
+    let resp = ui.add(styled_singleline_edit(text, field_w, row_h).hint_text(hint));
+    #[cfg(test)]
+    record_form_metric(_group, false, resp.rect);
+    resp
+}
+
 /// Single-line secret input (password/passphrase) that ALWAYS clears egui's internal undoer
 /// even when the user temporarily toggles "Show" visibility (#20.13).
 pub fn form_secret_edit(

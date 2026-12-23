@@ -130,6 +130,7 @@ fn bilingual_tr_en_strings_and_keyboard_shortcuts_and_modals() {
         entropy: SecretKey::new([0x55u8; 32]),
         confirmed: false,
         queue_after_confirm: false,
+        planned_output: None,
     });
     assert!(st.dismiss_modals());
     assert!(!st.show_shell_install_modal);
@@ -193,10 +194,8 @@ fn inspect_manifest_selection_filtering_and_vault_change_reset() {
     let fake_vault = fake_dir.join("arsiv.vault");
     st.inspect.set_manifest(fake_vault, entries);
     assert_eq!(st.inspect.manifest.len(), 3);
-    assert_eq!(
-        st.inspect.extract_output_dir,
-        fake_dir.display().to_string()
-    );
+    // An empty folder means "next to the vault", also for the next vault.
+    assert!(st.inspect.extract_output_dir.is_empty());
 
     st.inspect.filter_query = "docs".into();
     assert_eq!(st.inspect.filtered_indices(), vec![0, 1]);
@@ -1001,6 +1000,7 @@ fn clear_encrypt_secrets_wipes_outer_and_hidden_passwords() {
         entropy: SecretKey::new([0x33u8; 32]),
         confirmed: true,
         queue_after_confirm: false,
+        planned_output: None,
     });
 
     st.clear_encrypt_secrets();
@@ -1510,6 +1510,7 @@ fn populate_all_sensitive_fields(st: &mut AppState) {
         entropy: SecretKey::new([0x44u8; 32]),
         confirmed: false,
         queue_after_confirm: false,
+        planned_output: None,
     });
     st.decrypt.password = "Dec!1".into();
     st.decrypt.recovery_phrase = "rec words".into();
@@ -2242,6 +2243,7 @@ fn split_volumes_presets_profiles_estimator_drop_dedup_workers_and_i18n() {
                 status,
                 output_path,
                 warning: false,
+                ..
             } => {
                 assert!(status.contains("2 part(s)"), "status: {status}");
                 break output_path;
@@ -2659,6 +2661,7 @@ fn gui_split_audit_regressions_drop_guards_wipe_overlap_reports_and_canonical_do
             hidden_keyfile: None,
             hidden_keyfile_hash: None,
             output_dir: Some(dir.path().to_path_buf()),
+            planned_output: None,
             decoy_compressed: false,
             hidden_compressed: false,
             container_size_bytes: CONTAINER_MIB,
@@ -2695,6 +2698,7 @@ fn gui_split_audit_regressions_drop_guards_wipe_overlap_reports_and_canonical_do
             keyfile: Some(keyfile_inside.clone()),
             keyfile_hash: None,
             output_dir: Some(dir.path().to_path_buf()),
+            planned_output: None,
             compress: false,
             container_size_bytes: None,
             split_part_bytes: None,
@@ -2922,6 +2926,7 @@ fn printable_recovery_sheet_modal_and_i18n_render_cleanly_in_tr_and_en() {
             entropy: entropy.clone(),
             confirmed: false,
             queue_after_confirm: false,
+            planned_output: None,
         });
 
         let ctx = egui::Context::default();
@@ -2993,6 +2998,7 @@ fn recovery_modal_blocks_direct_launch_while_busy_and_cancelled_i18n_parity() {
         entropy: SecretKey::new([0x42; 32]),
         confirmed,
         queue_after_confirm,
+        planned_output: None,
     };
     assert!(!can_launch_recovery_prompt(
         &make_prompt(false, false),

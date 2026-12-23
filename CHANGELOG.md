@@ -2,6 +2,43 @@
 
 > **English** (default) · [Türkçe](CHANGELOG.tr.md)
 
+## v4.10.4
+
+This release fixes a data loss in split vault recovery, vaults that could not be created, changed or extracted on some systems, and results in the app that hid a problem. Vault Format v5 is unchanged and existing vaults keep opening.
+
+**Changes that can affect scripts**
+
+- `split-recover` keeps the new version of a split vault if every new part is in place. The vault then opens with the password of the interrupted command. It used to go back to the previous version. The output says which version you have, and no part is deleted.
+- `encrypt` stops with an error if only links are selected. It used to create an empty vault.
+- A file name that the system cannot create is refused before encryption starts, together with its path.
+- `--password-stdin` ignores an invisible byte order mark in front of the first password. Windows PowerShell can add one. Vaults whose password was set with the mark still open with the same script, and a note suggests `rekey`.
+
+**Split vaults**
+
+- `split-recover` and **Recover parts** no longer delete a new split vault that was already complete. This could happen if the computer stopped in the short time between the last part and the removal of the journal.
+
+**Creating, changing and extracting vaults**
+
+- On Windows 11, vaults with names such as `aux.c` or `con.txt` can be extracted again. The program now asks Windows which names are allowed.
+- `update` no longer refuses a vault because of names that are already in it. The rules apply only to the files you add.
+- On Linux, `update`, `rekey` and `repair` work on NFS drives.
+- On Linux, vaults can be created on network drives that do not support hard links.
+- If a source cannot be read, the error names the file.
+
+**App**
+
+- The result of an encryption shows how many entries were skipped, such as links.
+- Files that you add while an encryption runs stay in the list.
+- The recovery cards show the real name of the vault, also if a vault with the usual name exists or waits in the queue.
+- **Decrypt** and **Inspect** no longer fill in the folder of the first vault. If the output folder is empty, each vault is extracted into its own folder.
+- If the settings file cannot be read, the app says so and does not write to it in that session. Your saved profiles used to be replaced with the defaults.
+- Comparing a vault with a folder respects `.rpmignore`, like the command line does. A new checkbox turns this off.
+
+**Security**
+
+- **Re-Key** in the app no longer lowers the Argon2id values of a vault if the values in **Settings** are weaker.
+- The published programs are built without a build cache, and every third-party build step is pinned to an exact version.
+
 ## v4.10.3
 
 This release shows problems that used to stay hidden: files left by a stopped program, an app window that cannot open, and a disk that is too small. Vault Format v5 is unchanged and existing vaults keep opening.

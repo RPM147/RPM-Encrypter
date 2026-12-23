@@ -61,7 +61,7 @@ The RPM Encrypter combinatorial test kit systematically validates every **valid 
 - **Real Process Failures ([process_failures.rs](../crates/rpm-cli/tests/process_failures.rs)):**
   16 scenarios with the real executable: Ctrl+C, closing the console, concurrent updates, files locked by other programs, links and permissions. `RPM_TEST_CLI` tests another executable, `RPM_TEST_ROOT` another disk. A scenario that a file system cannot support is reported as `SKIPPED`.
 - **Kill Matrix ([kill_matrix.rs](../crates/rpm-cli/tests/kill_matrix.rs)):**
-  Ends every writing command at many moments. Afterwards the vault must open, every source must be whole or stored, and plaintext may only be in folders that `audit` reports. `RPM_KILL_POINTS` sets the number of kills, `RPM_KILL_SEED` the moments.
+  Ends every writing command at many moments. Afterwards the vault must open, a vault that was complete before recovery must stay complete, every source must be whole or stored, and plaintext may only be in folders that `audit` reports. `RPM_KILL_POINTS` sets the number of kills, `RPM_KILL_SEED` the moments.
 - **Full Disk ([disk_full.rs](../crates/rpm-cli/tests/disk_full.rs)):**
   Fills a small disk and runs every writing command with too little space, also right at the limit. The command must warn and fail, the old vault and the sources must stay as they were, no temporary file may remain, and the same command must work once there is space. `RPM_TEST_SMALL_DISK` is a folder on a disk of 32 to 512 MiB. Without it the scenarios are reported as `SKIPPED`.
 - **App Start Failure ([startup_failure.rs](../crates/rpm-gui/tests/startup_failure.rs)):**
@@ -69,7 +69,7 @@ The RPM Encrypter combinatorial test kit systematically validates every **valid 
 - **Coverage-Guided Fuzzing ([fuzz/](../fuzz/src/lib.rs)):**
   Five `cargo-fuzz` targets: vault containers, decrypted archives, split journals, listings and text inputs. Fuzzing needs Linux and nightly Rust. `cargo test --manifest-path fuzz/Cargo.toml` runs the same bodies on their seeds anywhere.
 - **Hardening Workflow ([hardening.yml](../.github/workflows/hardening.yml)):**
-  Weekly and before every release: the process tests on exFAT, FAT32, SMB/CIFS and FUSE disks, a disk detached during a replacement ([remount.rs](../crates/rpm-cli/tests/remount.rs)), full NTFS, ext4, exFAT and FAT32 disks, long fuzzing, and the desktop window on a virtual Linux screen.
+  Weekly and before every release: the process tests on exFAT, FAT32, SMB/CIFS, NFS, SSH (without hard links) and FUSE disks, a disk detached during a replacement ([remount.rs](../crates/rpm-cli/tests/remount.rs)), full NTFS, ext4, exFAT and FAT32 disks, long fuzzing, and the desktop window on a virtual Linux screen.
 - **Peak Heap & Single-Pass I/O Regression Guard ([perf_and_memory_guard.rs](../crates/rpm-core/tests/perf_and_memory_guard.rs)):**
   Validates O(1) bounded streaming heap usage and `~1x` single-pass read I/O across `16 MiB` Standard, RS, and Stealth operations, plus an `#[ignore]` release benchmark invoked via `.\scripts\run-benchmarks.ps1`.
 

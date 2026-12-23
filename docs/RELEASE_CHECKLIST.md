@@ -1,4 +1,4 @@
-# v4.10.3 Release Checklist
+# v4.10.4 Release Checklist
 
 > **English** (default) · [Türkçe](RELEASE_CHECKLIST.tr.md)
 
@@ -6,8 +6,8 @@
 
 - [ ] **CI.** On the candidate commit, Windows and Ubuntu CI jobs plus the `dependency-audit` job (`cargo-deny` RustSec, license, and source checks) are green. [CI workflow](https://github.com/RPM147/RPM-Encrypter/actions/workflows/ci.yml)
 - [ ] **Hardening.** On the candidate commit, every job of the [Hardening workflow](https://github.com/RPM147/RPM-Encrypter/actions/workflows/hardening.yml) is green (`gh workflow run hardening.yml --ref main`). Read the list of skipped scenarios in its summary and open the `linux-window` pictures.
-- [ ] **ZIP & SHA-256.** From the repository root on the candidate commit, run `.\scripts\package-release.ps1`. Compare `Get-FileHash .\dist\rpm-encrypter-4.10.3-windows-x86_64.zip -Algorithm SHA256` against `dist\SHA256SUMS.txt` (case-insensitive match). Extract the ZIP into an empty folder and confirm both executables plus `README.md`, `SECURITY.md`, `LICENSE-MIT`, `LICENSE-APACHE`, `docs/USER_GUIDE.md`, and `docs/USER_GUIDE.tr.md` are present. Verify the `rpm-encrypter.exe` icon in Explorer and file/product version `4.10.3` in Properties → Details.
-- [ ] **Changelog heading.** `CHANGELOG.md` at the tagged commit has a single `## v4.10.3` heading with non-empty English release notes underneath.
+- [ ] **ZIP & SHA-256.** From the repository root on the candidate commit, run `.\scripts\package-release.ps1`. Compare `Get-FileHash .\dist\rpm-encrypter-4.10.4-windows-x86_64.zip -Algorithm SHA256` against `dist\SHA256SUMS.txt` (case-insensitive match). Extract the ZIP into an empty folder and confirm both executables plus `README.md`, `SECURITY.md`, `LICENSE-MIT`, `LICENSE-APACHE`, `docs/USER_GUIDE.md`, and `docs/USER_GUIDE.tr.md` are present. Verify the `rpm-encrypter.exe` icon in Explorer and file/product version `4.10.4` in Properties → Details.
+- [ ] **Changelog heading.** `CHANGELOG.md` at the tagged commit has a single `## v4.10.4` heading with non-empty English release notes underneath.
 - [ ] **Turkish glyphs & i18n.** Open `rpm-encrypter.exe` from the ZIP; verify it starts in Turkish and `TR / EN` switching updates tabs and buttons cleanly (`Şifrele`, `Çöz`, `İncele`). Confirm `Iğdır-ölçü.txt` renders without missing-glyph boxes.
 - [ ] **Drag-and-drop round-trip.** Drop a folder with two test files onto the window to encrypt, then drop the resulting `.vault` onto the window, verify **Decrypt** opens, and confirm extracted file bytes match originals.
 - [ ] **Selective extraction & RAM-only preview.** Unlock the same vault on **Inspect**, click **Preview** on a UTF-8 text file and an image (verify no temp files are written and closing/`Esc` dismisses cleanly), then check one of the two files and click **Extract Selected** into an empty folder; confirm only that file is written with exact contents.
@@ -26,8 +26,9 @@
 - [ ] **v4.10.1 Cancellation, Recovery & In-Place Safety.** Press Ctrl+C during a large `decrypt` and close the app during a running **Decrypt**; confirm no `.rpm_unpack_*` folder remains. Cancel an **Encrypt** with secure wipe while it wipes and confirm every remaining source file is intact. Kill a split `rekey` while `.rpm_bak_*` files exist, run **Cold-Storage Vault Health Auditor**, click **Recover parts** and open the vault with the old password. Confirm `join -o <existing file>` is refused without `--force`.
 - [ ] **v4.10.2 Split Recovery & Status Bar.** Finish any job in the app, move the mouse over the window for a few seconds and confirm that the bottom bar keeps its height.
 - [ ] **v4.10.3 Hidden Problems.** Run `$env:WGPU_BACKEND='metal'; .\rpm-encrypter.exe` and confirm that a message box explains the failed start. Save a text file as `.rpm_tmp_0123456789ab.part`, run `audit` on its folder and confirm the warning and exit code 1.
+- [ ] **v4.10.4 Names, Folders & Skipped Files.** Encrypt a folder that contains a link and confirm that the result counts the skipped entry. Encrypt the same folder again and confirm that the recovery card names the second vault (`_1`). Drop two vaults from different folders on **Decrypt** and confirm that each is extracted into its own folder. Compare a vault with its folder, with and without **Respect .rpmignore**.
 
 ## After publishing
 
-- [ ] **Release notes.** Confirm the GitHub Release body matches the `## v4.10.3` section of `CHANGELOG.md`. [Release workflow](https://github.com/RPM147/RPM-Encrypter/actions/workflows/release.yml)
-- [ ] **Build provenance.** Run `gh attestation verify <archive> --repo RPM147/RPM-Encrypter --signer-workflow RPM147/RPM-Encrypter/.github/workflows/release.yml --source-ref refs/tags/v4.10.3` for both the Windows ZIP and Linux TAR.GZ artifacts and confirm both succeed. [GitHub CLI docs](https://cli.github.com/manual/gh_attestation_verify)
+- [ ] **Release notes.** Confirm the GitHub Release body matches the `## v4.10.4` section of `CHANGELOG.md`. [Release workflow](https://github.com/RPM147/RPM-Encrypter/actions/workflows/release.yml)
+- [ ] **Build provenance.** Run `gh attestation verify <archive> --repo RPM147/RPM-Encrypter --signer-workflow RPM147/RPM-Encrypter/.github/workflows/release.yml --source-ref refs/tags/v4.10.4` for both the Windows ZIP and Linux TAR.GZ artifacts and confirm both succeed. [GitHub CLI docs](https://cli.github.com/manual/gh_attestation_verify)

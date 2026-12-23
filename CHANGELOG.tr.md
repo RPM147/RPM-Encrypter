@@ -2,6 +2,43 @@
 
 > [English](CHANGELOG.md) (varsayılan) · **Türkçe**
 
+## v4.10.4
+
+Bu sürüm, parçalı kasa kurtarmadaki bir veri kaybını, bazı sistemlerde oluşturulamayan, değiştirilemeyen veya çıkarılamayan kasaları ve uygulamada bir sorunu gizleyen sonuçları düzeltir. Kasa Biçimi v5 değişmedi, eski kasalar açılmaya devam eder.
+
+**Betikleri etkileyebilecek değişiklikler**
+
+- `split-recover`, bütün yeni parçalar yerindeyse parçalı kasanın yeni sürümünü korur. Kasa o zaman yarım kalan komuttaki parolayla açılır. Önceden her durumda önceki sürüme dönüyordu. Çıktı hangi sürümün kaldığını söyler ve hiçbir parça silinmez.
+- `encrypt`, yalnızca bağlantı seçilirse hata verir. Önceden boş bir kasa oluşturuyordu.
+- Sistemin oluşturamadığı bir dosya adı, şifreleme başlamadan yoluyla birlikte reddedilir.
+- `--password-stdin`, ilk parolanın başındaki görünmez bayt sırası işaretini (BOM) yok sayar. Windows PowerShell bu işareti ekleyebilir. Parolası işaretle birlikte belirlenmiş kasalar aynı betikle açılmaya devam eder ve bir not `rekey` önerir.
+
+**Parçalı kasalar**
+
+- `split-recover` ve **Parçaları kurtar**, tamamlanmış yeni bir parçalı kasayı artık silmez. Bilgisayar, son parça yazıldıktan sonra ve günlük silinmeden önceki kısa anda kapanırsa bu olabiliyordu.
+
+**Kasa oluşturma, değiştirme ve çıkarma**
+
+- Windows 11’de `aux.c` veya `con.txt` gibi adlar içeren kasalar yeniden çıkarılabilir. Program artık hangi adlara izin verildiğini Windows’a sorar.
+- `update`, kasada zaten bulunan adlar yüzünden kasayı artık reddetmez. Kurallar yalnızca eklediğiniz dosyalar için geçerlidir.
+- Linux’ta `update`, `rekey` ve `repair` NFS sürücülerinde çalışır.
+- Linux’ta sabit bağlantı desteklemeyen ağ sürücülerinde kasa oluşturulabilir.
+- Bir kaynak okunamazsa hata dosyanın adını söyler.
+
+**Uygulama**
+
+- Şifreleme sonucu, bağlantılar gibi kaç girdinin atlandığını gösterir.
+- Şifreleme sürerken eklediğiniz dosyalar listede kalır.
+- Kurtarma kartlarında kasanın gerçek adı yazar. Aynı adda bir kasa varsa veya kuyrukta bekliyorsa da bu geçerlidir.
+- **Çöz** ve **İncele** artık ilk kasanın klasörünü kendiliğinden doldurmaz. Çıktı klasörü boşsa her kasa kendi klasörüne çıkarılır.
+- Ayar dosyası okunamazsa uygulama bunu söyler ve o oturumda dosyaya yazmaz. Önceden kayıtlı profillerinizin yerine varsayılanlar yazılabiliyordu.
+- Kasayı klasörle karşılaştırma, komut satırındaki gibi `.rpmignore` kurallarına uyar. Yeni bir kutucuk bunu kapatır.
+
+**Güvenlik**
+
+- Uygulamadaki **Anahtar Değiştir**, **Ayarlar**’daki değerler daha zayıfsa kasanın Argon2id değerlerini artık düşürmez.
+- Yayımlanan programlar derleme önbelleği olmadan derlenir ve üçüncü taraf derleme adımlarının hepsi kesin bir sürüme sabitlenmiştir.
+
 ## v4.10.3
 
 Bu sürüm, önceden fark edilmeyen sorunları görünür yapar: durdurulan programdan kalan dosyalar, açılamayan uygulama penceresi ve yetersiz disk alanı. Kasa Biçimi v5 değişmedi, eski kasalar açılmaya devam eder.

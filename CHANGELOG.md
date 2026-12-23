@@ -21,9 +21,9 @@ This release fixes a data loss in split vault recovery, vaults that could not be
 
 - On Windows 11, vaults with names such as `aux.c` or `con.txt` can be extracted again. The program now asks Windows which names are allowed.
 - `update` no longer refuses a vault because of names that are already in it. The rules apply only to the files you add.
-- On Linux, `update`, `rekey` and `repair` work on NFS drives.
+- On Linux, `update`, `rekey` and `repair` work on NFS drives. Recovery of a split vault on a network drive takes about three seconds longer, because it checks that the restored parts stay in place.
 - On Linux, vaults can be created on network drives that do not support hard links.
-- If a source cannot be read, the error names the file.
+- If a source cannot be read, the error names the file. If a vault changed during an operation, the error names the part and the difference.
 
 **App**
 

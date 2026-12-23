@@ -273,6 +273,38 @@ pub(crate) fn refresh_dir(dir: &Path) {
     let _ = dir;
 }
 
+/// Whether changes in this folder are carried out by a server or another program. They can
+/// happen after the program that asked for them was ended.
+pub(crate) fn is_remote(dir: &Path) -> bool {
+    #[cfg(target_os = "linux")]
+    {
+        use std::os::unix::ffi::OsStrExt;
+        const NFS: u32 = 0x6969;
+        const SMB: u32 = 0x517b;
+        const CIFS: u32 = 0xff53_4d42;
+        const SMB2: u32 = 0xfe53_4d42;
+        const FUSE: u32 = 0x6573_5546;
+        const PLAN9: u32 = 0x0102_1997;
+        const CEPH: u32 = 0x00c3_6400;
+        let Ok(path) = std::ffi::CString::new(dir.as_os_str().as_bytes()) else {
+            return false;
+        };
+        let mut info = std::mem::MaybeUninit::<libc::statfs>::zeroed();
+        // SAFETY: `path` ends with NUL and `info` has room for the result.
+        if unsafe { libc::statfs(path.as_ptr(), info.as_mut_ptr()) } != 0 {
+            return false;
+        }
+        // SAFETY: the call succeeded, and all-zero bytes were valid before.
+        let kind = unsafe { info.assume_init() }.f_type as u32;
+        [NFS, SMB, CIFS, SMB2, FUSE, PLAN9, CEPH].contains(&kind)
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        let _ = dir;
+        false
+    }
+}
+
 /// Atomically rename `src` to `dst` without overwriting an existing destination.
 /// Returns `io::ErrorKind::AlreadyExists` if `dst` already exists.
 #[cfg(windows)]
@@ -339,7 +371,7 @@ fn rename_if_absent(src: &Path, dst: &Path) -> io::Result<()> {
     fs::rename(src, dst)
 }
 
-/// Move a part of a split vault to a name that only this program uses, in a single step.
+/// Move a previous part of a split vault to its backup name or back, in a single step.
 ///
 /// [`rename_noreplace`] adds a name and removes the other one where the disk cannot refuse to
 /// replace, such as NFS. A program that ends in between leaves both names, and the server can

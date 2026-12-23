@@ -1373,11 +1373,14 @@ impl SplitVolumeWriter {
     }
 
     fn commit(self, obsolete_old_parts: &[PathBuf]) -> Result<Vec<PathBuf>, StorageError> {
-        // The journal reserves the names of a replacement. A new vault gets the strictest check.
-        let rename = if obsolete_old_parts.is_empty() {
-            crate::atomic::rename_noreplace
-        } else {
-            crate::atomic::move_part
+        let rename = |from: &Path, to: &Path| {
+            let name = from.file_name().unwrap_or_default().to_string_lossy();
+            if name.starts_with(".rpm_tmp_") {
+                // A network server can do this late. It must never replace a restored part.
+                crate::atomic::rename_noreplace(from, to)
+            } else {
+                crate::atomic::move_part(from, to)
+            }
         };
         self.commit_with_ops(obsolete_old_parts, rename, |p| fs::remove_file(p))
     }
@@ -1971,6 +1974,26 @@ pub fn recover_split_volume_with_retry(journal_path: &Path) -> Result<SplitRecov
     recover_split_volume(journal_path)
 }
 
+/// Keep the journal until the restored parts stay in place.
+///
+/// The Linux client of NFS finishes a rename in the background after the program that asked for
+/// it was ended. It repeats the request after 0.1, 0.3, 0.7 and 1.5 seconds if a file is busy.
+fn settle(
+    remote: bool,
+    mut is_restored: impl FnMut() -> Result<bool, StorageError>,
+    mut wait: impl FnMut(std::time::Duration),
+) -> Result<(), StorageError> {
+    for round in 0..=if remote { 30 } else { 0 } {
+        if round > 0 {
+            wait(std::time::Duration::from_millis(100));
+        }
+        if !is_restored()? {
+            return Err(conflict().into());
+        }
+    }
+    Ok(())
+}
+
 /// Every new part is in place, so only the removal of the journal was missing.
 fn is_complete(j: &SplitCommitJournal, ids: &[PartId], prints: &[String]) -> io::Result<bool> {
     for (i, path) in j.promoted_targets.iter().enumerate() {
@@ -2097,13 +2120,27 @@ pub fn recover_split_volume(journal_path: &Path) -> Result<SplitRecovery, Storag
             restored += 1;
         }
     }
-    // A network server can finish a rename of the stopped program only now. Keep the journal
-    // until every previous part is back.
-    crate::atomic::refresh_dir(parent_or_dot(journal_path));
-    for (orig, _) in j.pairs.iter().filter(|_| !kept_new) {
-        if !regular_or_missing(orig)? {
-            return Err(conflict().into());
-        }
+    if !kept_new {
+        let dir = parent_or_dot(journal_path);
+        let is_restored = || {
+            crate::atomic::refresh_dir(dir);
+            for (orig, _) in &j.pairs {
+                if !regular_or_missing(orig)? {
+                    return Ok(false);
+                }
+            }
+            for target in j.promoted_targets.iter().skip(j.pairs.len()) {
+                if regular_or_missing(target)? {
+                    return Ok(false);
+                }
+            }
+            Ok(true)
+        };
+        settle(
+            crate::atomic::is_remote(dir),
+            is_restored,
+            std::thread::sleep,
+        )?;
     }
     drop(file);
     fs::remove_file(journal_path)?;
@@ -3211,6 +3248,27 @@ mod journal_guards {
             w.commit(&parts).unwrap();
             assert_eq!(fs::read(&parts[0]).unwrap(), b"next");
             assert_eq!(files(), 1);
+        }
+    }
+
+    #[test]
+    fn a_late_rename_on_a_network_drive_is_noticed_before_the_journal_is_removed() {
+        for (remote, late, waits, ok) in [
+            (false, None, 0, true),
+            (false, Some(0), 0, false),
+            (true, None, 30, true),
+            (true, Some(12), 12, false),
+        ] {
+            let (mut looks, mut waited) = (0, 0);
+            let result = settle(
+                remote,
+                || {
+                    looks += 1;
+                    Ok(late != Some(looks - 1))
+                },
+                |_| waited += 1,
+            );
+            assert_eq!((result.is_ok(), waited), (ok, waits));
         }
     }
 

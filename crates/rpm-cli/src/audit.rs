@@ -81,7 +81,7 @@ impl AuditArgs {
                 out,
                 concat!(
                     "Scanned {} | Healthy {} | Degraded {} | Repaired {} | Opaque {} | Corrupt {}",
-                    " | Missing parts {} | Journals {} | Leftover plaintext {} | Errors {} | Skipped symlinks {}"
+                    " | Missing parts {} | Journals {} | Leftover plaintext {} | Leftover encrypted {} | Errors {} | Skipped symlinks {}"
                 ),
                 r.scanned_count,
                 r.healthy_count,
@@ -92,6 +92,7 @@ impl AuditArgs {
                 r.missing_part_count,
                 r.journal_count,
                 r.leftover_count,
+                r.leftover_encrypted_count,
                 r.error_count,
                 r.skipped_symlinks
             )?;

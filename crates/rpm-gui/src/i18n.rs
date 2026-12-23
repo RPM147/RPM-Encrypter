@@ -1403,6 +1403,7 @@ pub fn audit_badge(status: rpm_storage::AuditStatus, lang: AppLanguage) -> &'sta
         Corrupt => ("Bozuk", "Corrupt"),
         InterruptedSplitJournal => ("Yarım işlem", "Split journal"),
         LeftoverPlaintext => ("Açık veri kalmış", "Leftover data"),
+        LeftoverEncrypted => ("Şifreli artık", "Encrypted copy"),
         RepairFailed => ("Onarım başarısız", "Repair failed"),
         IoError => ("G/Ç hatası", "I/O error"),
     };
@@ -1424,6 +1425,7 @@ pub fn audit_summary(r: &rpm_storage::AuditReport, lang: AppLanguage) -> String 
             "Eksik",
             "Günlük",
             "Kalmış açık veri",
+            "Kalmış şifreli kopya",
             "Hata",
             "Atlanan bağlantı",
         ],
@@ -1437,6 +1439,7 @@ pub fn audit_summary(r: &rpm_storage::AuditReport, lang: AppLanguage) -> String 
             "Missing",
             "Journals",
             "Leftover data",
+            "Leftover encrypted",
             "Errors",
             "Skipped links",
         ],
@@ -1453,12 +1456,19 @@ pub fn audit_summary(r: &rpm_storage::AuditReport, lang: AppLanguage) -> String 
             r.missing_part_count,
             r.journal_count,
             r.leftover_count,
+            r.leftover_encrypted_count,
             r.error_count,
             r.skipped_symlinks,
         ])
         .map(|(label, n)| format!("{label} {n}"))
         .collect::<Vec<_>>()
         .join(" · ")
+}
+
+/// A single staged file, not a folder of an unfinished extraction.
+fn is_leftover_file(path: &std::path::Path) -> bool {
+    path.file_name()
+        .is_some_and(|name| name.to_string_lossy().starts_with(".rpm_tmp_"))
 }
 
 pub fn audit_detail(entry: &rpm_storage::AuditEntry, lang: AppLanguage) -> String {
@@ -1484,6 +1494,14 @@ pub fn audit_detail(entry: &rpm_storage::AuditEntry, lang: AppLanguage) -> Strin
         OpaqueOrStealth => concat!(
             "Yalnızca boyut ve SHA-256. Gizli (Stealth) kasa, tanınmayan dosya ",
             "veya bozuk dosya imzası olabilir."
+        )
+        .into(),
+        LeftoverEncrypted => {
+            "Yarım kalmış şifreli kopya. Çalışan bir işlem yoksa silinebilir.".into()
+        }
+        LeftoverPlaintext if is_leftover_file(&entry.path) => concat!(
+            "Yarım kalmış dosya. Açık kurtarma kelimeleri veya anahtar içerebilir. ",
+            "Çalışan bir işlem yoksa kalıcı olarak silin, yalnızca Geri Dönüşüm Kutusu'na atmayın."
         )
         .into(),
         LeftoverPlaintext => concat!(

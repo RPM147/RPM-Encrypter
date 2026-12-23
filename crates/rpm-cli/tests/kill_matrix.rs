@@ -120,6 +120,24 @@ fn no_stray_plaintext(c: &Case) {
             }
         }
     }
+    let stages: Vec<_> = c
+        .files(".")
+        .into_iter()
+        .filter(|f| f.contains(".rpm_tmp_") && !f.contains(".rpm_unpack_"))
+        .collect();
+    if !stages.is_empty() {
+        let audit = c.run(&["audit", "."], &[]);
+        for stage in stages {
+            let name = stage.rsplit('/').next().unwrap();
+            assert!(
+                audit
+                    .out
+                    .lines()
+                    .any(|l| l.starts_with("LeftoverEncrypted") && l.contains(name)),
+                "{name} is not reported\n{audit}"
+            );
+        }
+    }
     if staging {
         let audit = c.run(&["audit", "."], &[]).fails();
         assert!(audit.out.contains(".rpm_unpack_"), "{audit}");

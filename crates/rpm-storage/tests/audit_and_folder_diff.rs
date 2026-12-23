@@ -190,6 +190,66 @@ fn audit_reports_leftover_staging_folders_without_touching_them() {
 }
 
 #[test]
+fn audit_tells_leftover_encrypted_copies_from_possible_secrets() {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path();
+    let standard = make(root, "a.vault", false, false);
+    let rs = make(root, "b.vault", true, false);
+    let files: [(&str, &[u8], Option<AuditStatus>); 9] = [
+        (
+            ".rpm_tmp_000000000001.part",
+            &standard[..40],
+            Some(LeftoverEncrypted),
+        ),
+        (
+            ".rpm_tmp_000000000002.part",
+            &rs[..40],
+            Some(LeftoverEncrypted),
+        ),
+        (".rpm_tmp_000000000003.part", b"", Some(LeftoverEncrypted)),
+        (
+            ".rpm_tmp_00000000000a.002.part",
+            b"\x01\x02",
+            Some(LeftoverEncrypted),
+        ),
+        (
+            ".rpm_tmp_00000000000b.part",
+            b"abandon ability able",
+            Some(LeftoverPlaintext),
+        ),
+        (".rpm_tmp_00000000000c.part", b"ab", Some(LeftoverPlaintext)),
+        // Names the program never creates.
+        (".rpm_tmp_notes.part", b"mine", None),
+        (".rpm_tmp_00000000000d.txt", b"mine", None),
+        (".rpm_tmp_00000000000d.x01.part", b"mine", None),
+    ];
+    for (name, bytes, _) in files {
+        fs::write(root.join(name), bytes).unwrap();
+    }
+    let r = scan(&[root.to_owned()], Default::default());
+    assert_eq!(
+        (r.leftover_encrypted_count, r.leftover_count),
+        (4, 2),
+        "{r:?}"
+    );
+    assert_eq!((r.healthy_count, r.entries.len()), (2, 8), "{r:?}");
+    for (name, bytes, status) in files {
+        let found = r.entries.iter().find(|e| e.path.ends_with(name));
+        assert_eq!(found.map(|e| e.status), status, "{name}");
+        assert!(found.is_none_or(|e| !e.message.contains("abandon")));
+        assert_eq!(fs::read(root.join(name)).unwrap(), bytes);
+    }
+    assert!(r.has_issues());
+
+    // An encrypted copy can also belong to a running command, so it is not an issue.
+    fs::remove_file(root.join(".rpm_tmp_00000000000b.part")).unwrap();
+    fs::remove_file(root.join(".rpm_tmp_00000000000c.part")).unwrap();
+    let r = scan(&[root.to_owned()], Default::default());
+    assert_eq!(r.leftover_encrypted_count, 4);
+    assert!(!r.has_issues());
+}
+
+#[test]
 fn cancelled_audit_returns_completed_repairs() {
     let tmp = tempfile::tempdir().unwrap();
     let path = tmp.path().join("bad.vault");

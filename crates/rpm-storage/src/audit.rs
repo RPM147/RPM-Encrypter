@@ -10,6 +10,7 @@ use serde::Serialize;
 use std::{
     collections::HashSet,
     fs,
+    io::Read,
     path::{Path, PathBuf},
     sync::{
         atomic::{AtomicBool, Ordering},
@@ -30,6 +31,7 @@ pub enum AuditStatus {
     Corrupt,
     InterruptedSplitJournal,
     LeftoverPlaintext,
+    LeftoverEncrypted,
     RepairFailed,
     IoError,
 }
@@ -85,6 +87,8 @@ pub struct AuditReport {
     pub missing_part_count: usize,
     pub journal_count: usize,
     pub leftover_count: usize,
+    /// Unfinished encrypted copies. They only take up space, so they are not an issue.
+    pub leftover_encrypted_count: usize,
     pub error_count: usize,
     pub skipped_symlinks: usize,
     pub entries: Vec<AuditEntry>,
@@ -118,6 +122,7 @@ impl AuditReport {
             Corrupt => self.corrupt_count += 1,
             InterruptedSplitJournal => self.journal_count += 1,
             LeftoverPlaintext => self.leftover_count += 1,
+            LeftoverEncrypted => self.leftover_encrypted_count += 1,
             RepairFailed | IoError => self.error_count += 1,
         }
         self.entries.push(entry);
@@ -131,6 +136,41 @@ fn cancelled(cancel: &AtomicBool) -> Result<(), StorageError> {
     } else {
         Ok(())
     }
+}
+
+/// What a stopped program left in a staging file, from its exact name and first bytes.
+/// `None` for any other file. Recovery words, key files and reports are staged under the same
+/// name as vaults, so everything that is not clearly encrypted counts as possible plaintext.
+fn leftover_stage(path: &Path, name: &str, len: u64) -> Option<(AuditStatus, String)> {
+    let id = name.strip_prefix(".rpm_tmp_")?.strip_suffix(".part")?;
+    let (hex, part) = match id.split_once('.') {
+        Some((hex, part)) => (hex, Some(part)),
+        None => (id, None),
+    };
+    let is_hex = |b: u8| b.is_ascii_digit() || (b'a'..=b'f').contains(&b);
+    if hex.len() != 12
+        || !hex.bytes().all(is_hex)
+        || part.is_some_and(|p| p.len() < 3 || !p.bytes().all(|b| b.is_ascii_digit()))
+    {
+        return None;
+    }
+    let mut magic = [0; 4];
+    let encrypted = part.is_some()
+        || len == 0
+        || fs::File::open(long_fs_path(path))
+            .and_then(|mut file| file.read_exact(&mut magic))
+            .is_ok_and(|()| magic == rpm_core::VAULT_MAGIC || magic == *b"RPMR");
+    Some(if encrypted {
+        (
+            LeftoverEncrypted,
+            "Unfinished encrypted copy. If no operation is running, it can be deleted.".into(),
+        )
+    } else {
+        (
+            LeftoverPlaintext,
+            "Unfinished file, may hold unencrypted recovery words or a key. If no operation is running, delete it permanently, not only to the Recycle Bin.".into(),
+        )
+    })
 }
 
 struct Target {
@@ -218,6 +258,17 @@ fn discover(
                 )),
             });
             continue;
+        }
+        if !explicit && meta.is_file() {
+            if let Some(finding) = leftover_stage(&path, &name, meta.len()) {
+                targets.push(Target {
+                    root,
+                    path,
+                    size: meta.len(),
+                    finding: Some(finding),
+                });
+                continue;
+            }
         }
         if !explicit
             && (name.starts_with(".rpm_tmp_")

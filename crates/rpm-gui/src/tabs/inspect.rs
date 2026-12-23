@@ -402,7 +402,9 @@ fn audit_results(
                                 HealthyStandard | HealthyReedSolomon | Repaired => {
                                     theme::semantic_ok(ui.visuals())
                                 }
-                                DegradedRepairable | OpaqueOrStealth => ui.visuals().warn_fg_color,
+                                DegradedRepairable | OpaqueOrStealth | LeftoverEncrypted => {
+                                    ui.visuals().warn_fg_color
+                                }
                                 _ => ui.visuals().error_fg_color,
                             };
                             let badge = crate::i18n::audit_badge(e.status, lang);

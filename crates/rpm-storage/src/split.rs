@@ -1406,6 +1406,7 @@ impl SplitVolumeWriter {
         }
 
         let mut finals = Vec::with_capacity(self.staged_parts.len());
+        crate::atomic::refresh_dir(&self.parent);
         // Do not complete a set with an adjacent part from another writer.
         let occupied = self.staged_parts.len().max(obsolete_old_parts.len());
         if is_there(&split_part_path(&self.base_target, occupied + 1))? {
@@ -1888,10 +1889,16 @@ fn validate_journal(jp: &Path, j: &mut SplitCommitJournal) -> Result<(), Storage
     for (i, (orig, bak)) in j.pairs.iter_mut().enumerate() {
         check_part(orig, i + 1)?;
         resolve(bak)?;
-        if *bak != split_backup_path(orig, id, i + 1)
-            || (!regular_or_missing(orig)? && !regular_or_missing(bak)?)
-        {
+        if *bak != split_backup_path(orig, id, i + 1) {
             return Err(bad_journal());
+        }
+        if !regular_or_missing(orig)? && !regular_or_missing(bak)? {
+            let name = orig.file_name().unwrap_or_default().to_string_lossy();
+            return Err(io::Error::new(
+                io::ErrorKind::NotFound,
+                format!("Neither this part nor its backup was found / Bu parça da yedeği de bulunamadı: {name}"),
+            )
+            .into());
         }
     }
     for (i, target) in j.promoted_targets.iter_mut().enumerate() {
@@ -1980,6 +1987,7 @@ fn is_complete(j: &SplitCommitJournal, ids: &[PartId], prints: &[String]) -> io:
 /// the previous version then remain as `.rpm_bak_*` files. Otherwise the previous version is
 /// restored and the new parts are removed.
 pub fn recover_split_volume(journal_path: &Path) -> Result<SplitRecovery, StorageError> {
+    crate::atomic::refresh_dir(parent_or_dot(journal_path));
     if !regular_or_missing(journal_path)? {
         return Ok(SplitRecovery::default());
     }
@@ -3186,6 +3194,44 @@ mod journal_guards {
             }
             assert_eq!(fs::read_dir(dir.path()).unwrap().count(), 3);
         }
+    }
+
+    #[test]
+    fn a_part_that_is_gone_is_named_and_nothing_changes() {
+        let dir = tempfile::tempdir().unwrap();
+        let base = dir.path().join("a.vault");
+        let parts: Vec<_> = (1..=2).map(|n| split_part_path(&base, n)).collect();
+        for p in &parts {
+            fs::write(p, b"old").unwrap();
+        }
+        let mut w = SplitVolumeWriter::new(&base, MIN_SPLIT_PART_SIZE, false, None).unwrap();
+        w.run_hex = publication_id(&base);
+        let id = w.run_hex.clone();
+        w.write_all(b"new").unwrap();
+        let mut moves = 0;
+        w.commit_with_ops(
+            &parts,
+            |a, b| {
+                moves += 1;
+                match moves {
+                    1 | 2 => fs::rename(a, b),
+                    _ => Err(io::ErrorKind::Other.into()),
+                }
+            },
+            |p| fs::remove_file(p),
+        )
+        .unwrap_err();
+        fs::remove_file(split_backup_path(&parts[1], &id, 2)).unwrap();
+        let journal = publication_path(&base);
+        // Not found is retried, because a network drive may only show an outdated folder.
+        match recover_split_volume(&journal).unwrap_err() {
+            StorageError::Io(err) => {
+                assert_eq!(err.kind(), io::ErrorKind::NotFound);
+                assert!(err.to_string().contains("a.vault.002"), "{err}");
+            }
+            other => panic!("{other}"),
+        }
+        assert!(journal.exists() && split_backup_path(&parts[0], &id, 1).exists());
     }
 
     #[test]

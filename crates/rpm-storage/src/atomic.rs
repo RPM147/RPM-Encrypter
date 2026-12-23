@@ -246,6 +246,33 @@ fn with_user_descriptor(
     apply(sd)
 }
 
+/// Ask a network server for the current state of a folder. After a program was ended in the
+/// middle of a change, the client can otherwise show outdated names for half a minute.
+pub(crate) fn refresh_dir(dir: &Path) {
+    #[cfg(target_os = "linux")]
+    {
+        use std::os::unix::ffi::OsStrExt;
+        let Ok(path) = std::ffi::CString::new(dir.as_os_str().as_bytes()) else {
+            return;
+        };
+        let mut info = std::mem::MaybeUninit::<libc::statx>::zeroed();
+        // SAFETY: `path` ends with NUL and `info` has room for the result, which is not used.
+        // Without the call the names are only older, so a failure does not matter.
+        unsafe {
+            libc::syscall(
+                libc::SYS_statx,
+                libc::AT_FDCWD,
+                path.as_ptr(),
+                libc::AT_STATX_FORCE_SYNC,
+                libc::STATX_BASIC_STATS,
+                info.as_mut_ptr(),
+            );
+        }
+    }
+    #[cfg(not(target_os = "linux"))]
+    let _ = dir;
+}
+
 /// Atomically rename `src` to `dst` without overwriting an existing destination.
 /// Returns `io::ErrorKind::AlreadyExists` if `dst` already exists.
 #[cfg(windows)]

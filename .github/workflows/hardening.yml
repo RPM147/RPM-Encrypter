@@ -204,12 +204,13 @@ jobs:
       - run: cargo test --locked -p rpm-cli --no-run
 
       - name: Create an NFS disk and an SSH disk without hard links
+        id: disks
         run: |
           set -eux
           sudo apt-get update -o Acquire::Retries=3
           sudo apt-get install -y -o Acquire::Retries=3 nfs-kernel-server nfs-common sshfs openssh-server
           sudo modprobe nfsd || { sudo apt-get install -y "linux-modules-extra-$(uname -r)"; sudo modprobe nfsd; }
-          sudo mkdir -p /disks/{nfs,sshfs,nfs-share,ssh-share}
+          sudo mkdir -p /disks/{nfs,nfs-share,ssh-share}
           sudo chown "$USER" /disks /disks/*
           echo '/disks/nfs-share localhost(rw,sync,no_subtree_check,insecure,fsid=1)' | sudo tee /etc/exports
           sudo systemctl restart nfs-kernel-server
@@ -220,11 +221,13 @@ jobs:
           chmod 600 ~/.ssh/authorized_keys
           chmod go-w ~
           sudo systemctl start ssh
-          sshfs -o disable_hardlink,StrictHostKeyChecking=accept-new,IdentityFile="$HOME/.ssh/rpmtest" "$USER@localhost:/disks/ssh-share" /disks/sshfs
+          # Ubuntu lets FUSE mount only below a few folders, such as the home folder.
+          mkdir ~/sshfs
+          sshfs -o disable_hardlink,StrictHostKeyChecking=accept-new,IdentityFile="$HOME/.ssh/rpmtest" "$USER@localhost:/disks/ssh-share" ~/sshfs
           findmnt -no FSTYPE /disks/nfs | grep -x nfs4
-          findmnt -no FSTYPE /disks/sshfs | grep -x fuse.sshfs
-          for fs in nfs sshfs; do echo x > "/disks/$fs/probe"; done
-          if ln /disks/sshfs/probe /disks/sshfs/probe2; then echo 'hard links are not off'; exit 1; fi
+          findmnt -no FSTYPE ~/sshfs | grep -x fuse.sshfs
+          for disk in /disks/nfs ~/sshfs; do echo x > "$disk/probe"; done
+          if ln ~/sshfs/probe ~/sshfs/probe2; then echo 'hard links are not off'; exit 1; fi
 
       - name: NFS
         shell: pwsh
@@ -232,11 +235,11 @@ jobs:
           RPM_TEST_SERVER: /disks/nfs-share
         run: ./scripts/test-on-disk.ps1 -Root /disks/nfs -Name 'Linux NFS'
       - name: SSH disk without hard links
-        if: ${{ !cancelled() }}
+        if: ${{ !cancelled() && steps.disks.outcome == 'success' }}
         shell: pwsh
         env:
           RPM_TEST_SERVER: /disks/ssh-share
-        run: ./scripts/test-on-disk.ps1 -Root /disks/sshfs -Name 'Linux SSHFS'
+        run: ./scripts/test-on-disk.ps1 -Root "$HOME/sshfs" -Name 'Linux SSHFS'
 
   full-disks:
     if: ${{ !inputs.only || inputs.only == 'full-disks' }}

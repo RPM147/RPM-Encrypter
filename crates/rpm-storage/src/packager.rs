@@ -1815,7 +1815,7 @@ mod tests {
         #[cfg(unix)]
         {
             use std::os::unix::fs::PermissionsExt;
-            let none = std::fs::Permissions::from_mode(0);
+            let none = std::fs::Permissions::from_mode(0o0);
             std::fs::set_permissions(&closed, none).unwrap();
             if std::fs::File::open(&closed).is_ok() {
                 return; // Root can read everything.

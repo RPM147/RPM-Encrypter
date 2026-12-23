@@ -152,12 +152,27 @@ fn recover(c: &Case) {
     }
 }
 
+/// The file list of a vault that is there from the first to the last byte.
+fn complete_vault(c: &Case, part: &str) -> Option<String> {
+    let whole = c.exists(part) && c.run(&["audit", part], &[]).out.contains("Healthy 1");
+    whole.then(|| {
+        c.listing(part, PW)
+            .or_else(|| c.listing(part, process::NEW_PW))
+            .expect("a complete vault opens")
+    })
+}
+
 fn split_recover(c: &Case, part: &str) {
+    let before = complete_vault(c, part);
     let result = c.run(&["split-recover", part], &[]);
     if result.code != Some(0) {
         compare_with_server(c, part);
     }
-    result.ok();
+    let result = result.ok();
+    if before.is_some() {
+        // The user may already rely on it.
+        assert_eq!(complete_vault(c, part), before, "{result}");
+    }
 }
 
 /// Print names that the client and the server (`RPM_TEST_SERVER`) do not agree on.

@@ -3724,16 +3724,22 @@ pub(crate) fn spawn_split_recover_scoped(
         }
         // Recovery only renames files. Once started it runs to the end.
         let update = match rpm_storage::recover_split_volume_with_retry(&journal) {
-            Ok((restored, first)) => {
-                let text = match lang {
-                    AppLanguage::Tr => {
+            Ok(done) => {
+                let restored = done.restored;
+                let text = match (lang, done.kept_new) {
+                    (AppLanguage::Tr, true) => "Yarım kalan işlem yeni kasayı tamamlamıştı, yeni kasa korundu. O işlemde verdiğiniz parolayla açılır. Yeni kurtarma sözcüklerini görmediyseniz kasayı yeniden güncelleyin.".to_owned(),
+                    (AppLanguage::En, true) => "The interrupted operation had already completed the new vault, so it was kept. It opens with the password of that operation. If you did not see new recovery words, update the vault again.".to_owned(),
+                    (AppLanguage::Tr, false) => {
                         format!("Yarım kalan işlem temizlendi. Geri yüklenen parça: {restored}")
                     }
-                    AppLanguage::En => {
+                    (AppLanguage::En, false) => {
                         format!("Interrupted operation cleaned up. Parts restored: {restored}")
                     }
                 };
-                match first {
+                if let Some(vault) = &done.vault {
+                    log_split_backups(vault, lang, &tx, &ctx, scope);
+                }
+                match done.vault {
                     Some(vault_path) => WorkerUpdate::RepairDone { text, vault_path },
                     None => WorkerUpdate::DecryptDone {
                         status: text,

@@ -77,7 +77,7 @@ pub use split::{
     path_is_within_dir, recover_split_journal, recover_split_volume,
     recover_split_volume_with_retry, split_part_path, split_vault_file, unique_split_base,
     validate_split_bounds, vault_display_stem, PathDedupKey, SplitDiscoveryCache, SplitVolumePart,
-    SplitVolumeReader, SplitVolumeSet, VaultReader, MAX_SPLIT_PARTS, MIN_SPLIT_PART_SIZE,
+    SplitVolumeReader, SplitVolumeSet, SplitRecovery, VaultReader, MAX_SPLIT_PARTS, MIN_SPLIT_PART_SIZE,
 };
 pub use wiper::{
     is_real_directory, FileIdentity, FileWipeOutcome, PackedFileRecord, PackedWipePlan,

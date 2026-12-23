@@ -389,7 +389,9 @@ pub enum Commands {
         #[arg(long, value_enum, default_value_t = ProgressMode::Auto)]
         progress: ProgressMode,
     },
-    /// Restore the previous parts of a split volume after an interrupted rekey, repair or update.
+    /// Finish or undo a rekey, repair, update or creation of a split volume that was interrupted.
+    ///
+    /// A complete new version is kept. Otherwise the previous parts are restored.
     SplitRecover {
         /// Any part, the path without .001, a .rpm_bak_* file or the .rpm_split_journal_*.json file.
         path: PathBuf,
@@ -2295,14 +2297,19 @@ where
                 return 1;
             };
             match rpm_storage::recover_split_volume_with_retry(&journal) {
-                Ok((restored, first)) => {
+                Ok(done) => {
                     let _ = writeln!(
                         stdout,
-                        "Recovery finished. Parts restored: {restored}. Journal removed: {}",
+                        "Recovery finished. Parts restored: {}. Journal removed: {}",
+                        done.restored,
                         journal.display()
                     );
-                    if let Some(first) = first {
+                    if done.kept_new {
+                        let _ = writeln!(stdout, "The interrupted command had already completed the new version, so it was kept. It opens with the password of that command. If you did not see its new recovery words, run update to issue new ones.");
+                    }
+                    if let Some(first) = done.vault {
                         let _ = writeln!(stdout, "Vault: {}", first.display());
+                        warn_split_backups(&first, stderr);
                     }
                     0
                 }

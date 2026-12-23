@@ -1512,7 +1512,7 @@ pub fn audit_detail(entry: &rpm_storage::AuditEntry, lang: AppLanguage) -> Strin
         .into(),
         InterruptedSplitJournal => concat!(
             "Parçalı kasaya yazma işlemi yarım kaldı. Yeni bir işlemden önce ",
-            "\"Parçaları kurtar\" düğmesiyle eski parçaları geri yükleyin."
+            "\"Parçaları kurtar\" düğmesine basın. Yeni kasa tamamsa korunur, değilse eskisi geri gelir."
         )
         .into(),
         MissingSplitPart | Corrupt | RepairFailed | IoError => {

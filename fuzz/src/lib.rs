@@ -236,6 +236,11 @@ pub fn split_journal(data: &[u8]) {
     let outside = files.remove(&*outside.to_string_lossy());
     assert_eq!(outside.as_deref(), Some(&b"keep"[..]));
     files.remove(&*dir.join(JOURNAL).to_string_lossy());
+    // A new version is removed only if it was not complete.
+    if restored.as_ref().is_ok_and(|done| done.kept_new) {
+        let new = files.values().filter(|d| *d == b"new").count();
+        assert_eq!(new, (layout >> 1 & 7).count_ones() as usize);
+    }
     // Backups are restored or stay. They are never deleted.
     let old = files.values().filter(|d| *d == b"old").count();
     assert_eq!(old, (layout >> 4 & 7).count_ones() as usize);
@@ -489,7 +494,8 @@ mod tests {
         }
         fs::write(dir.path().join("s.vault.001"), "new").unwrap();
         fs::write(dir.path().join(JOURNAL), journal).unwrap();
-        let (count, first) = recover_split_volume(&dir.path().join(JOURNAL)).unwrap();
-        assert_eq!((count, first), (3, Some(dir.path().join("s.vault.001"))));
+        let done = recover_split_volume(&dir.path().join(JOURNAL)).unwrap();
+        assert_eq!((done.restored, done.kept_new), (3, false));
+        assert_eq!(done.vault, Some(dir.path().join("s.vault.001")));
     }
 }

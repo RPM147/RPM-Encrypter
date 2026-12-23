@@ -1915,10 +1915,22 @@ pub fn find_split_journal(path: &Path) -> Option<PathBuf> {
     journal.is_file().then_some(journal)
 }
 
-/// Restore sibling volume backups after an interrupted replacement. An already
-/// completed recovery is a no-op. Validate *all* records before the first mutation.
+/// What [`recover_split_volume`] did.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct SplitRecovery {
+    /// Parts of the previous version that were put back.
+    pub restored: usize,
+    /// The new version was already complete, so it was kept.
+    pub kept_new: bool,
+    /// First part of the vault that is there now. `None` when nothing is left, such as after an
+    /// interrupted first creation.
+    pub vault: Option<PathBuf>,
+}
+
+/// Finish or undo an interrupted publication and return the number of restored parts. An
+/// already completed recovery is a no-op. Validate *all* records before the first mutation.
 pub fn recover_split_journal(journal_path: &Path) -> Result<usize, StorageError> {
-    recover_split_volume(journal_path).map(|(restored, _)| restored)
+    recover_split_volume(journal_path).map(|done| done.restored)
 }
 
 /// [`recover_split_volume`] for users, which also copes with outdated names on network drives.
@@ -1926,9 +1938,7 @@ pub fn recover_split_journal(journal_path: &Path) -> Result<usize, StorageError>
 /// A network client can show a file under its old name after the program was killed during the
 /// rename. It drops the old name a few seconds after the last use of the file, so the second
 /// pause is long and touches nothing. Every attempt starts with a full check.
-pub fn recover_split_volume_with_retry(
-    journal_path: &Path,
-) -> Result<(usize, Option<PathBuf>), StorageError> {
+pub fn recover_split_volume_with_retry(journal_path: &Path) -> Result<SplitRecovery, StorageError> {
     for delay in [100, 5000] {
         match recover_split_volume(journal_path) {
             Err(StorageError::Io(err))
@@ -1943,17 +1953,38 @@ pub fn recover_split_volume_with_retry(
     recover_split_volume(journal_path)
 }
 
-/// Like [`recover_split_journal`], and also returns the first part of the restored vault.
-/// It is `None` when nothing was left to restore, such as an interrupted first creation.
-pub fn recover_split_volume(journal_path: &Path) -> Result<(usize, Option<PathBuf>), StorageError> {
+/// Every new part is in place, so only the removal of the journal was missing.
+fn is_complete(j: &SplitCommitJournal, ids: &[PartId], prints: &[String]) -> io::Result<bool> {
+    for (i, path) in j.promoted_targets.iter().enumerate() {
+        match is_same_part(path, ids[i], prints.get(i)) {
+            Ok(true) => {}
+            Err(e) if e.kind() != io::ErrorKind::NotFound => return Err(e),
+            _ => return Ok(false),
+        }
+    }
+    // A previous part behind the last new one would still belong to the set.
+    for (orig, _) in j.pairs.iter().skip(j.promoted_targets.len()) {
+        if orig.try_exists()? {
+            return Ok(false);
+        }
+    }
+    Ok(true)
+}
+
+/// Like [`recover_split_journal`], and also tells which version is there now.
+///
+/// If the new version is complete it stays, because the user may already rely on it. Parts of
+/// the previous version then remain as `.rpm_bak_*` files. Otherwise the previous version is
+/// restored and the new parts are removed.
+pub fn recover_split_volume(journal_path: &Path) -> Result<SplitRecovery, StorageError> {
     if !regular_or_missing(journal_path)? {
-        return Ok((0, None));
+        return Ok(SplitRecovery::default());
     }
     let mut file = File::open(journal_path)?;
     crate::vault_lock::lock(&file)?;
     // The writer may have finished and removed its journal while we waited to open it.
     if !regular_or_missing(journal_path)? {
-        return Ok((0, None));
+        return Ok(SplitRecovery::default());
     }
     if current_id(journal_path)? != part_id(&file)? {
         return Err(conflict().into());
@@ -1982,6 +2013,7 @@ pub fn recover_split_volume(journal_path: &Path) -> Result<(usize, Option<PathBu
         .map(|(_, b)| regular_or_missing(b))
         .collect::<Result<Vec<_>, _>>()?;
     let mut restored = 0;
+    let mut kept_new = false;
     if let Some(ids) = &ids {
         let fits = |prints: &[String], parts: usize| prints.is_empty() || prints.len() == parts;
         if ids.len() != j.promoted_targets.len()
@@ -1991,6 +2023,9 @@ pub fn recover_split_volume(journal_path: &Path) -> Result<(usize, Option<PathBu
         {
             return Err(bad_journal());
         }
+        kept_new = is_complete(&j, ids, &prints)?;
+    }
+    if let Some(ids) = ids.as_ref().filter(|_| !kept_new) {
         for (i, (orig, bak)) in j.pairs.iter().enumerate() {
             let part = if present[i] { bak } else { orig };
             if !is_same_part(part, originals[i], original_prints.get(i))? {
@@ -2006,7 +2041,7 @@ pub fn recover_split_volume(journal_path: &Path) -> Result<(usize, Option<PathBu
             }
         }
     }
-    if j.pairs.is_empty() || present.iter().any(|v| *v) {
+    if !kept_new && (j.pairs.is_empty() || present.iter().any(|v| *v)) {
         for (i, target) in j.promoted_targets.iter().enumerate() {
             if present.get(i).copied().unwrap_or(true) && regular_or_missing(target)? {
                 fs::remove_file(target)?;
@@ -2021,7 +2056,7 @@ pub fn recover_split_volume(journal_path: &Path) -> Result<(usize, Option<PathBu
     }
     // A network server can finish a rename of the stopped program only now. Keep the journal
     // until every previous part is back.
-    for (orig, _) in &j.pairs {
+    for (orig, _) in j.pairs.iter().filter(|_| !kept_new) {
         if !regular_or_missing(orig)? {
             return Err(conflict().into());
         }
@@ -2031,11 +2066,15 @@ pub fn recover_split_volume(journal_path: &Path) -> Result<(usize, Option<PathBu
     #[cfg(unix)]
     crate::atomic::sync_parent_dir(parent_or_dot(journal_path));
     // Keep the caller's spelling of the folder. Validation resolves it to an absolute path.
-    let first = j.promoted_targets[0]
+    let vault = j.promoted_targets[0]
         .file_name()
         .map(|name| parent_or_dot(journal_path).join(name))
         .filter(|path| path.is_file());
-    Ok((restored, first))
+    Ok(SplitRecovery {
+        restored,
+        kept_new,
+        vault,
+    })
 }
 
 impl Write for SplitVolumeWriter {
@@ -2722,7 +2761,10 @@ mod tests {
         assert!(checked);
         assert_eq!(fs::read(&part).unwrap(), b"new");
         assert_eq!(find_split_journal(&part), None);
-        assert_eq!(recover_split_volume(&journal).unwrap(), (0, None));
+        assert_eq!(
+            recover_split_volume(&journal).unwrap(),
+            SplitRecovery::default()
+        );
     }
 
     #[test]
@@ -2988,6 +3030,119 @@ mod journal_guards {
         recover_split_journal(&journal).unwrap_err();
         assert_eq!(fs::read(&part).unwrap(), b"foreign");
         assert!(journal.exists());
+    }
+
+    #[test]
+    fn a_complete_new_version_is_kept_and_nothing_is_deleted() {
+        for old in [0, 1, 3] {
+            for (reconnected, missing) in [(false, None), (true, None), (false, Some(2))] {
+                let dir = tempfile::tempdir().unwrap();
+                let base = dir.path().join("a.vault");
+                let parts: Vec<_> = (1..=old).map(|n| split_part_path(&base, n)).collect();
+                for (n, p) in parts.iter().enumerate() {
+                    fs::write(p, format!("old{n}")).unwrap();
+                }
+                let mut w =
+                    SplitVolumeWriter::new(&base, MIN_SPLIT_PART_SIZE, false, None).unwrap();
+                w.run_hex = publication_id(&base);
+                let data = vec![7; MIN_SPLIT_PART_SIZE as usize + 5];
+                w.write_all(&data).unwrap();
+                // The program ends when only the journal is left to remove.
+                w.commit_with_ops(
+                    &parts,
+                    |a, b| fs::rename(a, b),
+                    |_| Err(io::ErrorKind::PermissionDenied.into()),
+                )
+                .unwrap_err();
+                let other = tempfile::tempdir().unwrap();
+                let base = if reconnected {
+                    for entry in fs::read_dir(dir.path()).unwrap() {
+                        let entry = entry.unwrap();
+                        fs::copy(entry.path(), other.path().join(entry.file_name())).unwrap();
+                    }
+                    other.path().join("a.vault")
+                } else {
+                    base
+                };
+                if let Some(n) = missing {
+                    fs::remove_file(split_part_path(&base, n)).unwrap();
+                }
+                let journal = publication_path(&base);
+                let first = split_part_path(&base, 1);
+                let done = recover_split_volume(&journal).unwrap();
+                assert!(!journal.exists());
+                let names = |text: &str| {
+                    let entries = fs::read_dir(base.parent().unwrap()).unwrap();
+                    entries
+                        .filter(|e| {
+                            let name = e.as_ref().unwrap().file_name();
+                            name.to_string_lossy().contains(text)
+                        })
+                        .count()
+                };
+                if missing.is_some() {
+                    // The new version is not complete, so the previous one comes back.
+                    let vault = (old > 0).then_some(first);
+                    let restored = old;
+                    let expected = SplitRecovery {
+                        restored,
+                        kept_new: false,
+                        vault,
+                    };
+                    assert_eq!(done, expected);
+                    assert_eq!((names("a.vault"), names(".rpm_bak_")), (old, 0));
+                    continue;
+                }
+                let expected = SplitRecovery {
+                    restored: 0,
+                    kept_new: true,
+                    vault: Some(first.clone()),
+                };
+                assert_eq!(done, expected, "{old} {reconnected}");
+                let set = discover_split_parts(&first).unwrap().unwrap();
+                let mut now = Vec::new();
+                SplitVolumeReader::new(set).read_to_end(&mut now).unwrap();
+                assert!(now == data, "{old} {reconnected}");
+                assert_eq!(names(".rpm_bak_"), old);
+                assert_eq!(leftover_split_backups(&first).unwrap().len(), old);
+
+                // The next replacement works and cleans up.
+                let parts = [split_part_path(&base, 1), split_part_path(&base, 2)];
+                let mut w =
+                    SplitVolumeWriter::new(&base, MIN_SPLIT_PART_SIZE, false, None).unwrap();
+                w.run_hex = publication_id(&base);
+                w.write_all(b"next").unwrap();
+                w.commit(&parts).unwrap();
+                assert_eq!(fs::read(&first).unwrap(), b"next");
+                assert_eq!(fs::read_dir(base.parent().unwrap()).unwrap().count(), 1);
+            }
+        }
+    }
+
+    #[test]
+    fn a_previous_part_behind_the_new_ones_means_the_new_version_is_not_complete() {
+        let dir = tempfile::tempdir().unwrap();
+        let base = dir.path().join("a.vault");
+        let parts = [split_part_path(&base, 1), split_part_path(&base, 2)];
+        for p in &parts {
+            fs::write(p, b"old").unwrap();
+        }
+        let mut w = SplitVolumeWriter::new(&base, MIN_SPLIT_PART_SIZE, false, None).unwrap();
+        w.run_hex = publication_id(&base);
+        w.write_all(b"new").unwrap();
+        let id = w.run_hex.clone();
+        w.commit_with_ops(
+            &parts,
+            |a, b| fs::rename(a, b),
+            |_| Err(io::ErrorKind::PermissionDenied.into()),
+        )
+        .unwrap_err();
+        fs::rename(split_backup_path(&parts[1], &id, 2), &parts[1]).unwrap();
+        let done = recover_split_volume(&publication_path(&base)).unwrap();
+        assert_eq!((done.restored, done.kept_new), (1, false));
+        for p in &parts {
+            assert_eq!(fs::read(p).unwrap(), b"old");
+        }
     }
 
     #[test]

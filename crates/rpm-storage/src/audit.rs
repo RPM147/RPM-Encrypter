@@ -334,7 +334,7 @@ fn discover(
         if journal {
             target.finding = Some((
                 InterruptedSplitJournal,
-                "Interrupted split publication. Restore the parts with split-recover <this journal> before further writes.".into(),
+                "Interrupted split publication. Run split-recover <this journal> before further writes.".into(),
             ));
         } else {
             match cache.discover(&target.path) {

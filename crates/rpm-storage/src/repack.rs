@@ -68,6 +68,7 @@ pub struct VaultUpdateOptions<'a> {
     pub allow_expensive_kdf: rpm_core::header::KdfPolicy<'a>,
     /// Only honored by the custom test entry point.
     pub stealth_kdf: &'a KdfParams,
+    pub on_low_space: crate::OnLowSpace<'a>,
     pub progress: Arc<dyn Fn(u64, u64) + Send + Sync>,
     pub cancel: Arc<AtomicBool>,
 }
@@ -94,6 +95,7 @@ impl<'a> VaultUpdateOptions<'a> {
             threads: 0,
             allow_expensive_kdf: false.into(),
             stealth_kdf: &STEALTH_KDF_PARAMS,
+            on_low_space: None,
             progress: Arc::new(|_, _| {}),
             cancel: Arc::new(AtomicBool::new(false)),
         }
@@ -1018,6 +1020,19 @@ pub fn update_vault_v5_with_stealth_kdf(opts: VaultUpdateOptions<'_>) -> Result<
     }
     if opts.cancel.load(Relaxed) {
         return Err(StorageError::Cancelled);
+    }
+    if let Some(note) = opts.on_low_space {
+        let needed = crate::space::vault_size(
+            plan.target.original_size,
+            plan.target.files.len() as u64,
+            None,
+            info.has_reed_solomon,
+        );
+        let output = opts.output_path.unwrap_or(opts.vault_path);
+        let in_place = opts.output_path.is_none();
+        if let Some(low) = crate::space::check(output, needed, info.compressed, in_place) {
+            note(low);
+        }
     }
     let mut completed = None;
     let run = |out: &mut dyn Write| {

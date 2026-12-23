@@ -34,6 +34,7 @@ fn settings(filter: &PathFilterConfig) -> EncryptRunOptions<'_> {
         threads: 1,
         capture_wipe_plan: true,
         allow_custom_stealth_kdf: false,
+        on_low_space: None,
     }
 }
 
@@ -220,6 +221,7 @@ fn hidden_vault_rejects_a_file_shared_through_a_hard_link() {
                 threads: 1,
                 capture_wipe_plan: false,
                 allow_custom_stealth_kdf: true,
+                on_low_space: None,
             },
             std::sync::Arc::new(|_, _| {}),
             Default::default(),

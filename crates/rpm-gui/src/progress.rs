@@ -123,23 +123,7 @@ impl TransferMeter {
     }
 }
 
-/// Format a byte count using binary IEC units (`B`, `KiB`, `MiB`, `GiB`).
-pub fn format_bytes(bytes: u64) -> String {
-    const KIB: f64 = 1024.0;
-    const MIB: f64 = 1024.0 * 1024.0;
-    const GIB: f64 = 1024.0 * 1024.0 * 1024.0;
-
-    let b = bytes as f64;
-    if b < KIB {
-        format!("{bytes} B")
-    } else if b < MIB {
-        format!("{:.1} KiB", b / KIB)
-    } else if b < GIB {
-        format!("{:.1} MiB", b / MIB)
-    } else {
-        format!("{:.2} GiB", b / GIB)
-    }
-}
+pub use rpm_storage::format_bytes;
 
 /// Format throughput in bytes/second using binary IEC rate units.
 pub fn format_rate(bps: f64) -> String {

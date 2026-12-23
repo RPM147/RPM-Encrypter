@@ -27,6 +27,7 @@ use crate::packager::{
     OutputExclusion, UnpackLimits,
 };
 use crate::pipe::bounded_pipe;
+use crate::space::{self, OnLowSpace};
 use crate::split::{
     discover_split_parts, open_vault_reader, path_conflicts_with_split_set, path_is_within_dir,
     validate_split_bounds, vault_display_stem, write_split_vault,
@@ -314,15 +315,27 @@ pub struct EncryptRunOptions<'a> {
     pub capture_wipe_plan: bool,
     #[doc(hidden)]
     pub allow_custom_stealth_kdf: bool,
+    pub on_low_space: OnLowSpace<'a>,
+}
+/// Estimated size of a new vault, known once the sources are listed.
+struct OutputSize {
+    bytes: u64,
+    up_to: bool,
 }
 impl EncryptRunOptions<'_> {
     fn write(
         &self,
         out: &Path,
+        size: OutputSize,
         stealth: bool,
         exclusion: Arc<OutputExclusion>,
         run: &mut dyn FnMut(&mut dyn Write) -> Result<(), StorageError>,
     ) -> Result<Vec<PathBuf>, StorageError> {
+        if let Some(note) = self.on_low_space {
+            if let Some(low) = space::check(out, size.bytes, size.up_to, false) {
+                note(low);
+            }
+        }
         if let Some(bytes) = self.split_part_bytes {
             write_split_vault(out, bytes, stealth, Some(exclusion), |w| run(w))
         } else {
@@ -363,8 +376,8 @@ pub fn encrypt_sources_v5_with_filter(
         progress,
         cancel,
         on_skip,
-        |exclusion, run| {
-            outputs = settings.write(out, opts.stealth, exclusion, run)?;
+        |size, exclusion, run| {
+            outputs = settings.write(out, size, opts.stealth, exclusion, run)?;
             Ok(())
         },
     )?;
@@ -398,8 +411,8 @@ pub fn encrypt_hidden_sources_v5_with_filter(
         progress,
         cancel,
         on_skip,
-        |exclusion, run| {
-            outputs = settings.write(out, opts.stealth, exclusion, run)?;
+        |size, exclusion, run| {
+            outputs = settings.write(out, size, opts.stealth, exclusion, run)?;
             Ok(())
         },
     )?;
@@ -431,6 +444,7 @@ fn encrypt_sources_v5_with_sink<F>(
 >
 where
     F: FnOnce(
+        OutputSize,
         Arc<OutputExclusion>,
         &mut dyn FnMut(&mut dyn Write) -> Result<(), StorageError>,
     ) -> Result<(), StorageError>,
@@ -554,7 +568,16 @@ where
         }
     };
 
-    write_sink(exclusion, &mut run_enc)?;
+    let size = OutputSize {
+        bytes: space::vault_size(
+            total_expected,
+            metadata.file_count,
+            opts.container_size_bytes,
+            opts.reed_solomon,
+        ),
+        up_to: opts.compressed && opts.container_size_bytes.is_none(),
+    };
+    write_sink(size, exclusion, &mut run_enc)?;
     if !cancel.load(Ordering::Relaxed) {
         progress(total_expected, total_expected);
     }
@@ -614,7 +637,7 @@ pub fn encrypt_sources_v5_with_threads(
         progress,
         cancel,
         on_skip,
-        |exclusion, run| write_vault(out_vault, opts.stealth, Some(&exclusion), |w| run(w)),
+        |_, exclusion, run| write_vault(out_vault, opts.stealth, Some(&exclusion), |w| run(w)),
     )?;
     Ok((summary, meta))
 }
@@ -671,7 +694,7 @@ pub fn encrypt_sources_v5_with_threads_for_wipe(
         progress,
         cancel,
         on_skip,
-        |exclusion, run| write_vault(out_vault, opts.stealth, Some(&exclusion), |w| run(w)),
+        |_, exclusion, run| write_vault(out_vault, opts.stealth, Some(&exclusion), |w| run(w)),
     )
 }
 
@@ -708,7 +731,7 @@ pub fn encrypt_sources_v5_with_threads_custom_stealth_kdf(
         progress,
         cancel,
         on_skip,
-        |exclusion, run| write_vault(out_vault, opts.stealth, Some(&exclusion), |w| run(w)),
+        |_, exclusion, run| write_vault(out_vault, opts.stealth, Some(&exclusion), |w| run(w)),
     )
 }
 
@@ -764,7 +787,7 @@ pub fn encrypt_sources_v5_split_with_threads(
         progress,
         cancel,
         on_skip,
-        |exclusion, run| {
+        |_, exclusion, run| {
             created_parts = write_split_vault(
                 out_vault_base,
                 part_size_bytes,
@@ -841,7 +864,7 @@ pub fn encrypt_sources_v5_split_with_threads_for_wipe(
         progress,
         cancel,
         on_skip,
-        |exclusion, run| {
+        |_, exclusion, run| {
             created_parts = write_split_vault(
                 out_vault_base,
                 part_size_bytes,
@@ -891,7 +914,7 @@ pub fn encrypt_sources_v5_split_with_threads_custom_stealth_kdf(
         progress,
         cancel,
         on_skip,
-        |exclusion, run| {
+        |_, exclusion, run| {
             created_parts = write_split_vault(
                 out_vault_base,
                 part_size_bytes,
@@ -933,6 +956,7 @@ fn encrypt_hidden_sources_v5_with_sink<F>(
 >
 where
     F: FnOnce(
+        OutputSize,
         Arc<OutputExclusion>,
         &mut dyn FnMut(&mut dyn Write) -> Result<(), StorageError>,
     ) -> Result<(), StorageError>,
@@ -1121,7 +1145,11 @@ where
         Ok(())
     };
 
-    write_sink(exclusion, &mut run_enc)?;
+    let size = OutputSize {
+        bytes: space::vault_size(0, 0, Some(opts.container_size_bytes), opts.reed_solomon),
+        up_to: false,
+    };
+    write_sink(size, exclusion, &mut run_enc)?;
     if !cancel.load(Ordering::Relaxed) {
         progress(total_expected, total_expected);
     }
@@ -1200,7 +1228,7 @@ pub fn encrypt_hidden_sources_v5_with_threads(
         progress,
         cancel,
         on_skip,
-        |exclusion, run| write_vault(out_vault, opts.stealth, Some(&exclusion), |w| run(w)),
+        |_, exclusion, run| write_vault(out_vault, opts.stealth, Some(&exclusion), |w| run(w)),
     )?;
     Ok((summary, decoy_meta, hidden_meta))
 }
@@ -1282,7 +1310,7 @@ pub fn encrypt_hidden_sources_v5_with_threads_for_wipe(
         progress,
         cancel,
         on_skip,
-        |exclusion, run| write_vault(out_vault, opts.stealth, Some(&exclusion), |w| run(w)),
+        |_, exclusion, run| write_vault(out_vault, opts.stealth, Some(&exclusion), |w| run(w)),
     )
 }
 
@@ -1324,7 +1352,7 @@ pub fn encrypt_hidden_sources_v5_with_threads_custom_stealth_kdf(
         progress,
         cancel,
         on_skip,
-        |exclusion, run| write_vault(out_vault, opts.stealth, Some(&exclusion), |w| run(w)),
+        |_, exclusion, run| write_vault(out_vault, opts.stealth, Some(&exclusion), |w| run(w)),
     )
 }
 
@@ -1403,7 +1431,7 @@ pub fn encrypt_hidden_sources_v5_split_with_threads(
         progress,
         cancel,
         on_skip,
-        |exclusion, run| {
+        |_, exclusion, run| {
             created_parts = write_split_vault(
                 out_vault_base,
                 part_size_bytes,
@@ -1501,7 +1529,7 @@ pub fn encrypt_hidden_sources_v5_split_with_threads_for_wipe(
             progress,
             cancel,
             on_skip,
-            |exclusion, run| {
+            |_, exclusion, run| {
                 created_parts = write_split_vault(
                     out_vault_base,
                     part_size_bytes,
@@ -1554,7 +1582,7 @@ pub fn encrypt_hidden_sources_v5_split_with_threads_custom_stealth_kdf(
             progress,
             cancel,
             on_skip,
-            |exclusion, run| {
+            |_, exclusion, run| {
                 created_parts = write_split_vault(
                     out_vault_base,
                     part_size_bytes,
@@ -1674,6 +1702,7 @@ pub fn decrypt_vault_v5_with_stealth_kdf_and_threads(
         stealth_kdf,
         threads,
         false,
+        None,
         progress,
         cancel,
     )
@@ -1688,6 +1717,7 @@ pub fn decrypt_vault_v5_with_options<'a>(
     stealth_kdf: &KdfParams,
     threads: usize,
     allow_expensive_kdf: impl Into<rpm_core::header::KdfPolicy<'a>>,
+    on_low_space: OnLowSpace<'_>,
     progress: Arc<dyn Fn(u64, u64) + Send + Sync>,
     cancel: Arc<AtomicBool>,
 ) -> Result<DecryptSummary, StorageError> {
@@ -1702,6 +1732,7 @@ pub fn decrypt_vault_v5_with_options<'a>(
         stealth_kdf,
         threads,
         allow_expensive_kdf,
+        on_low_space,
         progress,
         cancel,
     )
@@ -1717,6 +1748,7 @@ pub fn decrypt_vault_v5_with_selector<'a>(
     stealth_kdf: &KdfParams,
     threads: usize,
     allow_expensive_kdf: impl Into<rpm_core::header::KdfPolicy<'a>>,
+    on_low_space: OnLowSpace<'_>,
     progress: Arc<dyn Fn(u64, u64) + Send + Sync>,
     cancel: Arc<AtomicBool>,
 ) -> Result<DecryptSummary, StorageError> {
@@ -1739,6 +1771,19 @@ pub fn decrypt_vault_v5_with_selector<'a>(
 
     let total_expected = metadata.original_size;
     let compressed = unlocked.is_compressed();
+    if let Some(note) = on_low_space {
+        let needed = match &selected_owned {
+            Some(selector) => metadata
+                .files
+                .iter()
+                .filter(|f| selector.matches_entry(&f.path, false))
+                .fold(0, |sum: u64, f| sum.saturating_add(f.size)),
+            None => total_expected,
+        };
+        if let Some(low) = space::check(output_root, needed, false, false) {
+            note(low);
+        }
+    }
 
     struct DecryptStagingGuard {
         staging_dir: Option<PathBuf>,

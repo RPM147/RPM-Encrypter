@@ -274,6 +274,9 @@ impl UpdateArgs {
         opts.cancel = Arc::clone(&cancel);
         let reporter = CliProgressReporter::new(self.runtime.progress, tty, "Updating");
         opts.progress = reporter.callback();
+        let warnings = std::cell::RefCell::new(&mut *stderr);
+        let on_low_space = |low| super::warn_low_space(&mut **warnings.borrow_mut(), Some(low));
+        opts.on_low_space = Some(&on_low_space);
         let result = if *kdf == rpm_core::STEALTH_KDF_PARAMS {
             rpm_storage::update_vault_v5(opts)
         } else {

@@ -40,6 +40,8 @@ pub use report_export::{
 #[cfg(windows)]
 mod console;
 pub mod shell_integration;
+pub mod space;
+pub use space::{format_bytes, low_space_for_copy, LowSpace, OnLowSpace};
 pub mod split;
 mod vault_lock;
 #[cfg(windows)]

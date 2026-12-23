@@ -427,6 +427,8 @@ pub enum WorkerUpdate {
     },
     Progress(TransferSnapshot),
     Log(String),
+    /// Shown in the status bar of the running job and kept in the log.
+    Notice(String),
     UpdateDone {
         summary: String,
         status: String,

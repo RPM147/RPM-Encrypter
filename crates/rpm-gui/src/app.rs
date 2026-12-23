@@ -202,6 +202,12 @@ impl RpmApp {
                     }
                 }
                 WorkerUpdate::Log(line) => self.state.push_log(line),
+                WorkerUpdate::Notice(line) => {
+                    if self.state.busy && !self.is_active_job_cancelled() {
+                        self.state.set_status(line.clone(), false);
+                    }
+                    self.state.push_log(line);
+                }
                 WorkerUpdate::UpdateDone {
                     summary,
                     status,
@@ -1480,6 +1486,29 @@ mod preview_tests {
         }
         assert!(heights.iter().all(|h| *h < 100.0), "{heights:?}");
         assert_eq!(heights[5], heights[29]);
+    }
+
+    #[test]
+    fn low_space_notice_stays_in_the_status_bar_of_the_running_job() {
+        let ctx = egui::Context::default();
+        let mut app = isolated_app();
+        let (scope, _) = app.state.begin_transfer_job("working", &app.cancel.clone());
+        let notice = |text: &str| WorkerUpdate::Scoped {
+            epoch: scope.epoch,
+            job_id: scope.job_id,
+            update: Box::new(WorkerUpdate::Notice(text.into())),
+        };
+        app.tx.send(notice("low space")).unwrap();
+        app.drain_updates(&ctx);
+        assert!(app.state.busy && !app.state.is_error);
+        assert_eq!(app.state.status, "low space");
+        assert_eq!(app.state.logs, ["low space"]);
+
+        app.request_cancel();
+        let cancelling = app.state.status.clone();
+        app.tx.send(notice("late")).unwrap();
+        app.drain_updates(&ctx);
+        assert_eq!(app.state.status, cancelling);
     }
 
     #[test]

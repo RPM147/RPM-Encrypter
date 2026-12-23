@@ -19,10 +19,10 @@ use rpm_storage::{
     check_compartment_sources, check_vault_integrity_with_parts_threads_and_cancel,
     check_wipe_targets, decrypt_vault_v5_with_options, discover_split_parts,
     encrypt_hidden_sources_v5_with_filter, encrypt_sources_v5_with_filter,
-    extract_entry_to_memory_v5_with_options, join_vault_parts_with_overwrite, open_vault_reader,
-    rekey_vault_v5_with_policy, repair_vault_v5_with_threads, split_vault_file, unique_path,
-    unique_split_base, verify_encrypted_vault_for_wipe, EncryptRunOptions, PackedWipePlan,
-    PathFilterConfig, SecureWiper, StorageError, WipePreservedReason, WipeReport,
+    extract_entry_to_memory_v5_with_options, join_vault_parts_with_overwrite, low_space_for_copy,
+    open_vault_reader, rekey_vault_v5_with_policy, repair_vault_v5_with_threads, split_vault_file,
+    unique_path, unique_split_base, verify_encrypted_vault_for_wipe, EncryptRunOptions, LowSpace,
+    PackedWipePlan, PathFilterConfig, SecureWiper, StorageError, WipePreservedReason, WipeReport,
 };
 use zeroize::Zeroizing;
 
@@ -56,6 +56,16 @@ fn send_scoped(
     };
     let _ = tx.send(wrapped);
     ctx.request_repaint();
+}
+
+/// Warns in the status bar while the job runs, so the user can still cancel it.
+fn low_space_notice<'a>(
+    lang: AppLanguage,
+    tx: &'a mpsc::Sender<WorkerUpdate>,
+    ctx: &'a egui::Context,
+    scope: Option<WorkerScope>,
+) -> impl Fn(LowSpace) + 'a {
+    move |low| send_scoped(tx, ctx, scope, WorkerUpdate::Notice(low.message(lang)))
 }
 
 fn log_unmatched_excludes(
@@ -1177,12 +1187,14 @@ pub(crate) fn spawn_encrypt_scoped_with_keyfile_hash(
             send_scoped(&tx_skip, &ctx_skip, scope, WorkerUpdate::Log(line));
         };
 
+        let on_low_space = low_space_notice(lang, &tx, &ctx, scope);
         let settings = EncryptRunOptions {
             filter: &filter,
             split_part_bytes,
             threads,
             capture_wipe_plan: secure_wipe,
             allow_custom_stealth_kdf: false,
+            on_low_space: Some(&on_low_space),
         };
         let res = encrypt_sources_v5_with_filter(
             &sources,
@@ -1661,12 +1673,14 @@ pub(crate) fn spawn_encrypt_hidden_scoped_with_keyfile_hashes(
             send_scoped(&tx_skip, &ctx_skip, scope, WorkerUpdate::Log(line));
         };
 
+        let on_low_space = low_space_notice(lang, &tx, &ctx, scope);
         let settings = EncryptRunOptions {
             filter: &filter,
             split_part_bytes,
             threads,
             capture_wipe_plan: secure_wipe,
             allow_custom_stealth_kdf: false,
+            on_low_space: Some(&on_low_space),
         };
         let res = encrypt_hidden_sources_v5_with_filter(
             &decoy_sources,
@@ -1955,6 +1969,7 @@ pub(crate) fn spawn_decrypt_scoped_with_options(
             let item = (total > 1).then_some((ok_count + 1, total));
             let progress = make_progress_cb(tx.clone(), ctx.clone(), scope, item);
 
+            let on_low_space = low_space_notice(lang, &tx, &ctx, scope);
             match decrypt_vault_v5_with_options(
                 vault,
                 &root_out,
@@ -1963,6 +1978,7 @@ pub(crate) fn spawn_decrypt_scoped_with_options(
                 &rpm_core::STEALTH_KDF_PARAMS,
                 threads,
                 rpm_core::header::KdfPolicy::Interactive(&approvals[0]),
+                Some(&on_low_space),
                 progress,
                 Arc::clone(&cancel),
             ) {
@@ -2900,6 +2916,7 @@ pub(crate) fn spawn_selective_extract_scoped_with_options(
                 return;
             }
         };
+        let on_low_space = low_space_notice(lang, &tx, &ctx, scope);
         match rpm_storage::workflow::decrypt_vault_v5_with_selector(
             &vault,
             &root_out,
@@ -2908,6 +2925,7 @@ pub(crate) fn spawn_selective_extract_scoped_with_options(
             &rpm_core::STEALTH_KDF_PARAMS,
             threads,
             rpm_core::header::KdfPolicy::Interactive(&approvals[0]),
+            Some(&on_low_space),
             progress,
             Arc::clone(&cancel),
         ) {
@@ -3111,6 +3129,9 @@ pub(crate) fn spawn_rekey_scoped_with_options(
             }
         };
 
+        if let Some(low) = low_space_for_copy(&primary_vault, None, true) {
+            low_space_notice(lang, &tx, &ctx, scope)(low);
+        }
         match rekey_vault_v5_with_policy(
             &primary_vault,
             old_password.as_bytes(),
@@ -3444,6 +3465,9 @@ pub(crate) fn spawn_repair_scoped(
         } else {
             path
         };
+        if let Some(low) = low_space_for_copy(&primary_path, None, true) {
+            low_space_notice(lang, &tx, &ctx, scope)(low);
+        }
         let msg =
             match repair_vault_v5_with_threads(&primary_path, None, threads, Arc::clone(&cancel)) {
                 Ok(r) => WorkerUpdate::RepairDone {
@@ -3630,6 +3654,9 @@ pub(crate) fn spawn_split_vault_scoped(
             return;
         }
         let progress = make_progress_cb(tx.clone(), ctx.clone(), scope, None);
+        if let Some(low) = low_space_for_copy(&vault, output_dir.as_deref(), false) {
+            low_space_notice(lang, &tx, &ctx, scope)(low);
+        }
         match split_vault_file(
             &vault,
             output_dir.as_deref(),
@@ -3745,6 +3772,9 @@ pub(crate) fn spawn_join_vault_scoped(
             return;
         }
         let progress = make_progress_cb(tx.clone(), ctx.clone(), scope, None);
+        if let Some(low) = low_space_for_copy(&part, output_path.as_deref(), false) {
+            low_space_notice(lang, &tx, &ctx, scope)(low);
+        }
         match join_vault_parts_with_overwrite(
             &part,
             output_path.as_deref(),
@@ -4644,6 +4674,8 @@ pub(crate) fn spawn_update_scoped(
         opts.threads = threads;
         opts.progress = make_progress_cb(tx.clone(), ctx.clone(), scope, None);
         opts.cancel = cancel.clone();
+        let on_low_space = low_space_notice(lang, &tx, &ctx, scope);
+        opts.on_low_space = Some(&on_low_space);
         let result = match rpm_storage::update_vault_v5(opts) {
             Ok(result) => result,
             Err(e) if is_storage_cancelled(&e) || cancel.load(Ordering::Relaxed) => {

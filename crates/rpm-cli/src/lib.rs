@@ -7,6 +7,7 @@ mod update;
 pub use shares::RecoveryShares;
 pub mod progress;
 
+use std::cell::RefCell;
 use std::collections::HashSet;
 use std::fs::{self, File};
 use std::io::{BufRead, Write};
@@ -29,12 +30,13 @@ use rpm_storage::{
     check_encrypt_output_conflicts, check_recovery_targets_against_outputs,
     check_vault_integrity_with_parts_and_threads, check_wipe_targets,
     decrypt_vault_v5_with_options, discover_split_parts, encrypt_hidden_sources_v5_with_filter,
-    encrypt_sources_v5_with_filter, join_vault_parts_with_overwrite, open_vault_reader,
-    path_dedup_key, path_is_within_dir, rekey_vault_v5_with_policy, repair_vault_v5_with_overwrite,
-    split_vault_file, unique_path, unique_split_base, validate_split_bounds,
-    verify_encrypted_vault_for_wipe, write_recovery_sheet_html, write_recovery_sheet_html_new,
-    EncryptRunOptions, PackedWipePlan, PathDedupKey, PathFilterConfig, RecoverySheetInfo,
-    SecureWiper, SplitDiscoveryCache, StorageError, WipePreservedReason, WipeReport,
+    encrypt_sources_v5_with_filter, join_vault_parts_with_overwrite, low_space_for_copy,
+    open_vault_reader, path_dedup_key, path_is_within_dir, rekey_vault_v5_with_policy,
+    repair_vault_v5_with_overwrite, split_vault_file, unique_path, unique_split_base,
+    validate_split_bounds, verify_encrypted_vault_for_wipe, write_recovery_sheet_html,
+    write_recovery_sheet_html_new, EncryptRunOptions, PackedWipePlan, PathDedupKey,
+    PathFilterConfig, RecoverySheetInfo, SecureWiper, SplitDiscoveryCache, StorageError,
+    WipePreservedReason, WipeReport,
 };
 use zeroize::{Zeroize, Zeroizing};
 
@@ -77,6 +79,12 @@ fn vault_not_found(stderr: &mut impl Write, vault: &Path) {
             "An interrupted update left a recovery journal. Run: rpm-encrypter-cli split-recover \"{}\"",
             journal.display()
         );
+    }
+}
+
+fn warn_low_space(stderr: &mut impl Write, low: Option<rpm_storage::LowSpace>) {
+    if let Some(low) = low {
+        let _ = writeln!(stderr, "Warning: {}", low.message(AppLanguage::En));
     }
 }
 
@@ -1329,12 +1337,15 @@ where
             let container_size_bytes = container_mb.map(|mb| mb * MIB);
             let split_part_bytes = split_mb.map(|mb| mb * MIB);
             let filter = exclusions.config();
+            let warnings = RefCell::new(&mut *stderr);
+            let on_low_space = |low| warn_low_space(&mut **warnings.borrow_mut(), Some(low));
             let settings = EncryptRunOptions {
                 filter: &filter,
                 split_part_bytes,
                 threads: usize::from(threads),
                 capture_wipe_plan: wipe,
                 allow_custom_stealth_kdf,
+                on_low_space: Some(&on_low_space),
             };
             let enc_res: Result<
                 (
@@ -1820,6 +1831,8 @@ where
                     "Decrypting".to_string()
                 };
                 let reporter = CliProgressReporter::new(progress, stderr_is_tty, label);
+                let warnings = RefCell::new(&mut *stderr);
+                let on_low_space = |low| warn_low_space(&mut **warnings.borrow_mut(), Some(low));
                 let dec_res = decrypt_vault_v5_with_options(
                     v,
                     target_root,
@@ -1828,6 +1841,7 @@ where
                     &kdf,
                     usize::from(threads),
                     allow_expensive_kdf,
+                    Some(&on_low_space),
                     reporter.callback(),
                     Arc::clone(&cancel),
                 );
@@ -2059,6 +2073,8 @@ where
             } else {
                 vault
             };
+            let low = low_space_for_copy(&vault, output.as_deref(), output.is_none());
+            warn_low_space(stderr, low);
             match repair_vault_v5_with_overwrite(
                 &vault,
                 output.as_deref(),
@@ -2169,6 +2185,7 @@ where
                 return 1;
             }
 
+            warn_low_space(stderr, low_space_for_copy(&vault, None, true));
             match rekey_vault_v5_with_policy(
                 &vault,
                 old_pw.as_bytes(),
@@ -2201,6 +2218,8 @@ where
             output_dir,
             progress,
         } => {
+            let low = low_space_for_copy(&vault, output_dir.as_deref(), false);
+            warn_low_space(stderr, low);
             let reporter = CliProgressReporter::new(progress, stderr_is_tty, "Splitting");
             let res = split_vault_file(
                 &vault,
@@ -2238,6 +2257,8 @@ where
             force,
             progress,
         } => {
+            let low = low_space_for_copy(&part, output.as_deref(), false);
+            warn_low_space(stderr, low);
             let reporter = CliProgressReporter::new(progress, stderr_is_tty, "Joining");
             let res = join_vault_parts_with_overwrite(
                 &part,

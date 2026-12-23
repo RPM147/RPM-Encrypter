@@ -452,11 +452,16 @@ fn split_recover_reopens_a_vault_after_a_killed_rekey() {
     c.write_big("s/big.bin", 120, 1);
     c.encrypt(&["s", "--split-mb", "1", "--no-compress"]);
     // The same password keeps the vault usable for the next attempt.
-    let interrupted = (0..20).any(|_| {
+    let moved = || !c.list(".").iter().any(|name| name == "s.vault.001");
+    let interrupted = (0..40).any(|_| {
         let mut run = c.start(&["rekey", "s.vault.001", "--password-stdin"], &[PW, PW]);
-        run.wait_until(|| c.has(".rpm_bak_"));
+        run.wait_until(moved);
         run.kill();
-        c.has(".rpm_split_journal_") && !c.exists("s.vault.001")
+        if c.has(".rpm_split_journal_") && !moved() {
+            // Too late: the first new part is already there. A journal blocks the next attempt.
+            c.run(&["split-recover", "s.vault.001"], &[]).ok();
+        }
+        c.has(".rpm_split_journal_")
     });
     assert!(interrupted, "could not interrupt the replacement");
     assert!(c.listing("s.vault.001", PW).is_none());

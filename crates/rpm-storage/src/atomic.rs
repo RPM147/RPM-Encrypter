@@ -246,36 +246,20 @@ fn with_user_descriptor(
     apply(sd)
 }
 
-/// Ask a network server for the current state of a folder. After a program was ended in the
-/// middle of a change, the client can otherwise show outdated names for half a minute.
-pub(crate) fn refresh_dir(dir: &Path) {
-    #[cfg(target_os = "linux")]
-    {
-        use std::os::unix::ffi::OsStrExt;
-        let Ok(path) = std::ffi::CString::new(dir.as_os_str().as_bytes()) else {
-            return;
-        };
-        let mut info = std::mem::MaybeUninit::<libc::statx>::zeroed();
-        // SAFETY: `path` ends with NUL and `info` has room for the result, which is not used.
-        // Without the call the names are only older, so a failure does not matter.
-        unsafe {
-            libc::syscall(
-                libc::SYS_statx,
-                libc::AT_FDCWD,
-                path.as_ptr(),
-                libc::AT_STATX_FORCE_SYNC,
-                libc::STATX_BASIC_STATS,
-                info.as_mut_ptr(),
-            );
-        }
-    }
-    #[cfg(not(target_os = "linux"))]
-    let _ = dir;
+/// How the disk of a folder carries out changes.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+pub(crate) enum DiskKind {
+    Local,
+    /// The Linux client of NFS. After a program was ended during a rename, it can show both
+    /// names as they were before, for as long as nobody else changes the folder.
+    Nfs,
+    /// A server or another program. It can carry out a change after the program that asked for
+    /// it was ended.
+    Remote,
 }
 
-/// Whether changes in this folder are carried out by a server or another program. They can
-/// happen after the program that asked for them was ended.
-pub(crate) fn is_remote(dir: &Path) -> bool {
+pub(crate) fn disk_kind(dir: &Path) -> DiskKind {
     #[cfg(target_os = "linux")]
     {
         use std::os::unix::ffi::OsStrExt;
@@ -287,22 +271,41 @@ pub(crate) fn is_remote(dir: &Path) -> bool {
         const PLAN9: u32 = 0x0102_1997;
         const CEPH: u32 = 0x00c3_6400;
         let Ok(path) = std::ffi::CString::new(dir.as_os_str().as_bytes()) else {
-            return false;
+            return DiskKind::Local;
         };
         let mut info = std::mem::MaybeUninit::<libc::statfs>::zeroed();
         // SAFETY: `path` ends with NUL and `info` has room for the result.
         if unsafe { libc::statfs(path.as_ptr(), info.as_mut_ptr()) } != 0 {
-            return false;
+            return DiskKind::Local;
         }
         // SAFETY: the call succeeded, and all-zero bytes were valid before.
-        let kind = unsafe { info.assume_init() }.f_type as u32;
-        [NFS, SMB, CIFS, SMB2, FUSE, PLAN9, CEPH].contains(&kind)
+        match unsafe { info.assume_init() }.f_type as u32 {
+            NFS => DiskKind::Nfs,
+            SMB | CIFS | SMB2 | FUSE | PLAN9 | CEPH => DiskKind::Remote,
+            _ => DiskKind::Local,
+        }
     }
     #[cfg(not(target_os = "linux"))]
     {
         let _ = dir;
-        false
+        DiskKind::Local
     }
+}
+
+/// Make the client of an NFS disk ask the server for every name in a folder again. It does so
+/// only when the folder changed in a way that it did not cause by adding or removing a name.
+pub(crate) fn refresh_dir(dir: &Path) {
+    #[cfg(target_os = "linux")]
+    if disk_kind(dir) == DiskKind::Nfs {
+        use std::os::unix::ffi::OsStrExt;
+        if let Ok(path) = std::ffi::CString::new(dir.as_os_str().as_bytes()) {
+            // SAFETY: `path` ends with NUL, and a null pointer means the current time. The
+            // caller compares the names afterwards, so a failure is noticed there.
+            unsafe { libc::utimensat(libc::AT_FDCWD, path.as_ptr(), std::ptr::null(), 0) };
+        }
+    }
+    #[cfg(not(target_os = "linux"))]
+    let _ = dir;
 }
 
 /// Atomically rename `src` to `dst` without overwriting an existing destination.

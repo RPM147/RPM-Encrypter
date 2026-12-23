@@ -1974,10 +1974,25 @@ pub fn recover_split_volume_with_retry(journal_path: &Path) -> Result<SplitRecov
     recover_split_volume(journal_path)
 }
 
-/// Keep the journal until the restored parts stay in place.
-///
-/// The Linux client of NFS finishes a rename in the background after the program that asked for
-/// it was ended. It repeats the request after 0.1, 0.3, 0.7 and 1.5 seconds if a file is busy.
+/// Whether the folder lists exactly those parts of the journal that can be found by name.
+/// They differ while an NFS client shows outdated names, see [`crate::atomic::DiskKind::Nfs`].
+fn names_are_current(dir: &Path, j: &SplitCommitJournal) -> Result<bool, StorageError> {
+    let mut listed = HashSet::new();
+    for entry in fs::read_dir(dir)? {
+        listed.insert(os_name_key(&entry?.file_name()));
+    }
+    let pairs = j.pairs.iter().flat_map(|(orig, bak)| [orig, bak]);
+    for path in pairs.chain(&j.promoted_targets) {
+        let name = os_name_key(path.file_name().unwrap_or_default());
+        if listed.contains(&name) != regular_or_missing(path)? {
+            return Ok(false);
+        }
+    }
+    Ok(true)
+}
+
+/// Keep the journal until the restored parts stay in place. A server can finish a change of the
+/// stopped program late.
 fn settle(
     remote: bool,
     mut is_restored: impl FnMut() -> Result<bool, StorageError>,
@@ -2048,6 +2063,14 @@ pub fn recover_split_volume(journal_path: &Path) -> Result<SplitRecovery, Storag
         return Err(bad_journal());
     }
     validate_journal(journal_path, &mut j)?;
+    let disk = crate::atomic::disk_kind(parent_or_dot(journal_path));
+    let outdated = |j: &SplitCommitJournal| {
+        let nfs = disk == crate::atomic::DiskKind::Nfs;
+        Ok::<_, StorageError>(nfs && !names_are_current(parent_or_dot(journal_path), j)?)
+    };
+    if outdated(&j)? {
+        return Err(conflict().into());
+    }
     let present = j
         .pairs
         .iter()
@@ -2121,9 +2144,11 @@ pub fn recover_split_volume(journal_path: &Path) -> Result<SplitRecovery, Storag
         }
     }
     if !kept_new {
-        let dir = parent_or_dot(journal_path);
+        crate::atomic::refresh_dir(parent_or_dot(journal_path));
         let is_restored = || {
-            crate::atomic::refresh_dir(dir);
+            if outdated(&j)? {
+                return Ok(false);
+            }
             for (orig, _) in &j.pairs {
                 if !regular_or_missing(orig)? {
                     return Ok(false);
@@ -2136,11 +2161,8 @@ pub fn recover_split_volume(journal_path: &Path) -> Result<SplitRecovery, Storag
             }
             Ok(true)
         };
-        settle(
-            crate::atomic::is_remote(dir),
-            is_restored,
-            std::thread::sleep,
-        )?;
+        let remote = disk != crate::atomic::DiskKind::Local;
+        settle(remote, is_restored, std::thread::sleep)?;
     }
     drop(file);
     fs::remove_file(journal_path)?;
@@ -3249,6 +3271,25 @@ mod journal_guards {
             assert_eq!(fs::read(&parts[0]).unwrap(), b"next");
             assert_eq!(files(), 1);
         }
+    }
+
+    #[test]
+    fn names_are_compared_with_the_folder() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = |name: &str| dir.path().join(name);
+        let j = SplitCommitJournal {
+            pairs: vec![(path("a.vault.001"), path("bak"))],
+            promoted_targets: vec![path("a.vault.001"), path("a.vault.002")],
+        };
+        assert!(names_are_current(dir.path(), &j).unwrap());
+        fs::write(path("bak"), b"x").unwrap();
+        assert!(names_are_current(dir.path(), &j).unwrap());
+        // Another folder stands for a client that lists something else than it finds.
+        let other = tempfile::tempdir().unwrap();
+        assert!(!names_are_current(other.path(), &j).unwrap());
+        fs::remove_file(path("bak")).unwrap();
+        fs::write(other.path().join("a.vault.002"), b"x").unwrap();
+        assert!(!names_are_current(other.path(), &j).unwrap());
     }
 
     #[test]

@@ -231,6 +231,7 @@ jobs:
           for disk in /disks/nfs ~/sshfs; do echo x > "$disk/probe"; done
           if ln ~/sshfs/probe ~/sshfs/probe2; then echo 'hard links are not off'; exit 1; fi
           time flock -x /disks/nfs/probe true
+          uname -r
 
       - name: NFS
         shell: pwsh

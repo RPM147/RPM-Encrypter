@@ -182,7 +182,7 @@ Windows’ta `--exclude` hem `alt/dosya.txt` hem `alt\dosya.txt` yazımını kab
 
 **Boş alan:** Hedef diskte yer yetmeyebilecekse program yazmaya başlamadan önce uyarır, sonra devam eder. Kasayı yerinde değiştirmek yeni kopyanın tamamı kadar boş yer ister, çünkü yeni kasa bitene kadar eskisi silinmez. Disk dolarsa komut hata verir, eski kasa ve dosyalarınız olduğu gibi kalır.
 
-**Komutu durdurma:** Durdurmak için Ctrl+C’ye bir kez basın. Komut geçici dosyalarını siler ve `130` koduyla çıkar. İkinci kez basarsanız hemen çıkar, bu durumda çözülmüş dosyalar içeren bir `.rpm_unpack_*` klasörü kalabilir. `--wipe` sırasında durdurursanız o an üzerine yazılan dosya yine silinir, kalan kaynak dosyalar sağlam kalır. Çıkış kodları: `0` başarılı, `1` hata (silinemeyen kaynak dosya dahil), `2` yanlış kimlik bilgisi veya komut kullanımı, `130` Ctrl+C ile durdurma.
+**Komutu durdurma:** Durdurmak için Ctrl+C’ye bir kez basın. Komut geçici dosyalarını siler ve `130` koduyla çıkar. İkinci kez basarsanız hemen çıkar, bu durumda çözülmüş dosyalar içeren bir `.rpm_unpack_*` klasörü kalabilir. Yarım kalan çözülmüş dosyaların silinmeden önce üzerine yazılır. Konsol penceresini kapatırsanız dosyalar yalnızca silinir, çünkü Windows birkaç saniye tanır. `--wipe` sırasında durdurursanız o an üzerine yazılan dosya yine silinir, kalan kaynak dosyalar sağlam kalır. Çıkış kodları: `0` başarılı, `1` hata (silinemeyen kaynak dosya dahil), `2` yanlış kimlik bilgisi veya komut kullanımı, `130` Ctrl+C ile durdurma.
 
 ## Windows için WinGet manifesti oluşturma
 

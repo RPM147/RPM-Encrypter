@@ -62,4 +62,4 @@ Bu belge, RPM Encrypter (`v4.4.0+`) için **taviz verilemez mimari, kriptografik
 - Anahtar Değiştir, kasanın Argon2id bellek veya yineleme değerini düşürmemelidir.
 - Disk dolarsa komut hata vermeli, eski kasayı ve kaynakları değiştirmemeli, geçici dosya bırakmamalıdır. Boş alan kontrolü yalnızca uyarır, işlemi engellememelidir.
 - Kaynak dosyanın üzerine yazma başladıysa iptal, süren geçişi bitirip dosyayı silmelidir. Kaynak ya sağlamdır ya da silinmiştir. `--wipe` yalnızca kurtarma çıktısı yazıldıktan sonra başlar.
-- Ctrl+C ve pencere kapatma, süreç bitmeden geçici klasörlerin silinmesine izin vermelidir. Yalnızca ikinci istek hemen çıkabilir.
+- Ctrl+C ve pencere kapatma, süreç bitmeden geçici klasörlerin silinmesine izin vermelidir. Yalnızca ikinci istek hemen çıkabilir. Sistem süreci sonlandırmak üzereyse geçici dosyalar üzerine yazılmadan hemen silinmelidir.

@@ -179,7 +179,7 @@ On Windows, `--exclude` accepts both `sub/file.txt` and `sub\file.txt`. In `.rpm
 
 **Free space:** Before writing, the program warns if the target disk may be too small, and then continues. Changing a vault in place needs room for a complete new copy, because the old vault stays until the new one is finished. If the disk fills up, the command fails and the old vault and your files stay as they were.
 
-**Stopping a command:** Press Ctrl+C once to stop. The command removes its temporary files and exits with `130`. Press it again to exit immediately, which can leave a `.rpm_unpack_*` folder with decrypted files. If you stop `--wipe`, the file being overwritten is still deleted and the remaining source files stay intact. Exit codes: `0` success, `1` error (including a source that could not be wiped), `2` wrong credentials or arguments, `130` stopped with Ctrl+C.
+**Stopping a command:** Press Ctrl+C once to stop. The command removes its temporary files and exits with `130`. Press it again to exit immediately, which can leave a `.rpm_unpack_*` folder with decrypted files. Unfinished decrypted files are overwritten before they are deleted. If you close the console window instead, they are only deleted, because Windows allows just a few seconds. If you stop `--wipe`, the file being overwritten is still deleted and the remaining source files stay intact. Exit codes: `0` success, `1` error (including a source that could not be wiped), `2` wrong credentials or arguments, `130` stopped with Ctrl+C.
 
 ## Generating WinGet manifests (Windows)
 

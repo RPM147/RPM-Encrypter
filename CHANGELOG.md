@@ -36,6 +36,7 @@ This release fixes a data loss in split vault recovery, vaults that could not be
 
 **Security**
 
+- Closing the console window during a large `decrypt` no longer leaves decrypted files behind. Windows ends the program after about five seconds, and overwriting the files before deleting them could take longer. They are now deleted at once in this case.
 - **Re-Key** in the app no longer lowers the Argon2id values of a vault if the values in **Settings** are weaker.
 - The published programs are built without a build cache, and every third-party build step is pinned to an exact version.
 

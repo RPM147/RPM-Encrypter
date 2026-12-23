@@ -62,4 +62,4 @@ This document records the **non-negotiable architectural, cryptographic, and gov
 - Re-Key **must not** lower the Argon2id memory or iterations of a vault.
 - A full disk **must** make the command fail without changing the old vault or a source, and without leaving staging files. The free-space check only warns and **must not** block an operation.
 - Once overwriting a source file has begun, cancellation **must** finish the current pass and delete that file. A source is either intact or gone. `--wipe` starts only after the recovery output was written.
-- Ctrl+C and closing the window **must** let staging directories be removed before the process ends. Only a second request may exit immediately.
+- Ctrl+C and closing the window **must** let staging directories be removed before the process ends. Only a second request may exit immediately. When the system is about to end the process, staging files **must** be deleted without overwriting them first.

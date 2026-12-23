@@ -36,6 +36,7 @@ Bu sürüm, parçalı kasa kurtarmadaki bir veri kaybını, bazı sistemlerde ol
 
 **Güvenlik**
 
+- Büyük bir `decrypt` sırasında konsol penceresini kapatmak artık çözülmüş dosyaları diskte bırakmaz. Windows programı yaklaşık beş saniye sonra sonlandırır ve dosyaların silinmeden önce üzerine yazılması daha uzun sürebiliyordu. Bu durumda dosyalar artık hemen silinir.
 - Uygulamadaki **Anahtar Değiştir**, **Ayarlar**’daki değerler daha zayıfsa kasanın Argon2id değerlerini artık düşürmez.
 - Yayımlanan programlar derleme önbelleği olmadan derlenir ve üçüncü taraf derleme adımlarının hepsi kesin bir sürüme sabitlenmiştir.
 

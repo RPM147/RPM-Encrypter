@@ -62,6 +62,13 @@ pub(crate) fn changed() -> io::Error {
     )
 }
 
+/// [`changed`] with the file and what is different about it.
+fn changed_file(path: &Path, what: &str) -> io::Error {
+    let err = changed();
+    let name = path.file_name().unwrap_or_default().to_string_lossy();
+    io::Error::new(err.kind(), format!("{err}: {name} ({what})"))
+}
+
 pub(crate) fn input_error(err: io::Error) -> io::Error {
     if err.kind() == io::ErrorKind::NotFound {
         changed()
@@ -165,9 +172,22 @@ impl Stamp {
     }
 
     pub(crate) fn open(&self, path: &Path) -> io::Result<File> {
-        let file = open_input(path).map_err(input_error)?;
-        if Self::read(&file)? != *self {
-            return Err(changed());
+        let file = open_input(path).map_err(|err| match err.kind() {
+            io::ErrorKind::NotFound => changed_file(path, "missing"),
+            _ => err,
+        })?;
+        let now = Self::read(&file)?;
+        if now.id != self.id {
+            return Err(changed_file(path, "another file"));
+        }
+        if now.len != self.len {
+            return Err(changed_file(path, "size"));
+        }
+        if now.modified != self.modified {
+            let (new, old) = (now.modified, self.modified);
+            let later = new.duration_since(old).map(|d| format!("+{d:?}"));
+            let shift = later.unwrap_or_else(|err| format!("-{:?}", err.duration()));
+            return Err(changed_file(path, &format!("time {shift}")));
         }
         Ok(file)
     }
@@ -228,12 +248,10 @@ impl VaultLock {
 
     pub(crate) fn release_and_check(self) -> io::Result<()> {
         if let Some(set) = &self.set {
-            if crate::discover_split_parts(&self.first)
-                .map_err(|_| changed())?
-                .as_ref()
-                != Some(set)
-            {
-                return Err(changed());
+            let now = crate::discover_split_parts(&self.first)
+                .map_err(|_| changed_file(&self.first, "parts"))?;
+            if now.as_ref() != Some(set) {
+                return Err(changed_file(&self.first, "parts"));
             }
         }
         drop(self.handle);
@@ -304,6 +322,35 @@ impl VaultLock {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_changed_input_is_named_with_the_difference() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("a.vault");
+        fs::write(&path, b"data").unwrap();
+        let stamp = Stamp::read(&open_input(&path).unwrap()).unwrap();
+        stamp.open(&path).unwrap();
+        let expect = |what: &str| {
+            let err = stamp.open(&path).unwrap_err();
+            assert_eq!(err.kind(), io::ErrorKind::AlreadyExists);
+            assert!(
+                err.to_string().contains(&format!("a.vault ({what}")),
+                "{err}"
+            );
+        };
+        let file = File::options().write(true).open(&path).unwrap();
+        file.set_modified(stamp.modified + std::time::Duration::from_secs(2))
+            .unwrap();
+        expect("time +2s");
+        file.set_len(9).unwrap();
+        expect("size");
+        drop(file);
+        fs::write(dir.path().join("b"), b"data").unwrap();
+        fs::rename(dir.path().join("b"), &path).unwrap();
+        expect("another file");
+        fs::remove_file(&path).unwrap();
+        expect("missing");
+    }
 
     #[test]
     fn a_second_lock_of_the_same_file_is_refused() {

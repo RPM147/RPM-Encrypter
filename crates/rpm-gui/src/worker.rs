@@ -1337,6 +1337,10 @@ pub(crate) fn spawn_encrypt_scoped_with_keyfile_hash(
                         keys_match,
                     );
                 }
+                if let Some(note) = &renamed {
+                    // The next job in the queue replaces the status at once.
+                    send_scoped(&tx, &ctx, scope, WorkerUpdate::Log(note.clone()));
+                }
                 let notes = append_encrypt_notes(&mut status, &skipped, renamed, lang);
                 send_scoped(
                     &tx,
@@ -1840,6 +1844,10 @@ pub(crate) fn spawn_encrypt_hidden_scoped_with_keyfile_hashes(
                         },
                         keys_match,
                     );
+                }
+                if let Some(note) = &renamed {
+                    // The next job in the queue replaces the status at once.
+                    send_scoped(&tx, &ctx, scope, WorkerUpdate::Log(note.clone()));
                 }
                 let notes = append_encrypt_notes(&mut status, &skipped, renamed, lang);
                 send_scoped(
@@ -4766,6 +4774,7 @@ mod key_policy_tests {
             .unwrap()
             .status
             .success());
+        let logged = std::cell::Cell::new(false);
         let run = |wipe| {
             let (tx, rx) = mpsc::channel();
             spawn_encrypt_scoped(
@@ -4800,6 +4809,7 @@ mod key_policy_tests {
                         keep_sources,
                     } => return (status, output_path, warning, keep_sources),
                     WorkerUpdate::Error(e) => panic!("{e}"),
+                    WorkerUpdate::Log(line) if line.contains("correct it to") => logged.set(true),
                     _ => {}
                 }
             }
@@ -4810,7 +4820,7 @@ mod key_policy_tests {
             "{status}"
         );
         assert_eq!(output, dir.path().join("promised.vault"));
-        assert!(warning && !keep);
+        assert!(warning && !keep && !logged.get());
         fs::remove_dir(docs.join("link"))
             .or_else(|_| fs::remove_file(docs.join("link")))
             .unwrap();
@@ -4819,6 +4829,7 @@ mod key_policy_tests {
         // The promised name is taken by the first vault now.
         assert_eq!(output, dir.path().join("Docs.vault"));
         assert!(warning && status.contains("promised.vault"), "{status}");
+        assert!(logged.get());
     }
 
     #[test]

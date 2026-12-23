@@ -3584,6 +3584,7 @@ dependencies = [
  "rpm-storage",
  "sha2",
  "tempfile",
+ "windows-sys 0.59.0",
  "zeroize",
  "zxcvbn",
 ]

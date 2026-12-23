@@ -7,6 +7,7 @@ pub mod i18n;
 pub mod progress;
 pub mod queue;
 pub mod reveal;
+pub mod startup;
 pub mod state;
 pub mod tabs;
 pub mod theme;

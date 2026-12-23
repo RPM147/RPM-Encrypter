@@ -1230,6 +1230,12 @@ fn is_same_part(path: &Path, id: PartId, print: Option<&String>) -> io::Result<b
         || print.is_some_and(|p| part_print(path).is_ok_and(|now| now == *p)))
 }
 
+/// A network client can show a removed file for a while. Opening it asks the server.
+fn is_there(path: &Path) -> io::Result<bool> {
+    let shown = path.try_exists()?;
+    Ok(shown && !matches!(File::open(path), Err(e) if e.kind() == io::ErrorKind::NotFound))
+}
+
 fn conflict() -> io::Error {
     io::Error::new(
         io::ErrorKind::AlreadyExists,
@@ -1402,7 +1408,7 @@ impl SplitVolumeWriter {
         let mut finals = Vec::with_capacity(self.staged_parts.len());
         // Do not complete a set with an adjacent part from another writer.
         let occupied = self.staged_parts.len().max(obsolete_old_parts.len());
-        if split_part_path(&self.base_target, occupied + 1).try_exists()? {
+        if is_there(&split_part_path(&self.base_target, occupied + 1))? {
             return Err(conflict().into());
         }
         if self.stealth {
@@ -1506,7 +1512,7 @@ impl SplitVolumeWriter {
                 }
             }
             for (_, path) in staged.iter().skip(to_backup.len()) {
-                if path.try_exists()? {
+                if is_there(path)? {
                     return Err(conflict());
                 }
             }
@@ -1520,7 +1526,7 @@ impl SplitVolumeWriter {
                 })?;
             }
             for (_, bak) in &planned_backups {
-                if bak.try_exists()? {
+                if is_there(bak)? {
                     return Err(conflict());
                 }
             }
@@ -2010,6 +2016,9 @@ pub fn recover_split_volume(journal_path: &Path) -> Result<SplitRecovery, Storag
         .collect::<Result<Vec<_>, _>>()?;
     let mut restored = 0;
     let mut kept_new = false;
+    // Without an atomic rename, a move adds the new name before it removes the old one. If it
+    // was cut in half, a previous part is there under both names.
+    let mut both_names = vec![false; j.pairs.len()];
     if let Some(ids) = &ids {
         let fits = |prints: &[String], parts: usize| prints.is_empty() || prints.len() == parts;
         if ids.len() != j.promoted_targets.len()
@@ -2033,21 +2042,42 @@ pub fn recover_split_volume(journal_path: &Path) -> Result<SplitRecovery, Storag
                 && regular_or_missing(path)?
                 && !is_same_part(path, ids[i], prints.get(i))?
             {
-                return Err(conflict().into());
+                let Some((_, bak)) = j.pairs.get(i) else {
+                    return Err(conflict().into());
+                };
+                both_names[i] = is_same_part(path, originals[i], original_prints.get(i))?
+                    && current_id(path)? == current_id(bak)?;
+                if !both_names[i] {
+                    return Err(conflict().into());
+                }
             }
+        }
+        // The new version can have fewer parts.
+        for (i, (orig, bak)) in j.pairs.iter().enumerate().skip(j.promoted_targets.len()) {
+            both_names[i] = present[i]
+                && regular_or_missing(orig)?
+                && is_same_part(orig, originals[i], original_prints.get(i))?
+                && current_id(orig)? == current_id(bak)?;
         }
     }
     if !kept_new && (j.pairs.is_empty() || present.iter().any(|v| *v)) {
         for (i, target) in j.promoted_targets.iter().enumerate() {
-            if present.get(i).copied().unwrap_or(true) && regular_or_missing(target)? {
+            if present.get(i).copied().unwrap_or(true)
+                && !both_names.get(i).copied().unwrap_or(false)
+                && regular_or_missing(target)?
+            {
                 fs::remove_file(target)?;
             }
         }
-        for ((orig, bak), exists) in j.pairs.iter().zip(present).rev() {
-            if exists {
+        for (i, (orig, bak)) in j.pairs.iter().enumerate().rev() {
+            if both_names[i] {
+                fs::remove_file(bak)?;
+            } else if present[i] {
                 crate::atomic::rename_noreplace(bak, orig)?;
-                restored += 1;
+            } else {
+                continue;
             }
+            restored += 1;
         }
     }
     // A network server can finish a rename of the stopped program only now. Keep the journal
@@ -3112,6 +3142,49 @@ mod journal_guards {
                 assert_eq!(fs::read(&first).unwrap(), b"next");
                 assert_eq!(fs::read_dir(base.parent().unwrap()).unwrap().count(), 1);
             }
+        }
+    }
+
+    /// Without an atomic rename a part is moved by adding the new name and removing the old one.
+    /// NFS works like this. A program that ends in between leaves both names of one file.
+    #[test]
+    fn a_part_that_was_left_under_both_names_is_recovered() {
+        for restoring in [false, true] {
+            let dir = tempfile::tempdir().unwrap();
+            let base = dir.path().join("a.vault");
+            let parts: Vec<_> = (1..=3).map(|n| split_part_path(&base, n)).collect();
+            for (n, p) in parts.iter().enumerate() {
+                fs::write(p, format!("old{n}")).unwrap();
+            }
+            let mut w = SplitVolumeWriter::new(&base, MIN_SPLIT_PART_SIZE, false, None).unwrap();
+            w.run_hex = publication_id(&base);
+            let id = w.run_hex.clone();
+            w.write_all(b"new").unwrap();
+            let mut moves = 0;
+            w.commit_with_ops(
+                &parts,
+                |a, b| {
+                    moves += 1;
+                    match moves {
+                        1 => fs::rename(a, b),
+                        2 => fs::hard_link(a, b).and(Err(io::ErrorKind::Other.into())),
+                        _ => Err(io::ErrorKind::Other.into()),
+                    }
+                },
+                |p| fs::remove_file(p),
+            )
+            .unwrap_err();
+            if restoring {
+                // An earlier recovery ended in the same way while it moved the first part back.
+                fs::hard_link(split_backup_path(&parts[0], &id, 1), &parts[0]).unwrap();
+            }
+            assert!(parts[1].exists() && split_backup_path(&parts[1], &id, 2).exists());
+            let done = recover_split_volume(&publication_path(&base)).unwrap();
+            assert_eq!((done.restored, done.kept_new), (2, false));
+            for (n, p) in parts.iter().enumerate() {
+                assert_eq!(fs::read(p).unwrap(), format!("old{n}").as_bytes());
+            }
+            assert_eq!(fs::read_dir(dir.path()).unwrap().count(), 3);
         }
     }
 

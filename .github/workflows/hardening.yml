@@ -213,6 +213,8 @@ jobs:
           sudo mkdir -p /disks/{nfs,nfs-share,ssh-share}
           sudo chown "$USER" /disks /disks/*
           echo '/disks/nfs-share localhost(rw,sync,no_subtree_check,insecure,fsid=1)' | sudo tee /etc/exports
+          # A new server makes every lock wait 90 seconds for clients of the previous one.
+          printf '[nfsd]\ngrace-time=10\nlease-time=10\n' | sudo tee /etc/nfs.conf.d/rpmtest.conf
           sudo systemctl restart nfs-kernel-server
           sudo mount -t nfs -o vers=4.2 localhost:/disks/nfs-share /disks/nfs
           mkdir -p ~/.ssh && chmod 700 ~/.ssh
@@ -228,6 +230,7 @@ jobs:
           findmnt -no FSTYPE ~/sshfs | grep -x fuse.sshfs
           for disk in /disks/nfs ~/sshfs; do echo x > "$disk/probe"; done
           if ln ~/sshfs/probe ~/sshfs/probe2; then echo 'hard links are not off'; exit 1; fi
+          time flock -x /disks/nfs/probe true
 
       - name: NFS
         shell: pwsh

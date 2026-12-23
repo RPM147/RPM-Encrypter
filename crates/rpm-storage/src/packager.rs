@@ -1440,6 +1440,7 @@ fn unpack_tar_stream<R: Read>(
             if let Some(modified) = modified {
                 let _ = out_file.set_modified(modified);
             }
+            crate::atomic::close_checked(out_file)?;
             file_count += 1;
         }
         Ok(())

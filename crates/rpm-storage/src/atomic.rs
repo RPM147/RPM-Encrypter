@@ -36,6 +36,25 @@ impl Drop for TempFileGuard {
     }
 }
 
+/// Close a file and report a failed write. Network drives can report it only at this point,
+/// and dropping a `File` ignores it.
+pub(crate) fn close_checked(file: File) -> io::Result<()> {
+    #[cfg(unix)]
+    {
+        use std::os::fd::IntoRawFd;
+        // SAFETY: the descriptor is owned here and not used again, whatever the result.
+        if unsafe { libc::close(file.into_raw_fd()) } != 0 {
+            let err = io::Error::last_os_error();
+            if err.kind() != io::ErrorKind::Interrupted {
+                return Err(err);
+            }
+        }
+    }
+    #[cfg(not(unix))]
+    drop(file);
+    Ok(())
+}
+
 #[cfg(unix)]
 pub(crate) fn sync_parent_dir(parent: &Path) {
     if let Ok(dir) = File::open(parent) {

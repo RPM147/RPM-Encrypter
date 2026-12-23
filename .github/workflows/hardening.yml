@@ -158,6 +158,9 @@ jobs:
         env:
           RPM_TEST_SERVER: /disks/share
         run: ./scripts/test-on-disk.ps1 -Root /disks/cifs -Name 'Linux CIFS'
+      - name: Messages of the network client
+        if: ${{ !cancelled() }}
+        run: sudo dmesg | grep -iE 'cifs|smb' | tail -60; sudo grep -hiE 'error|panic|disconnect' /var/log/samba/* | tail -20
       - name: FUSE without hard links
         if: ${{ !cancelled() && inputs.only != 'linux-disks-network' }}
         shell: pwsh

@@ -323,7 +323,15 @@ impl Case {
     }
 
     pub fn run(&self, args: &[&str], input: &[&str]) -> Output {
-        self.start(args, input).finish()
+        let result = self.start(args, input).finish();
+        // A Linux SMB mount fails with EAGAIN while it reconnects to the server.
+        let reconnects = result.err.contains("(os error 11)");
+        if reconnects && std::env::var_os("RPM_TEST_SERVER").is_some() {
+            println!("NETWORK connection lost during {}: {}", args[0], result.err);
+            std::thread::sleep(Duration::from_secs(5));
+            return self.start(args, input).finish();
+        }
+        result
     }
 
     #[track_caller]

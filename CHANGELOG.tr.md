@@ -21,7 +21,7 @@ Bu sürüm, parçalı kasa kurtarmadaki bir veri kaybını, bazı sistemlerde ol
 
 - Windows 11’de `aux.c` veya `con.txt` gibi adlar içeren kasalar yeniden çıkarılabilir. Program artık hangi adlara izin verildiğini Windows’a sorar.
 - `update`, kasada zaten bulunan adlar yüzünden kasayı artık reddetmez. Kurallar yalnızca eklediğiniz dosyalar için geçerlidir.
-- Linux’ta `update`, `rekey` ve `repair` NFS sürücülerinde çalışır. Bunlardan biri orada yarıda kesilirse `split-recover`, taşınması yarım kalmış bir parçayı da geri yükleyebilir.
+- Linux’ta `update`, `rekey` ve `repair` NFS sürücülerinde çalışır.
 - Linux’ta sabit bağlantı desteklemeyen ağ sürücülerinde kasa oluşturulabilir.
 - Bir kaynak okunamazsa hata dosyanın adını söyler.
 

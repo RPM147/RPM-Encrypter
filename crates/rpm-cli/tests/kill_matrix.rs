@@ -89,7 +89,9 @@ fn kill_at_many_moments(command: Command) {
         if checked.is_err() {
             panic!(
                 "{name} killed at {moment}, RPM_KILL_SEED={seed} point {point}\n{result}\n\
-                 files after the kill: {files:#?}"
+                 files after the kill: {files:#?}\nfiles now: {:?}\nserver now: {:?}",
+                c.files("."),
+                on_server(&c)
             );
         }
         point += 1;
@@ -173,6 +175,28 @@ fn split_recover(c: &Case, part: &str) {
         // The user may already rely on it.
         assert_eq!(complete_vault(c, part), before, "{result}");
     }
+}
+
+/// The files on the server (`RPM_TEST_SERVER`) with their numbers and link counts.
+fn on_server(c: &Case) -> Vec<String> {
+    let Some(server) = std::env::var_os("RPM_TEST_SERVER") else {
+        return Vec::new();
+    };
+    let folder = std::path::Path::new(&server).join(c.path("").file_name().unwrap());
+    let entries = std::fs::read_dir(folder).into_iter().flatten().flatten();
+    let mut found: Vec<_> = entries
+        .map(|e| {
+            let name = e.file_name().to_string_lossy().into_owned();
+            #[cfg(unix)]
+            if let Ok(m) = e.metadata() {
+                use std::os::unix::fs::MetadataExt;
+                return format!("{name} #{} x{} {}", m.ino(), m.nlink(), m.len());
+            }
+            name
+        })
+        .collect();
+    found.sort();
+    found
 }
 
 /// Print names that the client and the server (`RPM_TEST_SERVER`) do not agree on.

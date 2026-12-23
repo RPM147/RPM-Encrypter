@@ -1373,9 +1373,13 @@ impl SplitVolumeWriter {
     }
 
     fn commit(self, obsolete_old_parts: &[PathBuf]) -> Result<Vec<PathBuf>, StorageError> {
-        self.commit_with_ops(obsolete_old_parts, crate::atomic::rename_noreplace, |p| {
-            fs::remove_file(p)
-        })
+        // The journal reserves the names of a replacement. A new vault gets the strictest check.
+        let rename = if obsolete_old_parts.is_empty() {
+            crate::atomic::rename_noreplace
+        } else {
+            crate::atomic::move_part
+        };
+        self.commit_with_ops(obsolete_old_parts, rename, |p| fs::remove_file(p))
     }
 
     fn commit_with_ops(
@@ -1526,9 +1530,13 @@ impl SplitVolumeWriter {
                     )
                 })?;
             }
-            for (_, bak) in &planned_backups {
+            for (orig, bak) in &planned_backups {
                 if is_there(bak)? {
-                    return Err(conflict());
+                    // A second name of the current part, see `recover_split_volume`.
+                    if current_id(bak)? != current_id(orig)? {
+                        return Err(conflict());
+                    }
+                    fs::remove_file(bak)?;
                 }
             }
             if let Some(lock) = self.lock.take() {
@@ -2024,8 +2032,8 @@ pub fn recover_split_volume(journal_path: &Path) -> Result<SplitRecovery, Storag
         .collect::<Result<Vec<_>, _>>()?;
     let mut restored = 0;
     let mut kept_new = false;
-    // Without an atomic rename, a move adds the new name before it removes the old one. If it
-    // was cut in half, a previous part is there under both names.
+    // Older versions moved a part on some disks by adding the new name and removing the old one.
+    // If that was cut in half, a previous part is there under both names.
     let mut both_names = vec![false; j.pairs.len()];
     if let Some(ids) = &ids {
         let fits = |prints: &[String], parts: usize| prints.is_empty() || prints.len() == parts;
@@ -2078,18 +2086,20 @@ pub fn recover_split_volume(journal_path: &Path) -> Result<SplitRecovery, Storag
             }
         }
         for (i, (orig, bak)) in j.pairs.iter().enumerate().rev() {
-            if both_names[i] {
-                fs::remove_file(bak)?;
-            } else if present[i] {
-                crate::atomic::rename_noreplace(bak, orig)?;
-            } else {
+            if !present[i] {
                 continue;
+            }
+            // The second name stays. Removing it could take the last one, if a network server
+            // still carries out the removal that the stopped program asked for.
+            if !both_names[i] {
+                crate::atomic::move_part(bak, orig)?;
             }
             restored += 1;
         }
     }
     // A network server can finish a rename of the stopped program only now. Keep the journal
     // until every previous part is back.
+    crate::atomic::refresh_dir(parent_or_dot(journal_path));
     for (orig, _) in j.pairs.iter().filter(|_| !kept_new) {
         if !regular_or_missing(orig)? {
             return Err(conflict().into());
@@ -3153,8 +3163,8 @@ mod journal_guards {
         }
     }
 
-    /// Without an atomic rename a part is moved by adding the new name and removing the old one.
-    /// NFS works like this. A program that ends in between leaves both names of one file.
+    /// Older versions moved a part on disks like NFS by adding the new name and removing the old
+    /// one. A program that ended in between left both names of one file.
     #[test]
     fn a_part_that_was_left_under_both_names_is_recovered() {
         for restoring in [false, true] {
@@ -3192,7 +3202,15 @@ mod journal_guards {
             for (n, p) in parts.iter().enumerate() {
                 assert_eq!(fs::read(p).unwrap(), format!("old{n}").as_bytes());
             }
-            assert_eq!(fs::read_dir(dir.path()).unwrap().count(), 3);
+            // The other name of such a part is kept until the next change of the vault.
+            let files = || fs::read_dir(dir.path()).unwrap().count();
+            assert_eq!(files(), if restoring { 5 } else { 4 });
+            let mut w = SplitVolumeWriter::new(&base, MIN_SPLIT_PART_SIZE, false, None).unwrap();
+            w.run_hex = id;
+            w.write_all(b"next").unwrap();
+            w.commit(&parts).unwrap();
+            assert_eq!(fs::read(&parts[0]).unwrap(), b"next");
+            assert_eq!(files(), 1);
         }
     }
 

@@ -323,7 +323,13 @@ fn rename_noreplace_with_link(
             Err(e) => return Err(e),
         }
     }
-    // Neither way to rename without replacing exists here. Look first, then rename.
+    // Neither way to rename without replacing exists here.
+    rename_if_absent(src, dst)
+}
+
+/// Look first, then rename. A file that appears in between would be replaced.
+#[cfg(unix)]
+fn rename_if_absent(src: &Path, dst: &Path) -> io::Result<()> {
     if fs::symlink_metadata(dst).is_ok() {
         return Err(io::Error::new(
             io::ErrorKind::AlreadyExists,
@@ -333,18 +339,46 @@ fn rename_noreplace_with_link(
     fs::rename(src, dst)
 }
 
+/// Move a part of a split vault to a name that only this program uses, in a single step.
+///
+/// [`rename_noreplace`] adds a name and removes the other one where the disk cannot refuse to
+/// replace, such as NFS. A program that ends in between leaves both names, and the server can
+/// carry out the late removal while a recovery already works with the files.
+#[cfg(unix)]
+pub(crate) fn move_part(src: &Path, dst: &Path) -> io::Result<()> {
+    #[cfg(target_os = "linux")]
+    if let Some(result) = renameat2_noreplace(src, dst) {
+        return result;
+    }
+    rename_if_absent(src, dst)
+}
+#[cfg(not(unix))]
+pub(crate) use rename_noreplace as move_part;
+
 #[cfg(target_os = "linux")]
 pub(crate) fn rename_noreplace(src: &Path, dst: &Path) -> io::Result<()> {
+    renameat2_noreplace(src, dst).unwrap_or_else(|| rename_noreplace_unix_fallback(src, dst))
+}
+
+/// `None` if the disk or the kernel cannot do it.
+#[cfg(target_os = "linux")]
+fn renameat2_noreplace(src: &Path, dst: &Path) -> Option<io::Result<()>> {
     use std::ffi::CString;
     use std::os::unix::ffi::OsStrExt;
 
     const RENAME_NOREPLACE: libc::c_uint = 1;
 
-    let src_c = CString::new(src.as_os_str().as_bytes())
-        .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "NUL byte in source path"))?;
-    let dst_c = CString::new(dst.as_os_str().as_bytes())
-        .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "NUL byte in destination path"))?;
+    let (Ok(src_c), Ok(dst_c)) = (
+        CString::new(src.as_os_str().as_bytes()),
+        CString::new(dst.as_os_str().as_bytes()),
+    ) else {
+        return Some(Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "NUL byte in path",
+        )));
+    };
 
+    // SAFETY: both paths end with NUL and outlive the call.
     let rc = unsafe {
         libc::syscall(
             libc::SYS_renameat2,
@@ -356,16 +390,14 @@ pub(crate) fn rename_noreplace(src: &Path, dst: &Path) -> io::Result<()> {
         )
     };
     if rc == 0 {
-        return Ok(());
+        return Some(Ok(()));
     }
     let err = io::Error::last_os_error();
-    if matches!(
+    let unsupported = matches!(
         err.raw_os_error(),
         Some(libc::ENOSYS | libc::EINVAL | libc::EOPNOTSUPP)
-    ) {
-        return rename_noreplace_unix_fallback(src, dst);
-    }
-    Err(err)
+    );
+    (!unsupported).then_some(Err(err))
 }
 
 #[cfg(all(unix, not(target_os = "linux")))]
@@ -816,6 +848,24 @@ mod tests {
         assert!(SourceDacl::read(&path).unwrap().is_none());
         atomic_write_private(&path, |_| Ok(())).unwrap();
         assert!(SourceDacl::read(&path).unwrap().is_some());
+    }
+
+    #[test]
+    fn a_part_is_moved_without_replacing_another_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let [src, dst] = ["src", "dst"].map(|name| dir.path().join(name));
+        fs::write(&src, b"part").unwrap();
+        move_part(&src, &dst).unwrap();
+        assert!(!src.exists() && fs::read(&dst).unwrap() == b"part");
+        fs::write(&src, b"other").unwrap();
+        let err = move_part(&src, &dst).unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::AlreadyExists);
+        #[cfg(unix)]
+        {
+            let err = rename_if_absent(&src, &dst).unwrap_err();
+            assert_eq!(err.kind(), io::ErrorKind::AlreadyExists);
+        }
+        assert_eq!(fs::read(&dst).unwrap(), b"part");
     }
 
     #[cfg(unix)]

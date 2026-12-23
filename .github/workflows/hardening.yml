@@ -183,6 +183,79 @@ jobs:
           done
           test -z "$failed" || { echo "Failed:$failed"; exit 1; }
 
+  full-disks:
+    if: ${{ !inputs.only || inputs.only == 'full-disks' }}
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 60
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, windows-latest]
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - run: cargo test --locked -p rpm-cli --no-run
+
+      - name: Create small disks
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          foreach ($disk in @(@('ntfs', 'R'), @('exfat', 'S'), @('fat32', 'T'))) {
+            $fs, $letter = $disk
+            @"
+          create vdisk file="$env:RUNNER_TEMP\small-$fs.vhdx" maximum=96 type=expandable
+          attach vdisk
+          create partition primary
+          format fs=$fs quick label=SMALL
+          assign letter=$letter
+          "@ | Set-Content "small-$fs.txt"
+            diskpart /s "small-$fs.txt"
+            if ($LASTEXITCODE -ne 0) { throw "diskpart failed for $fs" }
+            $found = (Get-Volume -DriveLetter $letter).FileSystem
+            if ($found -ne $fs) { throw "Expected $fs, found '$found'" }
+            New-Item -ItemType Directory "${letter}:\t" | Out-Null
+            "$fs=${letter}:\t" | Out-File small-disks.txt -Append
+          }
+      - name: Create small disks
+        if: runner.os == 'Linux'
+        run: |
+          set -eux
+          sudo apt-get update -o Acquire::Retries=3
+          sudo apt-get install -y -o Acquire::Retries=3 exfatprogs dosfstools
+          sudo modprobe exfat || { sudo apt-get install -y "linux-modules-extra-$(uname -r)"; sudo modprobe exfat; }
+          sudo mkdir -p /small/{ext4,exfat,vfat}
+          sudo chown "$USER" /small
+          for fs in ext4 exfat vfat; do truncate -s 96M "/small/$fs.img"; done
+          mkfs.ext4 -q -m 0 /small/ext4.img
+          mkfs.exfat /small/exfat.img
+          mkfs.vfat -F 32 /small/vfat.img
+          sudo mount -t ext4 -o loop /small/ext4.img /small/ext4
+          sudo chown "$USER" /small/ext4
+          for fs in exfat vfat; do
+            sudo mount -t "$fs" -o "loop,uid=$(id -u),gid=$(id -g)" "/small/$fs.img" "/small/$fs"
+          done
+          for fs in ext4 exfat vfat; do
+            findmnt -no FSTYPE "/small/$fs" | grep -x "$fs"
+            mkdir "/small/$fs/t"
+            echo "$fs=/small/$fs/t" >> small-disks.txt
+          done
+
+      - name: Run every command with too little space
+        shell: pwsh
+        run: |
+          $failed = @()
+          foreach ($line in Get-Content small-disks.txt) {
+            $fs, $env:RPM_TEST_SMALL_DISK = $line -split '=', 2
+            Write-Host "=== $fs"
+            cargo test --locked -p rpm-cli --test disk_full --no-fail-fast -- --nocapture
+            if ($LASTEXITCODE -ne 0) { $failed += $fs }
+          }
+          if ($failed) { throw "Failed: $($failed -join ', ')" }
+
   long-tests:
     if: ${{ !inputs.only || inputs.only == 'long-tests' }}
     runs-on: ${{ matrix.os }}

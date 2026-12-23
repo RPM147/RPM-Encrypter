@@ -50,9 +50,10 @@ jobs:
             exit 1
           fi
 
-      - uses: dtolnay/rust-toolchain@stable
-
-      - uses: Swatinem/rust-cache@v2
+      # No build cache here: the published programs come from this commit alone.
+      - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
+        with:
+          toolchain: stable
 
       - name: Install Linux GUI libraries
         if: runner.os == 'Linux'
@@ -138,7 +139,7 @@ jobs:
           subject-checksums: dist/SHA256SUMS.txt
           create-storage-record: false
 
-      - uses: softprops/action-gh-release@v2
+      - uses: softprops/action-gh-release@3bb12739c298aeb8a4eeaf626c5b8d85266b0e65 # v2
         with:
           tag_name: ${{ env.RELEASE_TAG }}
           body_path: release-notes.md

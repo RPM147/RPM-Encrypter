@@ -300,6 +300,9 @@ fn journal_seeds() -> Vec<Vec<u8>> {
         // Interrupted creation of a new vault.
         seed(0b0000_0110, 1, journal(0, 3, true)),
         seed(0b0111_1110, 0, journal(1, 1, true)),
+        // Complete new versions: replaced and newly created.
+        seed(0b0111_1110, 1, journal(3, 3, true)),
+        seed(0b0000_1110, 1, journal(0, 3, true)),
     ]
 }
 
@@ -420,10 +423,10 @@ fn config(data: &[u8]) {
     let config = load_config_from(&path);
     config.kdf_params().validate_for_encrypt().unwrap();
     save_config_to(&path, &config).unwrap();
-    let (again, damaged) = load_config_with_status(&path);
-    assert!(damaged.is_none());
+    let again = load_config_with_status(&path);
+    assert!(again.corrupt_backup.is_none() && again.unreadable.is_none());
     assert_eq!(
-        serde_json::to_value(&again).unwrap(),
+        serde_json::to_value(&again.config).unwrap(),
         serde_json::to_value(&config).unwrap()
     );
 }

@@ -41,8 +41,10 @@ jobs:
       - uses: actions/checkout@v4
         with:
           persist-credentials: false
-      - uses: dtolnay/rust-toolchain@stable
-      - uses: Swatinem/rust-cache@v2
+      - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
+        with:
+          toolchain: stable
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
       - run: cargo test --locked -p rpm-cli --no-run
 
       - name: Create exFAT and FAT32 disks and a network share
@@ -108,8 +110,10 @@ jobs:
       - uses: actions/checkout@v4
         with:
           persist-credentials: false
-      - uses: dtolnay/rust-toolchain@stable
-      - uses: Swatinem/rust-cache@v2
+      - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
+        with:
+          toolchain: stable
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
       - run: cargo test --locked -p rpm-cli --no-run
 
       - name: Create exFAT, FAT32, network and FUSE disks
@@ -183,6 +187,57 @@ jobs:
           done
           test -z "$failed" || { echo "Failed:$failed"; exit 1; }
 
+  linux-remote-disks:
+    if: ${{ !inputs.only || inputs.only == 'linux-remote-disks' }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 90
+    env:
+      RPM_KILL_POINTS: ${{ inputs.kill_points || '15' }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
+        with:
+          toolchain: stable
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+      - run: cargo test --locked -p rpm-cli --no-run
+
+      - name: Create an NFS disk and an SSH disk without hard links
+        run: |
+          set -eux
+          sudo apt-get update -o Acquire::Retries=3
+          sudo apt-get install -y -o Acquire::Retries=3 nfs-kernel-server nfs-common sshfs openssh-server
+          sudo modprobe nfsd || { sudo apt-get install -y "linux-modules-extra-$(uname -r)"; sudo modprobe nfsd; }
+          sudo mkdir -p /disks/{nfs,sshfs,nfs-share,ssh-share}
+          sudo chown "$USER" /disks /disks/*
+          echo '/disks/nfs-share localhost(rw,sync,no_subtree_check,insecure,fsid=1)' | sudo tee /etc/exports
+          sudo systemctl restart nfs-kernel-server
+          sudo mount -t nfs -o vers=4.2 localhost:/disks/nfs-share /disks/nfs
+          mkdir -p ~/.ssh && chmod 700 ~/.ssh
+          ssh-keygen -q -t ed25519 -N '' -f ~/.ssh/rpmtest
+          cat ~/.ssh/rpmtest.pub >> ~/.ssh/authorized_keys
+          chmod 600 ~/.ssh/authorized_keys
+          chmod go-w ~
+          sudo systemctl start ssh
+          sshfs -o disable_hardlink,StrictHostKeyChecking=accept-new,IdentityFile="$HOME/.ssh/rpmtest" "$USER@localhost:/disks/ssh-share" /disks/sshfs
+          findmnt -no FSTYPE /disks/nfs | grep -x nfs4
+          findmnt -no FSTYPE /disks/sshfs | grep -x fuse.sshfs
+          for fs in nfs sshfs; do echo x > "/disks/$fs/probe"; done
+          if ln /disks/sshfs/probe /disks/sshfs/probe2; then echo 'hard links are not off'; exit 1; fi
+
+      - name: NFS
+        shell: pwsh
+        env:
+          RPM_TEST_SERVER: /disks/nfs-share
+        run: ./scripts/test-on-disk.ps1 -Root /disks/nfs -Name 'Linux NFS'
+      - name: SSH disk without hard links
+        if: ${{ !cancelled() }}
+        shell: pwsh
+        env:
+          RPM_TEST_SERVER: /disks/ssh-share
+        run: ./scripts/test-on-disk.ps1 -Root /disks/sshfs -Name 'Linux SSHFS'
+
   full-disks:
     if: ${{ !inputs.only || inputs.only == 'full-disks' }}
     runs-on: ${{ matrix.os }}
@@ -195,8 +250,10 @@ jobs:
       - uses: actions/checkout@v4
         with:
           persist-credentials: false
-      - uses: dtolnay/rust-toolchain@stable
-      - uses: Swatinem/rust-cache@v2
+      - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
+        with:
+          toolchain: stable
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
       - run: cargo test --locked -p rpm-cli --no-run
 
       - name: Create small disks
@@ -271,8 +328,10 @@ jobs:
       - uses: actions/checkout@v4
         with:
           persist-credentials: false
-      - uses: dtolnay/rust-toolchain@stable
-      - uses: Swatinem/rust-cache@v2
+      - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
+        with:
+          toolchain: stable
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
       - name: Malformed inputs
         run: cargo test --locked -p rpm-core -p rpm-storage --test fuzz_malformed_inputs --test fuzz_storage_inputs -- --nocapture
       - name: Kill every command at 100 moments
@@ -291,8 +350,10 @@ jobs:
       - uses: actions/checkout@v4
         with:
           persist-credentials: false
-      - uses: dtolnay/rust-toolchain@nightly
-      - uses: Swatinem/rust-cache@v2
+      - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
+        with:
+          toolchain: nightly
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
           workspaces: fuzz
       - run: cargo install cargo-fuzz --version 0.13.2 --locked
@@ -325,8 +386,10 @@ jobs:
       - uses: actions/checkout@v4
         with:
           persist-credentials: false
-      - uses: dtolnay/rust-toolchain@stable
-      - uses: Swatinem/rust-cache@v2
+      - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
+        with:
+          toolchain: stable
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
       - name: Install a virtual screen and GUI libraries
         run: |
           sudo apt-get update -o Acquire::Retries=3

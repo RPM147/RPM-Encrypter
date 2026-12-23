@@ -49,7 +49,10 @@ fn after_attach() {
             continue;
         }
         assert!(c.listing("s.vault.001", PW).is_some(), "{name}");
-        assert!(!c.has(".rpm_split_journal_") && !c.has(".rpm_bak_"));
+        assert!(!c.has(".rpm_split_journal_"), "{name}");
+        // If the new version was complete it stays, and so do the old parts beside it.
+        let kept_new = result.to_string().contains("so it was kept");
+        assert_eq!(c.has(".rpm_bak_"), kept_new, "{name}: {result}");
         c.run(&["rekey", "s.vault.001", "--password-stdin"], &[PW, NEW_PW])
             .ok();
     }

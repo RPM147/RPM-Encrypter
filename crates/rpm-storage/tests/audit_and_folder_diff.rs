@@ -195,7 +195,7 @@ fn audit_tells_leftover_encrypted_copies_from_possible_secrets() {
     let root = tmp.path();
     let standard = make(root, "a.vault", false, false);
     let rs = make(root, "b.vault", true, false);
-    let files: [(&str, &[u8], Option<AuditStatus>); 9] = [
+    let files: [(&str, &[u8], Option<AuditStatus>); 11] = [
         (
             ".rpm_tmp_000000000001.part",
             &standard[..40],
@@ -218,6 +218,17 @@ fn audit_tells_leftover_encrypted_copies_from_possible_secrets() {
             Some(LeftoverPlaintext),
         ),
         (".rpm_tmp_00000000000c.part", b"ab", Some(LeftoverPlaintext)),
+        // A split journal, and a report with file names.
+        (
+            ".rpm_tmp_000000000004.part",
+            br#"{"pairs":[],"promoted_targets":["a.vault.001"]}"#,
+            Some(LeftoverEncrypted),
+        ),
+        (
+            ".rpm_tmp_00000000000e.part",
+            br#"{"scanned_count":1}"#,
+            Some(LeftoverPlaintext),
+        ),
         // Names the program never creates.
         (".rpm_tmp_notes.part", b"mine", None),
         (".rpm_tmp_00000000000d.txt", b"mine", None),
@@ -229,10 +240,10 @@ fn audit_tells_leftover_encrypted_copies_from_possible_secrets() {
     let r = scan(&[root.to_owned()], Default::default());
     assert_eq!(
         (r.leftover_encrypted_count, r.leftover_count),
-        (4, 2),
+        (5, 3),
         "{r:?}"
     );
-    assert_eq!((r.healthy_count, r.entries.len()), (2, 8), "{r:?}");
+    assert_eq!((r.healthy_count, r.entries.len()), (2, 10), "{r:?}");
     for (name, bytes, status) in files {
         let found = r.entries.iter().find(|e| e.path.ends_with(name));
         assert_eq!(found.map(|e| e.status), status, "{name}");
@@ -242,10 +253,11 @@ fn audit_tells_leftover_encrypted_copies_from_possible_secrets() {
     assert!(r.has_issues());
 
     // An encrypted copy can also belong to a running command, so it is not an issue.
-    fs::remove_file(root.join(".rpm_tmp_00000000000b.part")).unwrap();
-    fs::remove_file(root.join(".rpm_tmp_00000000000c.part")).unwrap();
+    for id in ['b', 'c', 'e'] {
+        fs::remove_file(root.join(format!(".rpm_tmp_00000000000{id}.part"))).unwrap();
+    }
     let r = scan(&[root.to_owned()], Default::default());
-    assert_eq!(r.leftover_encrypted_count, 4);
+    assert_eq!(r.leftover_encrypted_count, 5);
     assert!(!r.has_issues());
 }
 

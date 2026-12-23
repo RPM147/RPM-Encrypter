@@ -8,7 +8,7 @@ Bu sürüm, önceden fark edilmeyen sorunları görünür yapar: durdurulan prog
 
 **Betikleri etkileyebilecek değişiklikler**
 
-- `audit` artık durdurulan programdan kalan `.rpm_tmp_*` dosyalarını bildirir. Dosya açık kurtarma kelimeleri veya anahtar içerebilecekse `LeftoverPlaintext` olarak listelenir ve komut 1 koduyla çıkar. Yarım kalmış şifreli kopyalar `LeftoverEncrypted` olarak listelenir ve çıkış kodunu değiştirmez. `audit` bu dosyaları hiçbir zaman silmez. JSON çıktısına `leftover_encrypted_count` alanı eklendi.
+- `audit` artık durdurulan programdan kalan `.rpm_tmp_*` dosyalarını bildirir. Dosya açık kurtarma kelimeleri veya anahtar içerebilecekse `LeftoverPlaintext` olarak listelenir ve komut 1 koduyla çıkar. Yarım kalmış şifreli kopyalar ve parça listeleri `LeftoverEncrypted` olarak listelenir ve çıkış kodunu değiştirmez. `audit` bu dosyaları hiçbir zaman silmez. JSON çıktısına `leftover_encrypted_count` alanı eklendi.
 
 **Disk alanı**
 

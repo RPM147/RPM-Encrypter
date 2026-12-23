@@ -154,16 +154,23 @@ fn leftover_stage(path: &Path, name: &str, len: u64) -> Option<(AuditStatus, Str
     {
         return None;
     }
-    let mut magic = [0; 4];
-    let encrypted = part.is_some()
-        || len == 0
-        || fs::File::open(long_fs_path(path))
-            .and_then(|mut file| file.read_exact(&mut magic))
-            .is_ok_and(|()| magic == rpm_core::VAULT_MAGIC || magic == *b"RPMR");
+    // A split journal lists only part names and their identities.
+    let known = [
+        rpm_core::VAULT_MAGIC.as_slice(),
+        b"RPMR",
+        crate::split::JOURNAL_START,
+    ];
+    let starts_as_known = || {
+        let mut start = Vec::new();
+        fs::File::open(long_fs_path(path))
+            .and_then(|file| file.take(16).read_to_end(&mut start))
+            .is_ok_and(|_| known.iter().any(|k| start.starts_with(k)))
+    };
+    let encrypted = part.is_some() || len == 0 || starts_as_known();
     Some(if encrypted {
         (
             LeftoverEncrypted,
-            "Unfinished encrypted copy. If no operation is running, it can be deleted.".into(),
+            "Unfinished encrypted copy or its part list. If no operation is running, it can be deleted.".into(),
         )
     } else {
         (

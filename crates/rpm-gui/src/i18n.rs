@@ -1497,7 +1497,8 @@ pub fn audit_detail(entry: &rpm_storage::AuditEntry, lang: AppLanguage) -> Strin
         )
         .into(),
         LeftoverEncrypted => {
-            "Yarım kalmış şifreli kopya. Çalışan bir işlem yoksa silinebilir.".into()
+            "Yarım kalmış şifreli kopya veya parça listesi. Çalışan bir işlem yoksa silinebilir."
+                .into()
         }
         LeftoverPlaintext if is_leftover_file(&entry.path) => concat!(
             "Yarım kalmış dosya. Açık kurtarma kelimeleri veya anahtar içerebilir. ",

@@ -8,7 +8,7 @@ This release shows problems that used to stay hidden: files left by a stopped pr
 
 **Changes that can affect scripts**
 
-- `audit` now reports `.rpm_tmp_*` files that a stopped program left behind. If such a file may hold unencrypted recovery words or a key, it is listed as `LeftoverPlaintext` and the command exits with 1. Unfinished encrypted copies are listed as `LeftoverEncrypted` and do not change the exit code. `audit` never deletes these files. The JSON output has a new `leftover_encrypted_count` field.
+- `audit` now reports `.rpm_tmp_*` files that a stopped program left behind. If such a file may hold unencrypted recovery words or a key, it is listed as `LeftoverPlaintext` and the command exits with 1. Unfinished encrypted copies and part lists are listed as `LeftoverEncrypted` and do not change the exit code. `audit` never deletes these files. The JSON output has a new `leftover_encrypted_count` field.
 
 **Disk space**
 

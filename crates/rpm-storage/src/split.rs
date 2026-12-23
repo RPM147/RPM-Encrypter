@@ -1484,6 +1484,7 @@ impl SplitVolumeWriter {
                 .is_some_and(|name| name.to_string_lossy().contains(&tag))
         });
         let bytes = serde_json::to_vec(&publication)?;
+        debug_assert!(bytes.starts_with(JOURNAL_START));
         crate::atomic::atomic_write_private_new(&jp, |w| {
             w.write_all(&bytes)?;
             Ok(())
@@ -1786,6 +1787,9 @@ pub fn leftover_split_backups(vault_path: &Path) -> Result<Vec<PathBuf>, Storage
     backups.sort();
     Ok(backups)
 }
+
+/// First bytes of every journal, also of older versions.
+pub(crate) const JOURNAL_START: &[u8] = br#"{"pairs":["#;
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 struct SplitCommitJournal {

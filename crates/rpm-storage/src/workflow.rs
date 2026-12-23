@@ -32,7 +32,7 @@ use crate::split::{
     discover_split_parts, open_vault_reader, path_conflicts_with_split_set, path_is_within_dir,
     validate_split_bounds, vault_display_stem, write_split_vault,
 };
-use crate::wiper::{long_fs_path, PackedWipePlan, SecureWiper};
+use crate::wiper::{long_fs_path, PackedWipePlan};
 use crate::{error::StorageError, PathFilterConfig};
 
 /// Stream the inspection report without materializing a second, JSON-valued
@@ -1800,10 +1800,7 @@ pub fn decrypt_vault_v5_with_selector<'a>(
     impl Drop for DecryptStagingGuard {
         fn drop(&mut self) {
             if let Some(dir) = self.staging_dir.take() {
-                // Best-effort overwrite of decrypted staging files before unlinking (passes `None`
-                // for cancel so user-cancelled decryptions still scrub staging files).
-                let _ = SecureWiper::new(1).wipe_folder_cancellable(&dir, None);
-                let _ = fs::remove_dir_all(long_fs_path(&dir));
+                crate::wiper::discard_staging(&dir, &crate::wiper::CLOSING);
             }
             for dir in &self.created_dirs {
                 let _ = fs::remove_dir(dir);

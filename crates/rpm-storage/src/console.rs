@@ -1,6 +1,7 @@
 //! Windows ends a console program as soon as its close handler returns, so the handler has
 //! to stay inside the call while the program removes its staging files.
 use std::io;
+use std::sync::atomic::Ordering;
 use std::sync::OnceLock;
 use std::time::Duration;
 
@@ -19,6 +20,7 @@ unsafe extern "system" fn handler(event: u32) -> BOOL {
     ) {
         return FALSE;
     }
+    crate::wiper::CLOSING.store(true, Ordering::Relaxed);
     if ON_CLOSE.get().is_some_and(|needs_time| needs_time()) {
         // The process normally ends first. Windows enforces its own, shorter limit.
         std::thread::sleep(Duration::from_secs(30));

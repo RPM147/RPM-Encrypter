@@ -496,6 +496,7 @@ fn overwrite_open_file(
     len: u64,
     passes: u8,
     cancel: Option<&AtomicBool>,
+    abandon: bool,
 ) -> Result<(), StorageError> {
     if len == 0 {
         return Ok(());
@@ -515,8 +516,9 @@ fn overwrite_open_file(
         while remaining > 0 {
             let step = remaining.min(buf.len() as u64) as usize;
             rng.fill_bytes(&mut buf[..step]);
-            // Once a pass starts, finish it and let the caller unlink the file.
-            if remaining == len && is_cancelled(cancel) {
+            // Once a pass starts, finish it and let the caller unlink the file. Staging files are
+            // deleted in any case, so there a pass can be abandoned.
+            if (remaining == len || abandon) && is_cancelled(cancel) {
                 return if pass == 0 {
                     Err(StorageError::Cancelled)
                 } else {
@@ -637,11 +639,13 @@ impl WipeReport {
 
 pub struct SecureWiper {
     pub passes: u8,
+    /// Stop inside a pass when cancelled. The caller deletes the files itself.
+    abandon: bool,
 }
 
 impl Default for SecureWiper {
     fn default() -> Self {
-        Self { passes: 1 }
+        Self::new(1)
     }
 }
 
@@ -649,6 +653,7 @@ impl SecureWiper {
     pub fn new(passes: u8) -> Self {
         Self {
             passes: passes.max(1),
+            abandon: false,
         }
     }
 
@@ -759,7 +764,14 @@ impl SecureWiper {
         }
 
         if winfo.len > 0 {
-            overwrite_open_file(overwrite_buf, &mut wf, winfo.len, self.passes, cancel)?;
+            overwrite_open_file(
+                overwrite_buf,
+                &mut wf,
+                winfo.len,
+                self.passes,
+                cancel,
+                self.abandon,
+            )?;
         } else if is_cancelled(cancel) {
             return Err(StorageError::Cancelled);
         }
@@ -1081,6 +1093,7 @@ impl SecureWiper {
                     pre_overwrite_info.len,
                     self.passes,
                     cancel,
+                    self.abandon,
                 ) {
                     Ok(()) => {}
                     Err(StorageError::Cancelled) => return Err(StorageError::Cancelled),
@@ -1292,6 +1305,20 @@ impl SecureWiper {
     }
 }
 
+/// The system is about to end this process and allows only a few seconds for cleaning up.
+pub(crate) static CLOSING: AtomicBool = AtomicBool::new(false);
+
+/// Delete decrypted staging files. They are overwritten first, but not when `closing`: large
+/// files would not be finished in time and stay readable, while deleting them is quick.
+pub(crate) fn discard_staging(dir: &Path, closing: &AtomicBool) {
+    let wiper = SecureWiper {
+        passes: 1,
+        abandon: true,
+    };
+    let _ = wiper.wipe_folder_cancellable(dir, Some(closing));
+    let _ = fs::remove_dir_all(long_fs_path(dir));
+}
+
 #[cfg(test)]
 mod cancellation_tests {
     use super::*;
@@ -1361,6 +1388,27 @@ mod cancellation_tests {
         assert_eq!(WRITES.take(), Some(2));
         assert_eq!(outcome, FileWipeOutcome::Wiped);
         assert!(!path.exists());
+    }
+
+    #[test]
+    fn staging_files_are_deleted_without_overwriting_when_the_process_must_end() {
+        for (closing, writes) in [(true, 0), (false, 1)] {
+            let dir = tempfile::tempdir().unwrap();
+            let stage = dir.path().join("stage");
+            fs::create_dir(&stage).unwrap();
+            sources(&stage);
+            // The first write sets the flag, so the rest of that file is not overwritten.
+            WRITES.set(Some(0));
+            discard_staging(&stage, &AtomicBool::new(closing));
+            assert_eq!(WRITES.take(), Some(writes));
+            assert!(!stage.exists());
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let stage = dir.path().join("stage");
+        fs::create_dir_all(stage.join("sub")).unwrap();
+        sources(&stage.join("sub"));
+        discard_staging(&stage, &AtomicBool::new(false));
+        assert!(!stage.exists());
     }
 
     #[test]

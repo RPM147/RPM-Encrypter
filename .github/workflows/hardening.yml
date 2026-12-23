@@ -14,7 +14,7 @@ on:
         description: Kills per command on each disk
         default: '15'
       only:
-        description: Run a single job, such as linux-disks (empty for all)
+        description: Run a single job, or only linux-disks-network (empty for all)
         default: ''
 
 permissions:
@@ -99,7 +99,7 @@ jobs:
           if ($failed) { throw "Failed: $($failed -join ', ')" }
 
   linux-disks:
-    if: ${{ !inputs.only || inputs.only == 'linux-disks' }}
+    if: ${{ !inputs.only || startsWith(inputs.only, 'linux-disks') }}
     runs-on: ubuntu-latest
     timeout-minutes: 90
     env:
@@ -145,10 +145,11 @@ jobs:
           for fs in exfat vfat cifs fuse; do touch "/disks/$fs/probe"; done
 
       - name: exFAT
+        if: ${{ inputs.only != 'linux-disks-network' }}
         shell: pwsh
         run: ./scripts/test-on-disk.ps1 -Root /disks/exfat -Name 'Linux exFAT'
       - name: FAT32
-        if: ${{ !cancelled() }}
+        if: ${{ !cancelled() && inputs.only != 'linux-disks-network' }}
         shell: pwsh
         run: ./scripts/test-on-disk.ps1 -Root /disks/vfat -Name 'Linux FAT32'
       - name: Network share
@@ -158,12 +159,12 @@ jobs:
           RPM_TEST_SERVER: /disks/share
         run: ./scripts/test-on-disk.ps1 -Root /disks/cifs -Name 'Linux CIFS'
       - name: FUSE without hard links
-        if: ${{ !cancelled() }}
+        if: ${{ !cancelled() && inputs.only != 'linux-disks-network' }}
         shell: pwsh
         run: ./scripts/test-on-disk.ps1 -Root /disks/fuse -Name 'Linux FUSE exFAT'
 
       - name: Unplug a disk during a replacement
-        if: ${{ !cancelled() }}
+        if: ${{ !cancelled() && inputs.only != 'linux-disks-network' }}
         run: |
           set -u
           owner="uid=$(id -u),gid=$(id -g)"

@@ -186,7 +186,18 @@ fn assert_original_data(c: &Case, vault: &str, password: &str) {
     std::fs::create_dir(c.path("check")).unwrap();
     let args = ["decrypt", vault, "-o", "check", "--password-stdin"];
     c.run(&args, &[password]).ok();
-    assert!(c.is_big(checked_file(c, "big.bin"), BIG, 1), "wrong data");
+    let big = checked_file(c, "big.bin");
+    if let Err(first) = c.check_big(&big, BIG, 1) {
+        // Tell wrong data on the disk from an outdated view of a network client.
+        std::thread::sleep(Duration::from_secs(5));
+        let later = c.check_big(&big, BIG, 1);
+        let server = std::env::var_os("RPM_TEST_SERVER").map(|root| {
+            let folder = c.path("");
+            let copy = Case::keep(std::path::Path::new(&root).join(folder.file_name().unwrap()));
+            copy.check_big(&big, BIG, 1)
+        });
+        panic!("wrong data: {first}. After 5 s: {later:?}. On the server: {server:?}");
+    }
     assert_eq!(c.read(&checked_file(c, "note.txt")), b"note");
 }
 

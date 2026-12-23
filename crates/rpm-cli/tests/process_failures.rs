@@ -279,6 +279,29 @@ fn names_with_leading_spaces_stay_separate() {
 }
 
 #[test]
+fn many_changes_in_a_row_work() {
+    let c = Case::new();
+    c.write_big("s/big.bin", 6, 1);
+    c.write_big("add.bin", 2, 2);
+    c.encrypt(&["s", "--no-compress"]);
+    c.run(&["split", "s.vault", "--part-mb", "1"], &[]).ok();
+    let mut failed = Vec::new();
+    for round in 0..12 {
+        for vault in ["s.vault", "s.vault.001"] {
+            let rekey = c.run(&["rekey", vault, "--password-stdin"], &[PW, PW]);
+            let add = ["update", vault, "--add", "add.bin", "--replace"];
+            let update = c.run(&[&add[..], &["--password-stdin"]].concat(), &[PW]);
+            for (name, result) in [("rekey", rekey), ("update", update)] {
+                if result.code != Some(0) {
+                    failed.push(format!("round {round} {name} {vault}: {}", result.err));
+                }
+            }
+        }
+    }
+    assert!(failed.is_empty(), "{} failed: {failed:#?}", failed.len());
+}
+
+#[test]
 fn join_and_repair_replace_a_file_only_with_force() {
     let c = Case::new();
     c.write_big("s/big.bin", 3, 1);

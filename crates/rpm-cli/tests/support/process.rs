@@ -222,13 +222,26 @@ impl Case {
     }
 
     pub fn is_big(&self, name: impl AsRef<Path>, mib: usize, seed: u8) -> bool {
+        self.check_big(name, mib, seed).is_ok()
+    }
+
+    /// Like `is_big`, and says what is different.
+    pub fn check_big(&self, name: impl AsRef<Path>, mib: usize, seed: u8) -> Result<(), String> {
         let block = big_block(seed);
-        let Ok(mut file) = fs::File::open(self.path(name)) else {
-            return false;
-        };
+        let mut file = fs::File::open(self.path(name)).map_err(|e| format!("open: {e}"))?;
         let mut buf = vec![0; MIB];
-        (0..mib).all(|_| file.read_exact(&mut buf).is_ok() && buf == block)
-            && file.read(&mut buf).unwrap() == 0
+        for i in 0..mib {
+            file.read_exact(&mut buf)
+                .map_err(|e| format!("read of MiB {i}: {e}, size {:?}", file.metadata()))?;
+            if let Some(at) = (0..MIB).find(|&at| buf[at] != block[at]) {
+                let zeros = buf[at..].iter().take_while(|b| **b == 0).count();
+                return Err(format!("MiB {i} differs from byte {at}, {zeros} zeros"));
+            }
+        }
+        match file.read(&mut buf) {
+            Ok(0) => Ok(()),
+            end => Err(format!("longer than expected: {end:?}")),
+        }
     }
 
     pub fn read(&self, name: &str) -> Vec<u8> {

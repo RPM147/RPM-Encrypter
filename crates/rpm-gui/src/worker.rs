@@ -3696,7 +3696,7 @@ pub(crate) fn spawn_split_recover_scoped(
             return send_scoped(&tx, &ctx, scope, update);
         }
         // Recovery only renames files. Once started it runs to the end.
-        let update = match rpm_storage::recover_split_volume(&journal) {
+        let update = match rpm_storage::recover_split_volume_with_retry(&journal) {
             Ok((restored, first)) => {
                 let text = match lang {
                     AppLanguage::Tr => {

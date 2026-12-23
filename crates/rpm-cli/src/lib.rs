@@ -2273,7 +2273,7 @@ where
                 );
                 return 1;
             };
-            match rpm_storage::recover_split_volume(&journal) {
+            match rpm_storage::recover_split_volume_with_retry(&journal) {
                 Ok((restored, first)) => {
                     let _ = writeln!(
                         stdout,

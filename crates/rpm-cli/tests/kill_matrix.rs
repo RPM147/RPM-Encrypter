@@ -134,27 +134,13 @@ fn recover(c: &Case) {
     }
 }
 
-/// A network client can show a file under its old name for a while when the program was killed
-/// during the rename. The failed attempts must keep everything, so that a later one works.
 fn split_recover(c: &Case, part: &str) {
-    let start = Instant::now();
-    loop {
-        let result = c.run(&["split-recover", part], &[]);
-        if result.code == Some(0) {
-            if start.elapsed() > Duration::from_secs(1) {
-                println!("NETWORK recovery worked after {:?}", start.elapsed());
-            }
-            return;
-        }
-        let network = std::env::var_os("RPM_TEST_NETWORK").is_some();
-        assert!(network && start.elapsed() < NETWORK_CACHE, "{result}");
-        println!("NETWORK {:?}: {}", start.elapsed(), result.err.trim());
+    let result = c.run(&["split-recover", part], &[]);
+    if result.code != Some(0) {
         compare_with_server(c, part);
-        std::thread::sleep(Duration::from_secs(5));
     }
+    result.ok();
 }
-
-const NETWORK_CACHE: Duration = Duration::from_secs(90);
 
 /// Print names that the client and the server (`RPM_TEST_SERVER`) do not agree on.
 fn compare_with_server(c: &Case, part: &str) {

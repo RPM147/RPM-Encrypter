@@ -1917,6 +1917,28 @@ pub fn recover_split_journal(journal_path: &Path) -> Result<usize, StorageError>
     recover_split_volume(journal_path).map(|(restored, _)| restored)
 }
 
+/// [`recover_split_volume`] for users, which also copes with outdated names on network drives.
+///
+/// A network client can show a file under its old name after the program was killed during the
+/// rename. Listing the folder refreshes the names. Every attempt starts with a full check.
+pub fn recover_split_volume_with_retry(
+    journal_path: &Path,
+) -> Result<(usize, Option<PathBuf>), StorageError> {
+    for delay in [100, 400, 1500] {
+        match recover_split_volume(journal_path) {
+            Err(StorageError::Io(err))
+                if matches!(
+                    err.kind(),
+                    io::ErrorKind::NotFound | io::ErrorKind::AlreadyExists
+                ) => {}
+            result => return result,
+        }
+        std::thread::sleep(std::time::Duration::from_millis(delay));
+        fs::read_dir(parent_or_dot(journal_path))?.for_each(drop);
+    }
+    recover_split_volume(journal_path)
+}
+
 /// Like [`recover_split_journal`], and also returns the first part of the restored vault.
 /// It is `None` when nothing was left to restore, such as an interrupted first creation.
 pub fn recover_split_volume(journal_path: &Path) -> Result<(usize, Option<PathBuf>), StorageError> {

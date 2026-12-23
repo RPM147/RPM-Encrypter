@@ -134,17 +134,54 @@ fn recover(c: &Case) {
     }
 }
 
+/// A network client can show a file under its old name for a while when the program was killed
+/// during the rename. The failed attempts must keep everything, so that a later one works.
 fn split_recover(c: &Case, part: &str) {
-    let first = c.run(&["split-recover", part], &[]);
-    if first.code == Some(0) {
-        return;
+    let start = Instant::now();
+    loop {
+        let result = c.run(&["split-recover", part], &[]);
+        if result.code == Some(0) {
+            if start.elapsed() > Duration::from_secs(1) {
+                println!("NETWORK recovery worked after {:?}", start.elapsed());
+            }
+            return;
+        }
+        let network = std::env::var_os("RPM_TEST_NETWORK").is_some();
+        assert!(network && start.elapsed() < NETWORK_CACHE, "{result}");
+        println!("NETWORK {:?}: {}", start.elapsed(), result.err.trim());
+        compare_with_server(c, part);
+        std::thread::sleep(Duration::from_secs(5));
     }
-    // A server can finish the last rename after the kill. The failed attempt must have kept
-    // everything, so that a second one works.
-    assert!(std::env::var_os("RPM_TEST_NETWORK").is_some(), "{first}");
-    println!("first recovery on the network drive: {first}");
-    std::thread::sleep(Duration::from_secs(2));
-    c.run(&["split-recover", part], &[]).ok();
+}
+
+const NETWORK_CACHE: Duration = Duration::from_secs(90);
+
+/// Print names that the client and the server (`RPM_TEST_SERVER`) do not agree on.
+fn compare_with_server(c: &Case, part: &str) {
+    let Some(server) = std::env::var_os("RPM_TEST_SERVER") else {
+        return;
+    };
+    let client = c.path("");
+    let server = std::path::Path::new(&server).join(client.file_name().unwrap());
+    let folder = std::path::Path::new(part).parent().unwrap();
+    let names = |root: &std::path::Path| {
+        let entries = std::fs::read_dir(root.join(folder)).unwrap();
+        let names = entries.map(|e| e.unwrap().file_name().into_string().unwrap());
+        names.collect::<std::collections::BTreeSet<_>>()
+    };
+    let (seen, real) = (names(&client), names(&server));
+    for name in seen.union(&real) {
+        let path = client.join(folder).join(name);
+        let stat = std::fs::symlink_metadata(&path).is_ok();
+        let open = std::fs::File::open(&path).map(drop);
+        if !(seen.contains(name) && real.contains(name) && stat && open.is_ok()) {
+            println!(
+                "NETWORK   {name}: server {}, client list {}, stat {stat}, open {open:?}",
+                real.contains(name),
+                seen.contains(name)
+            );
+        }
+    }
 }
 
 fn checked_file(c: &Case, name: &str) -> String {

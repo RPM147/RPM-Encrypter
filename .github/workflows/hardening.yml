@@ -10,6 +10,9 @@ on:
       fuzz_seconds:
         description: Seconds per fuzz target
         default: '900'
+      only:
+        description: Run a single job, such as linux-disks (empty for all)
+        default: ''
 
 permissions:
   contents: read
@@ -26,6 +29,7 @@ env:
 
 jobs:
   windows-disks:
+    if: ${{ !inputs.only || inputs.only == 'windows-disks' }}
     runs-on: windows-latest
     timeout-minutes: 90
     env:
@@ -94,6 +98,7 @@ jobs:
           if ($failed) { throw "Failed: $($failed -join ', ')" }
 
   linux-disks:
+    if: ${{ !inputs.only || inputs.only == 'linux-disks' }}
     runs-on: ubuntu-latest
     timeout-minutes: 90
     env:
@@ -150,6 +155,7 @@ jobs:
         shell: pwsh
         env:
           RPM_TEST_NETWORK: '1'
+          RPM_TEST_SERVER: /disks/share
         run: ./scripts/test-on-disk.ps1 -Root /disks/cifs -Name 'Linux CIFS'
       - name: FUSE without hard links
         if: ${{ !cancelled() }}
@@ -174,6 +180,7 @@ jobs:
           test -z "$failed" || { echo "Failed:$failed"; exit 1; }
 
   long-tests:
+    if: ${{ !inputs.only || inputs.only == 'long-tests' }}
     runs-on: ${{ matrix.os }}
     timeout-minutes: 90
     strategy:
@@ -196,6 +203,7 @@ jobs:
         run: cargo test --locked -p rpm-cli --test kill_matrix -- --nocapture
 
   fuzz:
+    if: ${{ !inputs.only || inputs.only == 'fuzz' }}
     runs-on: ubuntu-latest
     timeout-minutes: 90
     strategy:
@@ -233,6 +241,7 @@ jobs:
           if-no-files-found: ignore
 
   linux-window:
+    if: ${{ !inputs.only || inputs.only == 'linux-window' }}
     runs-on: ubuntu-latest
     timeout-minutes: 45
     steps:

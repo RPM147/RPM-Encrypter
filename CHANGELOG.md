@@ -8,7 +8,7 @@ This release fixes split vault recovery on removable and network drives and a di
 
 **Split vaults**
 
-- `split-recover` and **Recover parts** now work on FAT32, exFAT and network drives, and after a disk was disconnected. They used to refuse with "Split set changed", because these drives can give a renamed file a new identity. An interrupted `update`, `rekey` or `repair` then left the vault closed. This does not help with a replacement that v4.10.1 or older already left unfinished on such a drive.
+- `split-recover` and **Recover parts** now work on FAT32, exFAT and network drives, and after a disk was disconnected. They used to refuse with "Split set changed", because these drives can give a renamed file a new identity. An interrupted `update`, `rekey` or `repair` then left the vault closed. On a network drive, recovery can take a few seconds longer, because it retries while the drive still shows old file names. This does not help with a replacement that v4.10.1 or older already left unfinished on such a drive.
 - Backup parts left by an interrupted cleanup no longer block every later `update`, `rekey` and `repair` of that vault. The next replacement deletes them, and `audit` mentions them, because they still open with the previous password.
 - A vault copy whose name ends in a date, such as `a.vault.20241231`, opens again. It was taken for a missing part, and also blocked a split vault with the same name in that folder.
 

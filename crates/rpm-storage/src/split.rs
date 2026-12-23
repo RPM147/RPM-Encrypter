@@ -1920,11 +1920,12 @@ pub fn recover_split_journal(journal_path: &Path) -> Result<usize, StorageError>
 /// [`recover_split_volume`] for users, which also copes with outdated names on network drives.
 ///
 /// A network client can show a file under its old name after the program was killed during the
-/// rename. Listing the folder refreshes the names. Every attempt starts with a full check.
+/// rename. Listing the folder often refreshes it. Otherwise the client drops the old name a few
+/// seconds after its last use, so the last pause is long. Every attempt starts with a full check.
 pub fn recover_split_volume_with_retry(
     journal_path: &Path,
 ) -> Result<(usize, Option<PathBuf>), StorageError> {
-    for delay in [100, 400, 1500] {
+    for delay in [100, 1500, 5000] {
         match recover_split_volume(journal_path) {
             Err(StorageError::Io(err))
                 if matches!(

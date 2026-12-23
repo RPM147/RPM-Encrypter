@@ -8,7 +8,7 @@ Bu sürüm, çıkarılabilir disklerde ve ağ sürücülerinde parçalı kasa ku
 
 **Parçalı kasalar**
 
-- `split-recover` ve **Parçaları kurtar** artık FAT32, exFAT ve ağ sürücülerinde, ayrıca disk çıkarılıp yeniden takıldıktan sonra da çalışır. Bu sürücüler adı değişen dosyaya yeni bir kimlik verebildiği için önceden “Parçalı kasa değişti” hatası alınıyordu. Yarım kalan `update`, `rekey` veya `repair` sonrasında kasa açılmıyordu. Bu düzeltme, v4.10.1 ve öncesinin böyle bir sürücüde zaten yarım bıraktığı işlemler için geçerli değildir.
+- `split-recover` ve **Parçaları kurtar** artık FAT32, exFAT ve ağ sürücülerinde, ayrıca disk çıkarılıp yeniden takıldıktan sonra da çalışır. Bu sürücüler adı değişen dosyaya yeni bir kimlik verebildiği için önceden “Parçalı kasa değişti” hatası alınıyordu. Yarım kalan `update`, `rekey` veya `repair` sonrasında kasa açılmıyordu. Ağ sürücüsünde kurtarma birkaç saniye uzun sürebilir, çünkü sürücü eski dosya adlarını gösterdiği sürece yeniden dener. Bu düzeltme, v4.10.1 ve öncesinin böyle bir sürücüde zaten yarım bıraktığı işlemler için geçerli değildir.
 - Yarım kalan temizlikten artan yedek parçalar, o kasadaki sonraki `update`, `rekey` ve `repair` işlemlerini engellemez. Sonraki işlem bunları siler. Önceki parolayla hâlâ açılabildikleri için `audit` bunları bildirir.
 - Adı tarihle biten `a.vault.20241231` gibi kasa kopyaları yeniden açılır. Önceden eksik parça sanılıyor, aynı klasördeki aynı adlı parçalı kasayı da engelliyordu.
 

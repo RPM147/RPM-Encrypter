@@ -156,11 +156,15 @@ fn compare_with_server(c: &Case, part: &str) {
         names.collect::<std::collections::BTreeSet<_>>()
     };
     let (seen, real) = (names(&client), names(&server));
-    for name in seen.union(&real) {
+    // The client can also remember names that it no longer lists.
+    let parts = (1..=40).map(|n| format!("s.vault.{n:03}"));
+    let all: std::collections::BTreeSet<_> = seen.union(&real).cloned().chain(parts).collect();
+    for name in &all {
         let path = client.join(folder).join(name);
         let stat = std::fs::symlink_metadata(&path).is_ok();
         let open = std::fs::File::open(&path).map(drop);
-        if !(seen.contains(name) && real.contains(name) && stat && open.is_ok()) {
+        let views = [real.contains(name), seen.contains(name), stat, open.is_ok()];
+        if views != [true; 4] && views != [false; 4] {
             println!(
                 "NETWORK   {name}: server {}, client list {}, stat {stat}, open {open:?}",
                 real.contains(name),

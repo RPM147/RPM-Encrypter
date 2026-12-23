@@ -10,6 +10,9 @@ on:
       fuzz_seconds:
         description: Seconds per fuzz target
         default: '900'
+      kill_points:
+        description: Kills per command on each disk
+        default: '15'
       only:
         description: Run a single job, such as linux-disks (empty for all)
         default: ''
@@ -33,7 +36,7 @@ jobs:
     runs-on: windows-latest
     timeout-minutes: 90
     env:
-      RPM_KILL_POINTS: '15'
+      RPM_KILL_POINTS: ${{ inputs.kill_points || '15' }}
     steps:
       - uses: actions/checkout@v4
         with:
@@ -100,7 +103,7 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 90
     env:
-      RPM_KILL_POINTS: '15'
+      RPM_KILL_POINTS: ${{ inputs.kill_points || '15' }}
     steps:
       - uses: actions/checkout@v4
         with:

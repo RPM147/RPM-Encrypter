@@ -292,20 +292,22 @@ pub(crate) fn disk_kind(dir: &Path) -> DiskKind {
     }
 }
 
-/// Make the client of an NFS disk ask the server for every name in a folder again. It does so
-/// only when the folder changed in a way that it did not cause by adding or removing a name.
-pub(crate) fn refresh_dir(dir: &Path) {
-    #[cfg(target_os = "linux")]
-    if disk_kind(dir) == DiskKind::Nfs {
-        use std::os::unix::ffi::OsStrExt;
-        if let Ok(path) = std::ffi::CString::new(dir.as_os_str().as_bytes()) {
-            // SAFETY: `path` ends with NUL, and a null pointer means the current time. The
-            // caller compares the names afterwards, so a failure is noticed there.
-            unsafe { libc::utimensat(libc::AT_FDCWD, path.as_ptr(), std::ptr::null(), 0) };
+/// Make an NFS client forget what it remembers about a name that differs from the listing of
+/// the folder. Only a request that uses the name reaches the server, and its answer corrects
+/// the client. The requests are chosen so that nothing is lost if the listing is wrong.
+pub(crate) fn forget_outdated_name(path: &Path, shown: bool) {
+    if shown {
+        // The answer should be that the file is not there.
+        let mut name = path.file_name().unwrap_or_default().to_owned();
+        name.push(format!(".rpm_check_{:08x}", OsRng.next_u32()));
+        let probe = path.with_file_name(name);
+        if fs::rename(path, &probe).is_ok() {
+            let _ = fs::rename(&probe, path);
         }
+    } else if fs::create_dir(path).is_ok() {
+        // The answer should have been that the name is in use.
+        let _ = fs::remove_dir(path);
     }
-    #[cfg(not(target_os = "linux"))]
-    let _ = dir;
 }
 
 /// Atomically rename `src` to `dst` without overwriting an existing destination.

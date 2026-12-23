@@ -1413,7 +1413,6 @@ impl SplitVolumeWriter {
         }
 
         let mut finals = Vec::with_capacity(self.staged_parts.len());
-        crate::atomic::refresh_dir(&self.parent);
         // Do not complete a set with an adjacent part from another writer.
         let occupied = self.staged_parts.len().max(obsolete_old_parts.len());
         if is_there(&split_part_path(&self.base_target, occupied + 1))? {
@@ -1462,6 +1461,9 @@ impl SplitVolumeWriter {
                 (orig.clone(), bak)
             })
             .collect();
+
+        let pairs = planned_backups.iter().flat_map(|(orig, bak)| [orig, bak]);
+        refresh_names(&self.parent, pairs.chain(staged.iter().map(|(_, f)| f)))?;
 
         let jp = self
             .parent
@@ -1903,14 +1905,6 @@ fn validate_journal(jp: &Path, j: &mut SplitCommitJournal) -> Result<(), Storage
         if *bak != split_backup_path(orig, id, i + 1) {
             return Err(bad_journal());
         }
-        if !regular_or_missing(orig)? && !regular_or_missing(bak)? {
-            let name = orig.file_name().unwrap_or_default().to_string_lossy();
-            return Err(io::Error::new(
-                io::ErrorKind::NotFound,
-                format!("Neither this part nor its backup was found / Bu parça da yedeği de bulunamadı: {name}"),
-            )
-            .into());
-        }
     }
     for (i, target) in j.promoted_targets.iter_mut().enumerate() {
         check_part(target, i + 1)?;
@@ -1974,21 +1968,45 @@ pub fn recover_split_volume_with_retry(journal_path: &Path) -> Result<SplitRecov
     recover_split_volume(journal_path)
 }
 
-/// Whether the folder lists exactly those parts of the journal that can be found by name.
-/// They differ while an NFS client shows outdated names, see [`crate::atomic::DiskKind::Nfs`].
-fn names_are_current(dir: &Path, j: &SplitCommitJournal) -> Result<bool, StorageError> {
+/// Those of `paths` that the folder lists but that cannot be found by name, or the other way
+/// round. That happens while an NFS client shows outdated names, see
+/// [`crate::atomic::DiskKind::Nfs`]. The flag tells whether the name is found.
+fn outdated_names<'a>(
+    dir: &Path,
+    paths: impl Iterator<Item = &'a PathBuf>,
+) -> Result<Vec<(&'a PathBuf, bool)>, StorageError> {
     let mut listed = HashSet::new();
     for entry in fs::read_dir(dir)? {
         listed.insert(os_name_key(&entry?.file_name()));
     }
-    let pairs = j.pairs.iter().flat_map(|(orig, bak)| [orig, bak]);
-    for path in pairs.chain(&j.promoted_targets) {
-        let name = os_name_key(path.file_name().unwrap_or_default());
-        if listed.contains(&name) != regular_or_missing(path)? {
-            return Ok(false);
+    let mut outdated = Vec::new();
+    for path in paths {
+        let shown = regular_or_missing(path)?;
+        if listed.contains(&os_name_key(path.file_name().unwrap_or_default())) != shown {
+            outdated.push((path, shown));
         }
     }
-    Ok(true)
+    Ok(outdated)
+}
+
+/// Correct outdated names on an NFS disk. Other disks are left alone.
+fn refresh_names<'a>(
+    dir: &Path,
+    paths: impl Iterator<Item = &'a PathBuf>,
+) -> Result<(), StorageError> {
+    if crate::atomic::disk_kind(dir) == crate::atomic::DiskKind::Nfs {
+        for (path, shown) in outdated_names(dir, paths)? {
+            crate::atomic::forget_outdated_name(path, shown);
+        }
+    }
+    Ok(())
+}
+
+impl SplitCommitJournal {
+    fn paths(&self) -> impl Iterator<Item = &PathBuf> {
+        let pairs = self.pairs.iter().flat_map(|(orig, bak)| [orig, bak]);
+        pairs.chain(&self.promoted_targets)
+    }
 }
 
 /// Keep the journal until the restored parts stay in place. A server can finish a change of the
@@ -2033,7 +2051,6 @@ fn is_complete(j: &SplitCommitJournal, ids: &[PartId], prints: &[String]) -> io:
 /// the previous version then remain as `.rpm_bak_*` files. Otherwise the previous version is
 /// restored and the new parts are removed.
 pub fn recover_split_volume(journal_path: &Path) -> Result<SplitRecovery, StorageError> {
-    crate::atomic::refresh_dir(parent_or_dot(journal_path));
     if !regular_or_missing(journal_path)? {
         return Ok(SplitRecovery::default());
     }
@@ -2063,13 +2080,25 @@ pub fn recover_split_volume(journal_path: &Path) -> Result<SplitRecovery, Storag
         return Err(bad_journal());
     }
     validate_journal(journal_path, &mut j)?;
-    let disk = crate::atomic::disk_kind(parent_or_dot(journal_path));
-    let outdated = |j: &SplitCommitJournal| {
+    let dir = parent_or_dot(journal_path);
+    let disk = crate::atomic::disk_kind(dir);
+    refresh_names(dir, j.paths())?;
+    let is_outdated = |j: &SplitCommitJournal| {
         let nfs = disk == crate::atomic::DiskKind::Nfs;
-        Ok::<_, StorageError>(nfs && !names_are_current(parent_or_dot(journal_path), j)?)
+        Ok::<_, StorageError>(nfs && !outdated_names(dir, j.paths())?.is_empty())
     };
-    if outdated(&j)? {
+    if is_outdated(&j)? {
         return Err(conflict().into());
+    }
+    for (orig, bak) in &j.pairs {
+        if !regular_or_missing(orig)? && !regular_or_missing(bak)? {
+            let name = orig.file_name().unwrap_or_default().to_string_lossy();
+            return Err(io::Error::new(
+                io::ErrorKind::NotFound,
+                format!("Neither this part nor its backup was found / Bu parça da yedeği de bulunamadı: {name}"),
+            )
+            .into());
+        }
     }
     let present = j
         .pairs
@@ -2144,9 +2173,8 @@ pub fn recover_split_volume(journal_path: &Path) -> Result<SplitRecovery, Storag
         }
     }
     if !kept_new {
-        crate::atomic::refresh_dir(parent_or_dot(journal_path));
         let is_restored = || {
-            if outdated(&j)? {
+            if is_outdated(&j)? {
                 return Ok(false);
             }
             for (orig, _) in &j.pairs {
@@ -3281,15 +3309,34 @@ mod journal_guards {
             pairs: vec![(path("a.vault.001"), path("bak"))],
             promoted_targets: vec![path("a.vault.001"), path("a.vault.002")],
         };
-        assert!(names_are_current(dir.path(), &j).unwrap());
+        let outdated = |dir: &Path| {
+            let found = outdated_names(dir, j.paths()).unwrap();
+            let name = |p: &Path| p.file_name().unwrap().to_string_lossy().into_owned();
+            found
+                .iter()
+                .map(|(p, shown)| (name(p), *shown))
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(outdated(dir.path()), []);
         fs::write(path("bak"), b"x").unwrap();
-        assert!(names_are_current(dir.path(), &j).unwrap());
+        assert_eq!(outdated(dir.path()), []);
         // Another folder stands for a client that lists something else than it finds.
         let other = tempfile::tempdir().unwrap();
-        assert!(!names_are_current(other.path(), &j).unwrap());
-        fs::remove_file(path("bak")).unwrap();
         fs::write(other.path().join("a.vault.002"), b"x").unwrap();
-        assert!(!names_are_current(other.path(), &j).unwrap());
+        assert_eq!(
+            outdated(other.path()),
+            [
+                ("bak".to_string(), true),
+                ("a.vault.002".to_string(), false)
+            ]
+        );
+        // Correcting a name that was right after all changes nothing.
+        crate::atomic::forget_outdated_name(&path("bak"), true);
+        crate::atomic::forget_outdated_name(&path("bak"), false);
+        crate::atomic::forget_outdated_name(&path("a.vault.002"), false);
+        crate::atomic::forget_outdated_name(&path("a.vault.002"), true);
+        assert_eq!(fs::read(path("bak")).unwrap(), b"x");
+        assert_eq!(fs::read_dir(dir.path()).unwrap().count(), 1);
     }
 
     #[test]

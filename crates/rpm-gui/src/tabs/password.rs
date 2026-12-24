@@ -6,12 +6,12 @@ use eframe::egui;
 use rpm_storage::config::AppLanguage;
 use zeroize::Zeroize;
 
-use crate::state::{strength_label_and_color_from_score, AppState, PasswordGenMode, Tab};
+use crate::state::{strength_from_score, AppState, PasswordGenMode, Tab};
 use crate::theme;
 
 pub fn ui(ui: &mut egui::Ui, ctx: &egui::Context, state: &mut AppState) {
     let s = state.strings();
-    theme::page_header(ui, s.pwg_heading, None);
+    theme::page_header(ui, s.sec_tools);
 
     theme::section_card(ui, |ui| {
         ui.horizontal_wrapped(|ui| {
@@ -30,11 +30,10 @@ pub fn ui(ui: &mut egui::Ui, ctx: &egui::Context, state: &mut AppState) {
         theme::clear_text_edit_undoer(ui.ctx(), gen_resp.id);
         ui.add_space(6.0);
         let gen_score = state.pwgen.pw_strength_cache.score(&state.pwgen.generated);
-        let (label, frac, color) =
-            strength_label_and_color_from_score(gen_score, state.config.language);
+        let (label, frac) = strength_from_score(gen_score, state.config.language);
         ui.horizontal(|ui| {
             ui.label(s.lbl_strength);
-            theme::strength_meter(ui, frac, color, label);
+            theme::strength_meter(ui, frac, label);
         });
 
         if let Some(deadline) = state.clipboard_deadline {
@@ -58,16 +57,14 @@ pub fn ui(ui: &mut egui::Ui, ctx: &egui::Context, state: &mut AppState) {
                 state.generate_password();
             }
             if !state.pwgen.generated.is_empty()
-                && ui
-                    .add(egui::Button::new(s.btn_copy_30s).min_size(egui::vec2(0.0, 34.0)))
-                    .clicked()
+                && ui.add(theme::secondary_button(s.btn_copy_30s)).clicked()
             {
                 let text = state.pwgen.generated.clone();
                 state.copy_secret_with_autoclear(ctx, text, s.status_pw_copied);
             }
             if !state.pwgen.generated.is_empty()
                 && ui
-                    .add(egui::Button::new(s.btn_use_in_encrypt).min_size(egui::vec2(0.0, 34.0)))
+                    .add(theme::secondary_button(s.btn_use_in_encrypt))
                     .clicked()
             {
                 state.encrypt.recovery_prompt = None;
@@ -103,7 +100,7 @@ pub fn ui(ui: &mut egui::Ui, ctx: &egui::Context, state: &mut AppState) {
                     s.pwg_bits
                 ));
             });
-            ui.horizontal_wrapped(|ui| {
+            theme::controls_row(ui, |ui| {
                 ui.label(s.pwg_separator);
                 for (sep, label) in [("-", "-"), (" ", s.pwg_space), (".", "."), ("_", "_")] {
                     ui.selectable_value(&mut state.pwgen.diceware_separator, sep.to_owned(), label);
@@ -118,27 +115,31 @@ pub fn ui(ui: &mut egui::Ui, ctx: &egui::Context, state: &mut AppState) {
         ui.horizontal_wrapped(|ui| {
             ui.add_enabled(
                 !(only_one && state.pwgen.include_uppercase),
-                egui::Checkbox::new(&mut state.pwgen.include_uppercase, s.chk_uppercase),
+                theme::Check::new(&mut state.pwgen.include_uppercase, s.chk_uppercase),
             )
             .on_disabled_hover_text(s.err_pw_no_class);
             ui.add_enabled(
                 !(only_one && state.pwgen.include_lowercase),
-                egui::Checkbox::new(&mut state.pwgen.include_lowercase, s.chk_lowercase),
+                theme::Check::new(&mut state.pwgen.include_lowercase, s.chk_lowercase),
             )
             .on_disabled_hover_text(s.err_pw_no_class);
             ui.add_enabled(
                 !(only_one && state.pwgen.include_digits),
-                egui::Checkbox::new(&mut state.pwgen.include_digits, s.chk_digits),
+                theme::Check::new(&mut state.pwgen.include_digits, s.chk_digits),
             )
             .on_disabled_hover_text(s.err_pw_no_class);
             ui.add_enabled(
                 !(only_one && state.pwgen.include_symbols),
-                egui::Checkbox::new(&mut state.pwgen.include_symbols, s.chk_symbols),
+                theme::Check::new(&mut state.pwgen.include_symbols, s.chk_symbols),
             )
             .on_disabled_hover_text(s.err_pw_no_class);
         });
         ui.add_space(2.0);
-        ui.checkbox(&mut state.pwgen.exclude_ambiguous, s.chk_exclude_ambiguous);
+        theme::check(
+            ui,
+            &mut state.pwgen.exclude_ambiguous,
+            s.chk_exclude_ambiguous,
+        );
     });
 
     ui.add_space(12.0);

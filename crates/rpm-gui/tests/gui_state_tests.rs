@@ -23,11 +23,11 @@ use rpm_gui::progress::{
 use rpm_gui::queue::QueuedJobKind;
 use rpm_gui::reveal::reveal_command_spec;
 use rpm_gui::state::{
-    clamp_ui_scale_percent, strength_label_and_color_for, ui_scale_zoom_factor, AppState,
-    BuiltinEncryptPreset, ContainerSizeError, ContainerSizePreset, PasswordGenFields,
-    RecoveryPrompt, SessionClearReason, Tab, ARGON_ITERATIONS_RANGE, ARGON_PARALLELISM_RANGE,
-    CONTAINER_MAX_MIB, CONTAINER_MIB, PWGEN_AMBIGUOUS, PWGEN_DIGITS, PWGEN_LOWERCASE,
-    PWGEN_SYMBOLS, PWGEN_UPPERCASE, UI_SCALE_DEFAULT, UI_SCALE_MAX, UI_SCALE_MIN, UI_SCALE_PRESETS,
+    clamp_ui_scale_percent, strength_of, ui_scale_zoom_factor, AppState, BuiltinEncryptPreset,
+    ContainerSizeError, ContainerSizePreset, PasswordGenFields, RecoveryPrompt, SessionClearReason,
+    Tab, ARGON_ITERATIONS_RANGE, ARGON_PARALLELISM_RANGE, CONTAINER_MAX_MIB, CONTAINER_MIB,
+    PWGEN_AMBIGUOUS, PWGEN_DIGITS, PWGEN_LOWERCASE, PWGEN_SYMBOLS, PWGEN_UPPERCASE,
+    UI_SCALE_DEFAULT, UI_SCALE_MAX, UI_SCALE_MIN, UI_SCALE_PRESETS,
 };
 use rpm_gui::{fonts, i18n, load_app_icon, worker};
 use rpm_storage::config::{load_config_from, AppConfig, AppLanguage, EncryptProfile, ThemeMode};
@@ -110,7 +110,7 @@ fn bilingual_tr_en_strings_and_keyboard_shortcuts_and_modals() {
     assert_eq!(tr.tab_settings, "Ayarlar");
     assert_eq!(en.tab_encrypt, "Encrypt");
     assert_eq!(en.tab_settings, "Settings");
-    assert_ne!(tr.enc_heading, en.enc_heading);
+    assert_ne!(tr.tab_encrypt, en.tab_encrypt);
 
     let mut st = fresh_state();
     for (idx, tab) in Tab::ALL.into_iter().enumerate() {
@@ -156,14 +156,12 @@ fn config_backward_compat_and_strength_meter() {
     assert_eq!(loaded.wipe_passes, 2);
     assert_eq!(loaded.language, AppLanguage::Tr);
 
-    let (_, empty_frac, _) = strength_label_and_color_for("", AppLanguage::Tr);
+    let (_, empty_frac) = strength_of("", AppLanguage::Tr);
     assert_eq!(empty_frac, 0.0);
 
-    let (weak_tr, weak_frac, _) = strength_label_and_color_for("12345", AppLanguage::Tr);
-    let (strong_tr, strong_frac, _) =
-        strength_label_and_color_for("K9#mP2$vL8@qR4!zX7", AppLanguage::Tr);
-    let (strong_en, strong_frac_en, _) =
-        strength_label_and_color_for("K9#mP2$vL8@qR4!zX7", AppLanguage::En);
+    let (weak_tr, weak_frac) = strength_of("12345", AppLanguage::Tr);
+    let (strong_tr, strong_frac) = strength_of("K9#mP2$vL8@qR4!zX7", AppLanguage::Tr);
+    let (strong_en, strong_frac_en) = strength_of("K9#mP2$vL8@qR4!zX7", AppLanguage::En);
     assert!(strong_frac > weak_frac);
     assert_eq!(strong_frac, strong_frac_en);
     assert_ne!(weak_tr, strong_tr);
@@ -1539,6 +1537,7 @@ fn populate_all_sensitive_fields(st: &mut AppState) {
         path: PathBuf::from("queued.vault"),
     });
     st.last_action = Some(rpm_gui::state::LastCompletedAction {
+        tab: rpm_gui::state::Tab::Encrypt,
         summary: "done".into(),
         reveal_path: PathBuf::from("secret.vault"),
         verify_vault: Some(PathBuf::from("secret.vault")),

@@ -16,7 +16,7 @@ use zeroize::Zeroize;
 
 pub(super) fn counts(ui: &mut egui::Ui, s: &Strings, m: &mut u8, n: &mut u8) -> bool {
     let old = (*m, *n);
-    ui.horizontal_wrapped(|ui| {
+    crate::theme::controls_row(ui, |ui| {
         ui.label(s.shamir_threshold);
         ui.add(egui::DragValue::new(m).range(2..=16));
         *n = (*n).max(*m);
@@ -171,7 +171,7 @@ pub(super) fn section(ui: &mut egui::Ui, state: &mut AppState) {
                     false,
                 );
                 theme::clear_text_edit_undoer(ui.ctx(), label.id);
-                ui.checkbox(&mut fields.has_keyfile, s.shamir_keyfile);
+                theme::check(ui, &mut fields.has_keyfile, s.shamir_keyfile);
                 if ui.button(s.shamir_generate).clicked() {
                     fields.status.zeroize();
                     fields.status = fields.generate().err().map(|e| e.to_string());

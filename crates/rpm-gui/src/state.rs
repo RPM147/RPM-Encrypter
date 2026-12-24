@@ -14,8 +14,7 @@ use rpm_core::constants::{MAX_CONTAINER_SIZE, MIN_CONTAINER_SIZE};
 use rpm_core::{CryptoError, FileManifestEntry, KdfParams, SecretKey};
 use rpm_storage::config::{
     default_config_path, load_config_with_status, normalize_profile_name_key, save_config_to,
-    AppConfig, AppLanguage, EncryptProfile, ThemeMode, MAX_ENCRYPT_PROFILES,
-    MAX_IDLE_CLEAR_MINUTES,
+    AppConfig, AppLanguage, EncryptProfile, MAX_ENCRYPT_PROFILES, MAX_IDLE_CLEAR_MINUTES,
 };
 use rpm_storage::shell_integration::{self, ShellIntegrationStatus};
 use rpm_storage::{
@@ -218,6 +217,8 @@ pub enum SessionClearReason {
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct LastCompletedAction {
+    /// Tab that the job belongs to. Its opening view shows the result too.
+    pub tab: Tab,
     pub summary: String,
     pub reveal_path: PathBuf,
     pub verify_vault: Option<PathBuf>,
@@ -408,6 +409,53 @@ impl Tab {
             Tab::Rekey => s.tab_rekey,
             Tab::Password => s.tab_password,
             Tab::Settings => s.tab_settings,
+        }
+    }
+}
+
+/// Entries of the navigation rail. The vault section holds the three tabs that open a vault.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Section {
+    Encrypt,
+    Vault,
+    Tools,
+    Settings,
+}
+
+impl Section {
+    pub const ALL: [Section; 4] = [
+        Section::Encrypt,
+        Section::Vault,
+        Section::Tools,
+        Section::Settings,
+    ];
+
+    pub fn tabs(self) -> &'static [Tab] {
+        match self {
+            Section::Encrypt => &[Tab::Encrypt],
+            Section::Vault => &[Tab::Decrypt, Tab::Inspect, Tab::Rekey],
+            Section::Tools => &[Tab::Password],
+            Section::Settings => &[Tab::Settings],
+        }
+    }
+
+    pub fn label(self, s: &'static Strings) -> &'static str {
+        match self {
+            Section::Encrypt => s.tab_encrypt,
+            Section::Vault => s.sec_vault,
+            Section::Tools => s.sec_tools,
+            Section::Settings => s.tab_settings,
+        }
+    }
+}
+
+impl Tab {
+    pub fn section(self) -> Section {
+        match self {
+            Tab::Encrypt => Section::Encrypt,
+            Tab::Decrypt | Tab::Inspect | Tab::Rekey => Section::Vault,
+            Tab::Password => Section::Tools,
+            Tab::Settings => Section::Settings,
         }
     }
 }
@@ -1570,6 +1618,9 @@ pub struct AppState {
     pub status: String,
     pub is_error: bool,
     pub logs: Vec<String>,
+    /// Count every message and log line, so the window also notices a repeated text.
+    pub(crate) status_seq: u64,
+    pub(crate) log_seq: u64,
     pub config: AppConfig,
     pub config_path: Option<PathBuf>,
     /// The settings file could not be read, so this session must not replace it.
@@ -1668,6 +1719,8 @@ impl AppState {
             status: s.status_ready.into(),
             is_error: false,
             logs: Vec::new(),
+            status_seq: 0,
+            log_seq: 0,
             config,
             config_path,
             config_unreadable: false,
@@ -1800,6 +1853,7 @@ impl AppState {
     pub fn set_status(&mut self, msg: impl Into<String>, error: bool) {
         self.status = msg.into();
         self.is_error = error;
+        self.status_seq += 1;
     }
 
     pub fn begin_transfer(&mut self, status: impl Into<String>) {
@@ -1952,6 +2006,7 @@ impl AppState {
 
     pub fn push_log(&mut self, line: impl Into<String>) {
         self.logs.push(line.into());
+        self.log_seq += 1;
         if self.logs.len() > 200 {
             let overflow = self.logs.len() - 200;
             self.logs.drain(0..overflow);
@@ -2594,11 +2649,8 @@ impl AppState {
         closed
     }
 
-    /// Add external paths (from OS drag-and-drop or Explorer/CLI args), switching tabs smartly.
-    pub fn add_dropped_paths(&mut self, paths: Vec<PathBuf>, forced_tab: Option<Tab>) {
-        if paths.is_empty() {
-            return;
-        }
+    /// Vaults are opened, everything else is encrypted.
+    fn tab_for_paths(paths: &[PathBuf]) -> Tab {
         let mut split_cache = SplitDiscoveryCache::default();
         let all_vaults = paths.iter().all(|p| {
             if p.is_dir() {
@@ -2607,12 +2659,29 @@ impl AppState {
             is_vault_or_split_filename(p)
                 || (p.is_file() && matches!(split_cache.discover(p), Ok(Some(_)) | Err(_)))
         });
-
-        let target = forced_tab.unwrap_or(if all_vaults {
+        if all_vaults {
             Tab::Decrypt
         } else {
             Tab::Encrypt
-        });
+        }
+    }
+
+    /// Tab that receives files dropped onto the window while the current tab is open.
+    pub fn drop_target(&self, paths: &[PathBuf]) -> Tab {
+        match self.active_tab {
+            Tab::Decrypt if paths.iter().all(|p| !p.is_dir()) => Tab::Decrypt,
+            tab @ (Tab::Inspect | Tab::Rekey) => tab,
+            _ => Self::tab_for_paths(paths),
+        }
+    }
+
+    /// Add external paths (from OS drag-and-drop or Explorer/CLI args), switching tabs smartly.
+    pub fn add_dropped_paths(&mut self, paths: Vec<PathBuf>, forced_tab: Option<Tab>) {
+        if paths.is_empty() {
+            return;
+        }
+        let target = forced_tab.unwrap_or_else(|| Self::tab_for_paths(&paths));
+        let mut split_cache = SplitDiscoveryCache::default();
         let lang = self.config.language;
 
         match target {
@@ -2799,14 +2868,6 @@ impl AppState {
         self.set_language(next);
     }
 
-    pub fn toggle_theme(&mut self, ctx: &egui::Context) {
-        self.config.theme = match self.config.theme {
-            ThemeMode::Dark => ThemeMode::Light,
-            ThemeMode::Light => ThemeMode::Dark,
-        };
-        self.apply_theme_visuals(ctx);
-    }
-
     pub fn apply_theme_visuals(&self, ctx: &egui::Context) {
         crate::theme::apply_theme(ctx, self.config.theme);
     }
@@ -2825,34 +2886,23 @@ impl AppState {
     }
 }
 
-pub fn strength_label_and_color(pw: &str) -> (&'static str, egui::Color32) {
-    let (lbl, _frac, color) = strength_label_and_color_for(pw, AppLanguage::En);
-    (lbl, color)
-}
-
-pub fn strength_label_and_color_from_score(
-    score: Option<zxcvbn::Score>,
-    lang: AppLanguage,
-) -> (&'static str, f32, egui::Color32) {
+pub fn strength_from_score(score: Option<zxcvbn::Score>, lang: AppLanguage) -> (&'static str, f32) {
     let s = i18n::strings(lang);
     let Some(score) = score else {
-        return (s.str_empty, 0.0, egui::Color32::GRAY);
+        return (s.str_empty, 0.0);
     };
     match u8::from(score) {
-        0 => (s.str_very_weak, 0.15, egui::Color32::from_rgb(239, 68, 68)),
-        1 => (s.str_weak, 0.35, egui::Color32::from_rgb(249, 115, 22)),
-        2 => (s.str_fair, 0.58, egui::Color32::from_rgb(245, 158, 11)),
-        3 => (s.str_good, 0.80, egui::Color32::from_rgb(59, 130, 246)),
-        _ => (s.str_strong, 1.0, egui::Color32::from_rgb(34, 197, 94)),
+        0 => (s.str_very_weak, 0.15),
+        1 => (s.str_weak, 0.35),
+        2 => (s.str_fair, 0.58),
+        3 => (s.str_good, 0.80),
+        _ => (s.str_strong, 1.0),
     }
 }
 
-pub fn strength_label_and_color_for(
-    pw: &str,
-    lang: AppLanguage,
-) -> (&'static str, f32, egui::Color32) {
+pub fn strength_of(pw: &str, lang: AppLanguage) -> (&'static str, f32) {
     let score = (!pw.is_empty()).then(|| zxcvbn::zxcvbn(pw, &[]).score());
-    strength_label_and_color_from_score(score, lang)
+    strength_from_score(score, lang)
 }
 
 #[test]
@@ -2955,7 +3005,7 @@ fn an_unreadable_settings_file_is_never_replaced() {
     };
     assert!(state.config_unreadable && state.is_error);
     assert_eq!(state.logs.len(), 1);
-    state.config.theme = ThemeMode::Light;
+    state.config.theme = rpm_storage::config::ThemeMode::Light;
     state.persist_config_best_effort();
     state.save_preferences().unwrap_err();
     state.save_current_encrypt_profile("other").unwrap_err();

@@ -14,6 +14,7 @@ use crate::explorer::{
     category_badge, file_basename, FileCategory, FileCategoryFilter, ManifestViewMode, SizeFilter,
 };
 use crate::i18n::Strings;
+use crate::icons::Icon;
 use crate::progress::format_bytes;
 use crate::queue::QueuedJobKind;
 use crate::state::{AppState, DiffTargetKind, SplitSizeError, SplitSizePreset, WorkerUpdate};
@@ -80,7 +81,7 @@ fn render_manifest_file_row(
     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
         ui.weak(format!("({})", format_size(entry.size)));
         ui.with_layout(egui::Layout::left_to_right(egui::Align::Center), |ui| {
-            if ui.checkbox(&mut checked, "").changed() {
+            if theme::check(ui, &mut checked, "").changed() {
                 if checked {
                     selected_paths.insert(entry.path.clone());
                 } else if let Some(mut path) = selected_paths.take(&entry.path) {
@@ -149,7 +150,9 @@ fn diff_vault_side_ui(
                     });
                 } else {
                     theme::form_text_edit(ui, id_salt, vault_path, field_w, row_h, false);
-                    if theme::form_action_button(ui, id_salt, s.btn_browse, row_h).clicked() {
+                    if theme::form_action_button(ui, id_salt, Icon::Folder, s.btn_browse, row_h)
+                        .clicked()
+                    {
                         if let Some(p) = rfd::FileDialog::new()
                             .add_filter("RPM Vault", &["vault", "001"])
                             .add_filter("All Files", &["*"])
@@ -165,7 +168,7 @@ fn diff_vault_side_ui(
             }
 
             ui.add_space(4.0);
-            ui.checkbox(use_recovery, s.chk_unlock_rec);
+            theme::check(ui, use_recovery, s.chk_unlock_rec);
             if *use_recovery {
                 ui.weak(s.lbl_rec_phrase);
                 let rec_resp = ui.add(
@@ -180,14 +183,7 @@ fn diff_vault_side_ui(
                 ui.weak(s.lbl_password);
                 ui.horizontal(|ui| {
                     theme::form_secret_edit(ui, id_salt, password, field_w, row_h, !*show_password);
-                    let toggle_lbl = if *show_password {
-                        s.btn_hide
-                    } else {
-                        s.btn_show
-                    };
-                    if theme::form_action_button(ui, id_salt, toggle_lbl, row_h).clicked() {
-                        *show_password = !*show_password;
-                    }
+                    theme::reveal_button(ui, id_salt, show_password, s, row_h);
                 });
 
                 ui.add_space(4.0);
@@ -214,7 +210,7 @@ fn folder_input(
 ) {
     let response = theme::form_text_edit(ui, group, path, w, h, false);
     theme::clear_text_edit_undoer(ui.ctx(), response.id);
-    if theme::form_action_button(ui, group, s.btn_browse, h)
+    if theme::form_action_button(ui, group, Icon::Folder, s.btn_browse, h)
         .on_hover_text(s.browse_folder)
         .clicked()
     {
@@ -300,16 +296,14 @@ fn audit_card(
                     )
                 });
                 ui.horizontal_wrapped(|ui| {
-                    ui.checkbox(&mut state.audit.recursive, s.audit_recursive);
-                    ui.checkbox(&mut state.audit.include_all_files, s.audit_all);
+                    theme::check(ui, &mut state.audit.recursive, s.audit_recursive);
+                    theme::check(ui, &mut state.audit.include_all_files, s.audit_all);
                 });
                 ui.horizontal_wrapped(|ui| {
                     let scan = ui
                         .add(theme::primary_button(s.audit_scan, ui.visuals()))
                         .clicked();
-                    let repair = ui
-                        .add(egui::Button::new(s.audit_repair).min_size(egui::vec2(0.0, 34.0)))
-                        .clicked();
+                    let repair = ui.add(theme::secondary_button(s.audit_repair)).clicked();
                     if scan || repair {
                         let dir = PathBuf::from(state.audit.target_dir.trim());
                         state.audit.report = None;
@@ -482,7 +476,6 @@ pub fn ui(
     cancel: &Arc<AtomicBool>,
 ) {
     let s = state.strings();
-    theme::page_header(ui, s.ins_heading, None);
 
     let inspect_labels = [s.lbl_vault, s.lbl_password, s.lbl_output_folder];
 
@@ -509,7 +502,9 @@ pub fn ui(
             {
                 vault_changed = true;
             }
-            if theme::form_action_button(ui, "inspect_top", s.btn_browse, form.row_h).clicked() {
+            if theme::form_action_button(ui, "inspect_top", Icon::Folder, s.btn_browse, form.row_h)
+                .clicked()
+            {
                 if let Some(p) = rfd::FileDialog::new()
                     .add_filter("RPM Vault", &["vault", "001"])
                     .add_filter("All Files", &["*"])
@@ -533,7 +528,7 @@ pub fn ui(
         }
 
         ui.add_space(4.0);
-        ui.checkbox(&mut state.inspect.use_recovery, s.chk_unlock_rec);
+        theme::check(ui, &mut state.inspect.use_recovery, s.chk_unlock_rec);
         ui.add_space(4.0);
         if state.inspect.use_recovery {
             ui.weak(s.lbl_rec_phrase);
@@ -554,14 +549,13 @@ pub fn ui(
                     form.row_h,
                     !state.inspect.show_password,
                 );
-                let toggle_lbl = if state.inspect.show_password {
-                    s.btn_hide
-                } else {
-                    s.btn_show
-                };
-                if theme::form_action_button(ui, "inspect_top", toggle_lbl, form.row_h).clicked() {
-                    state.inspect.show_password = !state.inspect.show_password;
-                }
+                theme::reveal_button(
+                    ui,
+                    "inspect_top",
+                    &mut state.inspect.show_password,
+                    s,
+                    form.row_h,
+                );
             });
 
             ui.add_space(4.0);
@@ -623,10 +617,7 @@ pub fn ui(
                 }
             }
             if ui
-                .add_enabled(
-                    !state.busy,
-                    egui::Button::new(s.btn_integrity_check).min_size(egui::vec2(0.0, 34.0)),
-                )
+                .add_enabled(!state.busy, theme::secondary_button(s.btn_integrity_check))
                 .clicked()
             {
                 let p = PathBuf::from(state.inspect.vault_path.trim());
@@ -646,10 +637,7 @@ pub fn ui(
                     );
                 }
             }
-            if ui
-                .add(egui::Button::new(s.btn_queue_short).min_size(egui::vec2(0.0, 34.0)))
-                .clicked()
-            {
+            if ui.add(theme::secondary_button(s.btn_queue_short)).clicked() {
                 let path = PathBuf::from(state.inspect.vault_path.trim());
                 if path.is_file() {
                     let _ = state.try_enqueue_job(QueuedJobKind::IntegrityCheck { path });
@@ -658,10 +646,7 @@ pub fn ui(
                 }
             }
             if ui
-                .add_enabled(
-                    !state.busy,
-                    egui::Button::new(s.btn_repair).min_size(egui::vec2(0.0, 34.0)),
-                )
+                .add_enabled(!state.busy, theme::secondary_button(s.btn_repair))
                 .clicked()
             {
                 let path = PathBuf::from(state.inspect.vault_path.trim());
@@ -683,10 +668,7 @@ pub fn ui(
                     );
                 }
             }
-            if ui
-                .add(egui::Button::new(s.btn_queue_short).min_size(egui::vec2(0.0, 34.0)))
-                .clicked()
-            {
+            if ui.add(theme::secondary_button(s.btn_queue_short)).clicked() {
                 let path = PathBuf::from(state.inspect.vault_path.trim());
                 if path.is_file() {
                     let _ = state.try_enqueue_job(QueuedJobKind::Repair { path });
@@ -856,12 +838,9 @@ pub fn ui(
                                             }
                                             let mut all = selected == count;
                                             if ui
-                                                .add(
-                                                    egui::Checkbox::new(&mut all, "")
-                                                        .indeterminate(
-                                                            selected > 0 && selected < count,
-                                                        ),
-                                                )
+                                                .add(theme::Check::new(&mut all, "").indeterminate(
+                                                    selected > 0 && selected < count,
+                                                ))
                                                 .changed()
                                             {
                                                 inspect.explorer.select(
@@ -992,6 +971,7 @@ pub fn ui(
                 if theme::form_action_button(
                     ui,
                     "inspect_extract",
+                    Icon::Folder,
                     s.btn_browse,
                     extract_form.row_h,
                 )
@@ -1106,7 +1086,7 @@ pub fn ui(
 
         ui.add_enabled_ui(!state.busy, |ui| {
             let mut kind = state.diff.target_b_kind;
-            ui.horizontal_wrapped(|ui| {
+            theme::controls_row(ui, |ui| {
                 ui.label(s.diff_target_b);
                 ui.selectable_value(&mut kind, DiffTargetKind::Vault, s.diff_vault);
                 ui.selectable_value(&mut kind, DiffTargetKind::LocalFolder, s.diff_folder);
@@ -1114,9 +1094,9 @@ pub fn ui(
             if kind != state.diff.target_b_kind {
                 state.diff.set_target_b_kind(kind);
             }
-            ui.checkbox(&mut state.diff.ignore_mtime, s.ignore_mtime);
+            theme::check(ui, &mut state.diff.ignore_mtime, s.ignore_mtime);
             if kind == DiffTargetKind::LocalFolder {
-                ui.checkbox(&mut state.diff.respect_rpmignore, s.enc_respect_ignore);
+                theme::check(ui, &mut state.diff.respect_rpmignore, s.enc_respect_ignore);
             }
         });
         let folder = state.diff.target_b_kind == DiffTargetKind::LocalFolder;
@@ -1386,8 +1366,14 @@ pub fn ui(
                     sj_form.row_h,
                     false,
                 );
-                if theme::form_action_button(ui, "inspect_split_join", s.btn_browse, sj_form.row_h)
-                    .clicked()
+                if theme::form_action_button(
+                    ui,
+                    "inspect_split_join",
+                    Icon::Folder,
+                    s.btn_browse,
+                    sj_form.row_h,
+                )
+                .clicked()
                 {
                     if let Some(p) = rfd::FileDialog::new()
                         .add_filter("RPM Vault", &["vault"])
@@ -1435,8 +1421,14 @@ pub fn ui(
                     sj_form.row_h,
                     false,
                 );
-                if theme::form_action_button(ui, "inspect_split_join", s.btn_browse, sj_form.row_h)
-                    .clicked()
+                if theme::form_action_button(
+                    ui,
+                    "inspect_split_join",
+                    Icon::Folder,
+                    s.btn_browse,
+                    sj_form.row_h,
+                )
+                .clicked()
                 {
                     if let Some(dir) = rfd::FileDialog::new().pick_folder() {
                         state.split_join.split_output_dir = dir.display().to_string();
@@ -1513,8 +1505,14 @@ pub fn ui(
                     sj_form.row_h,
                     false,
                 );
-                if theme::form_action_button(ui, "inspect_split_join", s.btn_browse, sj_form.row_h)
-                    .clicked()
+                if theme::form_action_button(
+                    ui,
+                    "inspect_split_join",
+                    Icon::Folder,
+                    s.btn_browse,
+                    sj_form.row_h,
+                )
+                .clicked()
                 {
                     if let Some(p) = rfd::FileDialog::new()
                         .add_filter("Split Vault Part (.001)", &["001"])
@@ -1535,8 +1533,14 @@ pub fn ui(
                     sj_form.row_h,
                     false,
                 );
-                if theme::form_action_button(ui, "inspect_split_join", s.btn_browse, sj_form.row_h)
-                    .clicked()
+                if theme::form_action_button(
+                    ui,
+                    "inspect_split_join",
+                    Icon::Folder,
+                    s.btn_browse,
+                    sj_form.row_h,
+                )
+                .clicked()
                 {
                     if let Some(p) = rfd::FileDialog::new()
                         .add_filter("RPM Vault", &["vault"])

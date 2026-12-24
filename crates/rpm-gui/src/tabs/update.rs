@@ -8,6 +8,7 @@ use zeroize::{Zeroize, Zeroizing};
 
 use super::{encrypt, shamir};
 use crate::i18n::Strings;
+use crate::icons::Icon;
 use crate::state::{
     AppState, RecoveryPrompt, UpdateFields, UpdateRecoveryPrompt, UpdateRetryRequest, WorkerUpdate,
 };
@@ -81,16 +82,7 @@ fn password_row(
     form.row(ui, label, |ui| {
         let changed =
             theme::form_secret_edit(ui, GROUP, text, form.field_w, form.row_h, !*show).changed();
-        if theme::form_action_button(
-            ui,
-            GROUP,
-            if *show { s.btn_hide } else { s.btn_show },
-            form.row_h,
-        )
-        .clicked()
-        {
-            *show = !*show;
-        }
+        theme::reveal_button(ui, GROUP, show, s, form.row_h);
         changed
     })
 }
@@ -105,7 +97,7 @@ fn path_row(
     form.row(ui, if output { s.upd_output } else { s.lbl_vault }, |ui| {
         let resp = theme::form_text_edit(ui, GROUP, path, form.field_w, form.row_h, false);
         theme::clear_text_edit_undoer(ui.ctx(), resp.id);
-        if theme::form_action_button(ui, GROUP, s.btn_browse, form.row_h).clicked() {
+        if theme::form_action_button(ui, GROUP, Icon::Folder, s.btn_browse, form.row_h).clicked() {
             let dialog = rfd::FileDialog::new();
             let picked = if output {
                 dialog.save_file()
@@ -157,14 +149,14 @@ fn additions(ui: &mut egui::Ui, u: &mut UpdateFields, s: &Strings) {
     ui.label(s.upd_prefix);
     let resp = ui.add(egui::TextEdit::singleline(&mut u.dest_prefix).desired_width(f32::INFINITY));
     theme::clear_text_edit_undoer(ui.ctx(), resp.id);
-    ui.checkbox(&mut u.replace_existing, s.upd_replace);
+    theme::check(ui, &mut u.replace_existing, s.upd_replace);
     ui.collapsing(s.enc_exclude, |ui| {
-        ui.checkbox(&mut u.respect_rpmignore, s.enc_respect_ignore);
-        ui.checkbox(&mut u.use_dev_exclude_preset, s.enc_dev_junk);
+        theme::check(ui, &mut u.respect_rpmignore, s.enc_respect_ignore);
+        theme::check(ui, &mut u.use_dev_exclude_preset, s.enc_dev_junk);
         ui.weak(s.enc_glob_hint);
         shamir::secret_box(ui, "upd_exclude", &mut u.exclude_patterns_text, 2);
     });
-    ui.checkbox(&mut u.wipe_added_sources, s.chk_secure_wipe);
+    theme::check(ui, &mut u.wipe_added_sources, s.chk_secure_wipe);
     if u.wipe_added_sources {
         ui.colored_label(theme::semantic_warn(ui.visuals()), s.wipe_warning_note);
     }
@@ -209,7 +201,7 @@ pub(super) fn ui(
                     );
                     path_row(ui, &form, s, &mut u.vault_path, false);
                     path_row(ui, &form, s, &mut u.output_path, true);
-                    if ui.checkbox(&mut u.use_recovery, s.chk_unlock_rec).changed() {
+                    if theme::check(ui, &mut u.use_recovery, s.chk_unlock_rec).changed() {
                         u.scrub_credentials();
                     }
                     if u.use_recovery {
@@ -227,10 +219,9 @@ pub(super) fn ui(
                             u.allow_weak_password = false;
                         }
                         let score = u.pw_strength_cache.score(&u.new_password);
-                        let (label, frac, color) =
-                            crate::state::strength_label_and_color_from_score(score, lang);
+                        let (label, frac) = crate::state::strength_from_score(score, lang);
                         form.row_with_height(ui, s.lbl_strength, 18., |ui| {
-                            theme::strength_meter(ui, frac, color, label)
+                            theme::strength_meter(ui, frac, label)
                         });
                         password_row(
                             ui,
@@ -242,7 +233,7 @@ pub(super) fn ui(
                         );
                         if score.is_some_and(|score| score < zxcvbn::Score::Two) {
                             ui.colored_label(theme::semantic_warn(ui.visuals()), s.warn_weak_pw);
-                            ui.checkbox(&mut u.allow_weak_password, s.chk_allow_weak_pw);
+                            theme::check(ui, &mut u.allow_weak_password, s.chk_allow_weak_pw);
                         }
                     } else {
                         password_row(
@@ -261,10 +252,7 @@ pub(super) fn ui(
                             s.btn_clear,
                             &mut u.keyfile,
                         );
-                        if ui
-                            .checkbox(&mut u.keep_existing_recovery, s.upd_keep)
-                            .changed()
-                        {
+                        if theme::check(ui, &mut u.keep_existing_recovery, s.upd_keep).changed() {
                             u.keep_recovery_phrase.zeroize();
                         }
                         if u.keep_existing_recovery {
@@ -494,24 +482,20 @@ pub(crate) fn recovery_modal(
     let prompt = &mut pending.prompt;
     let target = request.output.as_ref().unwrap_or(&request.vault);
     let label = target.file_name().unwrap_or_default().to_string_lossy();
-    let response = egui::Modal::new(egui::Id::unique("update_recovery")).show(ctx, |ui| {
-        ui.set_width((ctx.content_rect().width() - 72.).clamp(240., 520.));
-        egui::ScrollArea::vertical()
-            .max_height((ctx.content_rect().height() - 64.).max(120.))
-            .show(ui, |ui| {
-                ui.heading(s.modal_rec_title);
-                ui.add(egui::Label::new(label.as_ref()).truncate())
-                    .on_hover_text(target.display().to_string());
-                encrypt::recovery_controls(ui, ctx, s, prompt, false, state.busy, s.upd_confirm)
-            })
-            .inner
-    });
-    if response.should_close() || response.inner.cancel {
+    let actions = encrypt::recovery_dialog(
+        ctx,
+        s,
+        prompt,
+        Some((label.as_ref(), target.display().to_string())),
+        false,
+        state.busy,
+        s.upd_confirm,
+    );
+    if actions.cancel {
         state.update.recovery_prompt = None;
         state.set_status(s.status_cancelled, false);
         return;
     }
-    let actions = response.inner;
     let lang = state.config.language;
     let bound = request.keyfile.is_some();
     let mut saved = None;

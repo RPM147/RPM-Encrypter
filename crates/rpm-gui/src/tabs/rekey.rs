@@ -7,7 +7,8 @@ use std::sync::{mpsc, Arc};
 use eframe::egui;
 use zeroize::Zeroizing;
 
-use crate::state::{strength_label_and_color_from_score, AppState, WorkerUpdate};
+use crate::icons::Icon;
+use crate::state::{strength_from_score, AppState, WorkerUpdate};
 use crate::{theme, worker};
 
 pub fn ui(
@@ -18,7 +19,6 @@ pub fn ui(
     cancel: &Arc<AtomicBool>,
 ) {
     let s = state.strings();
-    theme::page_header(ui, s.rek_heading, Some(s.rek_subtitle));
     ui.weak(s.rek_limits_note);
     ui.add_space(10.0);
 
@@ -46,7 +46,9 @@ pub fn ui(
                 form.row_h,
                 false,
             );
-            if theme::form_action_button(ui, "rekey_form", s.btn_browse, form.row_h).clicked() {
+            if theme::form_action_button(ui, "rekey_form", Icon::Folder, s.btn_browse, form.row_h)
+                .clicked()
+            {
                 if let Some(p) = rfd::FileDialog::new()
                     .add_filter("RPM Vault", &["vault", "001"])
                     .add_filter("All Files", &["*"])
@@ -66,14 +68,13 @@ pub fn ui(
                 form.row_h,
                 !state.rekey.show_password,
             );
-            let toggle_lbl = if state.rekey.show_password {
-                s.btn_hide
-            } else {
-                s.btn_show
-            };
-            if theme::form_action_button(ui, "rekey_form", toggle_lbl, form.row_h).clicked() {
-                state.rekey.show_password = !state.rekey.show_password;
-            }
+            theme::reveal_button(
+                ui,
+                "rekey_form",
+                &mut state.rekey.show_password,
+                s,
+                form.row_h,
+            );
         });
 
         ui.add_space(4.0);
@@ -94,8 +95,7 @@ pub fn ui(
             .rekey
             .new_pw_strength_cache
             .score(&state.rekey.new_password);
-        let (lbl, frac, color) =
-            strength_label_and_color_from_score(new_pw_score, state.config.language);
+        let (lbl, frac) = strength_from_score(new_pw_score, state.config.language);
         form.row(ui, s.lbl_new_pw, |ui| {
             let resp = theme::form_secret_edit(
                 ui,
@@ -111,7 +111,7 @@ pub fn ui(
         });
 
         form.row_with_height(ui, s.lbl_strength, 18.0, |ui| {
-            theme::strength_meter(ui, frac, color, lbl);
+            theme::strength_meter(ui, frac, lbl);
         });
 
         form.row(ui, s.lbl_confirm_new, |ui| {
@@ -129,14 +129,15 @@ pub fn ui(
         if new_pw_weak {
             ui.add_space(4.0);
             ui.colored_label(theme::semantic_warn(ui.visuals()), s.warn_weak_pw);
-            ui.checkbox(
+            theme::check(
+                ui,
                 &mut state.rekey.allow_weak_new_password,
                 s.chk_allow_weak_pw,
             );
         }
 
         ui.add_space(6.0);
-        ui.checkbox(&mut state.rekey.keep_same_keyfile, s.chk_keep_same_kf);
+        theme::check(ui, &mut state.rekey.keep_same_keyfile, s.chk_keep_same_kf);
         if !state.rekey.keep_same_keyfile {
             ui.add_space(4.0);
             theme::keyfile_row(

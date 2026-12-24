@@ -11,8 +11,8 @@ use rpm_core::rs::RS_BLOCK_WIRE_SIZE;
 use rpm_core::{KdfParams, SecretKey};
 use rpm_gui::preview::{classify_preview, ClassifiedPreview, PreviewState};
 use rpm_gui::state::{
-    strength_label_and_color_for, AppState, ContainerSizePreset, RecoveryPrompt, Tab, WorkerUpdate,
-    PWGEN_AMBIGUOUS, UI_SCALE_PRESETS,
+    strength_of, AppState, ContainerSizePreset, RecoveryPrompt, Tab, WorkerUpdate, PWGEN_AMBIGUOUS,
+    UI_SCALE_PRESETS,
 };
 use rpm_gui::{tabs, worker};
 use rpm_storage::config::{load_config_from, save_config_to, AppConfig, AppLanguage, ThemeMode};
@@ -89,7 +89,7 @@ fn gui_pwgen_full_150_cartesian_matrix() {
                 }
 
                 for lang in [AppLanguage::Tr, AppLanguage::En] {
-                    let (lbl, frac, _color) = strength_label_and_color_for(&pw, lang);
+                    let (lbl, frac) = strength_of(&pw, lang);
                     assert!(!lbl.is_empty());
                     assert!(frac > 0.0);
                 }

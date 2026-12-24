@@ -58,11 +58,13 @@ pub(crate) fn ui_with_worker(
     worker: Option<(&mpsc::Sender<WorkerUpdate>, &Arc<AtomicBool>)>,
 ) {
     let s = state.strings();
-    theme::page_header(ui, s.set_heading, None);
+    theme::page_header(ui, s.set_heading);
 
     // Compute a single shared form layout across Appearance and Crypto cards so both sections
     // align on the same vertical axis and gracefully stack on narrow/scaled viewports.
-    let card_inner_w = (ui.available_width() - 28.0).floor().max(0.0);
+    let card_inner_w = (ui.available_width() - 2.0 * theme::CARD_PADDING)
+        .floor()
+        .max(0.0);
     let settings_labels = [
         s.lbl_theme,
         s.lbl_language,
@@ -82,13 +84,10 @@ pub(crate) fn ui_with_worker(
         form.row(ui, s.lbl_theme, |ui| {
             let resp = ui
                 .horizontal_wrapped(|ui| {
-                    if ui
-                        .radio_value(&mut state.config.theme, ThemeMode::Dark, s.theme_dark)
-                        .clicked()
-                        || ui
-                            .radio_value(&mut state.config.theme, ThemeMode::Light, s.theme_light)
-                            .clicked()
-                    {
+                    let theme = &mut state.config.theme;
+                    let dark = ui.selectable_value(theme, ThemeMode::Dark, s.theme_dark);
+                    let light = ui.selectable_value(theme, ThemeMode::Light, s.theme_light);
+                    if dark.clicked() || light.clicked() {
                         state.apply_theme_visuals(ctx);
                     }
                 })
@@ -104,10 +103,10 @@ pub(crate) fn ui_with_worker(
                     let mut selected_lang = state.config.language;
                     let mut lang_changed = false;
                     lang_changed |= ui
-                        .radio_value(&mut selected_lang, AppLanguage::Tr, "Türkçe")
+                        .selectable_value(&mut selected_lang, AppLanguage::Tr, "Türkçe")
                         .clicked();
                     lang_changed |= ui
-                        .radio_value(&mut selected_lang, AppLanguage::En, "English")
+                        .selectable_value(&mut selected_lang, AppLanguage::En, "English")
                         .clicked();
                     if lang_changed {
                         state.set_language(selected_lang);
@@ -166,7 +165,11 @@ pub(crate) fn ui_with_worker(
         let s = state.strings();
         ui.add_space(4.0);
         ui.weak(s.idle_clear_note);
-        ui.checkbox(&mut state.config.notify_on_complete, s.chk_notify_complete);
+        theme::check(
+            ui,
+            &mut state.config.notify_on_complete,
+            s.chk_notify_complete,
+        );
     });
 
     ui.add_space(12.0);
@@ -315,7 +318,8 @@ pub(crate) fn ui_with_worker(
         ui.weak(s.pipeline_threads_note);
         ui.weak(s.wipe_warning_note);
         ui.add_space(4.0);
-        ui.checkbox(
+        theme::check(
+            ui,
             &mut state.config.compress_by_default,
             s.chk_default_compress,
         );
@@ -360,34 +364,30 @@ pub(crate) fn ui_with_worker(
     });
 
     if state.show_shell_install_modal {
-        let mut close = false;
-        egui::Window::new(s.modal_shell_title)
-            .collapsible(false)
-            .resizable(false)
-            .anchor(egui::Align2::CENTER_CENTER, [0.0, 0.0])
-            .show(ctx, |ui| {
+        let mut clicks = (false, false);
+        theme::dialog(
+            ctx,
+            "install_shell",
+            s.modal_shell_title,
+            &mut clicks,
+            |ui, _| {
                 ui.label(s.modal_shell_body);
-                ui.add_space(8.0);
-                ui.horizontal(|ui| {
-                    if ui.button(s.btn_cancel).clicked() {
-                        close = true;
-                    }
-                    if ui
-                        .add(theme::primary_button(s.btn_install, ui.visuals()))
-                        .clicked()
-                    {
-                        match shell_integration::install_shell_integration() {
-                            Ok(st) => {
-                                state.shell_status = st;
-                                state.set_status(s.status_shell_installed, false);
-                            }
-                            Err(e) => state.set_status(format!("Error: {e}"), true),
-                        }
-                        close = true;
-                    }
-                });
-            });
-        if close {
+            },
+            |ui, clicks| {
+                *clicks = theme::dialog_buttons(ui, s.btn_install, true, s.btn_cancel);
+            },
+        );
+        let (install, cancel) = clicks;
+        if install {
+            match shell_integration::install_shell_integration() {
+                Ok(st) => {
+                    state.shell_status = st;
+                    state.set_status(s.status_shell_installed, false);
+                }
+                Err(e) => state.set_status(format!("Error: {e}"), true),
+            }
+        }
+        if install || cancel {
             state.show_shell_install_modal = false;
         }
     }

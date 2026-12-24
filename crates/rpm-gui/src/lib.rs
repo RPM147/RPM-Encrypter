@@ -1,9 +1,11 @@
 pub mod app;
 pub mod clipboard;
+pub mod dial;
 pub mod estimator;
 pub mod explorer;
 pub mod fonts;
 pub mod i18n;
+pub mod icons;
 pub mod progress;
 pub mod queue;
 pub mod reveal;

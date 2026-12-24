@@ -840,7 +840,11 @@ impl PreviewState {
                             if !tp.search_query.is_empty() && ui.small_button("×").clicked() {
                                 tp.set_search_query("");
                             }
-                            ui.checkbox(&mut tp.show_line_numbers, s.preview_line_numbers);
+                            crate::theme::check(
+                                ui,
+                                &mut tp.show_line_numbers,
+                                s.preview_line_numbers,
+                            );
                         });
 
                         ui.add_space(4.0);

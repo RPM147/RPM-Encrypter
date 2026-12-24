@@ -34,7 +34,7 @@ fn open_window(started: Rc<Cell<bool>>) -> eframe::Result {
     };
 
     eframe::run_native(
-        "RPM Encrypter — Vault v5",
+        "RPM Encrypter",
         options,
         Box::new(move |cc| {
             rpm_gui::fonts::configure_fonts(&cc.egui_ctx);

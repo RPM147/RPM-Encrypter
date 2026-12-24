@@ -5063,6 +5063,7 @@ pub(crate) fn spawn_update_scoped(
         send(WorkerUpdate::UpdateDone {
             summary,
             last_action: crate::state::LastCompletedAction {
+                tab: crate::state::Tab::Inspect,
                 summary: status.clone(),
                 reveal_path: result.output_path.clone(),
                 verify_vault: Some(result.output_path),

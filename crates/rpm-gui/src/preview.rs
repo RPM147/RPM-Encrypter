@@ -12,6 +12,7 @@ use image::{ImageFormat, ImageReader, Limits};
 use zeroize::{Zeroize, Zeroizing};
 
 use crate::i18n::Strings;
+use crate::icons::{Icon, IconButton};
 
 pub const TEXT_PAGE_BYTES: usize = 8192;
 pub const MAX_TEXT_MATCHES: usize = 10_000;
@@ -767,19 +768,25 @@ impl PreviewState {
     }
 
     pub(crate) fn show(&mut self, ctx: &egui::Context, s: &Strings) -> bool {
-        let mut open = true;
         let mut close = false;
         let focus_search =
             ctx.input(|i| (i.modifiers.ctrl || i.modifiers.command) && i.key_pressed(egui::Key::F));
         let shift_down = ctx.input(|i| i.modifiers.shift);
 
+        let style = ctx.global_style();
+        let frame = crate::theme::floating_frame(&style.visuals)
+            .corner_radius(16)
+            .shadow(style.visuals.window_shadow)
+            .inner_margin(18);
         egui::Window::new(s.preview_title)
             .id(egui::Id::unique("vault-preview"))
-            .open(&mut open)
+            .title_bar(false)
+            .frame(frame)
+            .pivot(egui::Align2::CENTER_CENTER)
+            .default_pos(ctx.content_rect().center())
             .default_width(600.)
             .show(ctx, |ui| {
-                ui.heading(&self.path);
-                ui.label(format!("{} B · {}", self.size, s.preview_ram));
+                close = header(ui, &self.path, self.size as u64, s);
                 ui.add_space(4.0);
                 match &mut self.content {
                     Content::Text(tp) => {
@@ -823,22 +830,19 @@ impl PreviewState {
                             }
 
                             let has_matches = !tp.matches.is_empty();
-                            if ui
-                                .add_enabled(has_matches, egui::Button::new("↑").small())
-                                .on_hover_text(s.preview_match_prev)
-                                .clicked()
-                            {
+                            let up = IconButton::new(Icon::ArrowUp, s.preview_match_prev);
+                            if ui.add_enabled(has_matches, up).clicked() {
                                 tp.prev_match();
                             }
-                            if ui
-                                .add_enabled(has_matches, egui::Button::new("↓").small())
-                                .on_hover_text(s.preview_match_next)
-                                .clicked()
-                            {
+                            let down = IconButton::new(Icon::ArrowDown, s.preview_match_next);
+                            if ui.add_enabled(has_matches, down).clicked() {
                                 tp.next_match();
                             }
-                            if !tp.search_query.is_empty() && ui.small_button("×").clicked() {
-                                tp.set_search_query("");
+                            if !tp.search_query.is_empty() {
+                                let clear = IconButton::new(Icon::Close, s.btn_clear);
+                                if ui.add(clear.icon_size(14.0)).clicked() {
+                                    tp.set_search_query("");
+                                }
                             }
                             crate::theme::check(
                                 ui,
@@ -990,11 +994,30 @@ impl PreviewState {
                         }
                     }
                 }
-                ui.add_space(6.0);
-                close = ui.button(s.preview_close).clicked();
             });
-        close || !open
+        close
     }
+}
+
+/// Name of the file, its folder and size, and the button that closes the window.
+fn header(ui: &mut egui::Ui, path: &str, size: u64, s: &Strings) -> bool {
+    let name = crate::explorer::file_basename(path);
+    let row = egui::vec2(ui.available_width(), 32.0);
+    let layout = egui::Layout::right_to_left(egui::Align::Center);
+    let close = ui
+        .allocate_ui_with_layout(row, layout, |ui| {
+            let close = ui.add(IconButton::new(Icon::Close, s.preview_close));
+            ui.with_layout(egui::Layout::left_to_right(egui::Align::Center), |ui| {
+                let title = crate::theme::semibold(ui.ctx(), name, 18.0);
+                ui.add(egui::Label::new(title).truncate())
+                    .on_hover_text(path);
+            });
+            close.clicked()
+        })
+        .inner;
+    let size = crate::progress::format_bytes(size);
+    ui.weak(format!("{size}  ·  {}", s.preview_ram));
+    close
 }
 
 #[cfg(test)]

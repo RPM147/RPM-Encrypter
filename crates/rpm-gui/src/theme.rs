@@ -391,10 +391,11 @@ pub fn page_header(ui: &mut egui::Ui, title: &str) {
     ui.add_space(12.0);
 }
 
-pub fn section_title(ui: &mut egui::Ui, title: &str) {
+pub fn section_title(ui: &mut egui::Ui, title: &str) -> egui::Response {
     let text = semibold(ui.ctx(), title, 14.0);
-    ui.label(text);
+    let response = ui.label(text);
     ui.add_space(4.0);
+    response
 }
 
 pub fn semantic_ok(visuals: &Visuals) -> Color32 {
@@ -569,9 +570,32 @@ impl egui::Widget for Check<'_> {
     }
 }
 
+const HELP_SIZE: f32 = 24.0;
+
 /// Small "?" that shows a longer explanation on demand.
 pub fn help(ui: &mut egui::Ui, text: &str) -> egui::Response {
-    ui.add(IconButton::new(Icon::Help, text).size(24.0).icon_size(16.0))
+    let button = IconButton::new(Icon::Help, text);
+    ui.add(button.size(HELP_SIZE).icon_size(16.0))
+}
+
+/// Widget with a [`help`] behind it. A long text wraps, so the "?" always has its place.
+pub fn with_help<R>(
+    ui: &mut egui::Ui,
+    text: &str,
+    add_contents: impl FnOnce(&mut egui::Ui) -> R,
+) -> R {
+    ui.horizontal(|ui| {
+        let width = ui.available_width() - HELP_SIZE - ui.spacing().item_spacing.x;
+        let inner = ui
+            .scope(|ui| {
+                ui.set_max_width(width.max(0.0));
+                add_contents(ui)
+            })
+            .inner;
+        help(ui, text);
+        inner
+    })
+    .inner
 }
 
 /// Row of exclusive choices. Returns the index that was clicked.

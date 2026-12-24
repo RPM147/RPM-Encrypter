@@ -3291,16 +3291,19 @@ mod preview_tests {
             (AppLanguage::En, ThemeMode::Light, 1280.0, 100),
             (AppLanguage::Tr, ThemeMode::Dark, 860.0, 100),
             (AppLanguage::En, ThemeMode::Dark, 860.0, 100),
-            (AppLanguage::Tr, ThemeMode::Light, 1034.0, 100), // Just above 2-col Encrypt threshold
+            (AppLanguage::Tr, ThemeMode::Light, 986.0, 100), // Just above 2-col Encrypt threshold
             (AppLanguage::En, ThemeMode::Dark, 1920.0, 100),
             (AppLanguage::Tr, ThemeMode::Dark, 1280.0, 80),
             (AppLanguage::En, ThemeMode::Dark, 1280.0, 120),
             (AppLanguage::Tr, ThemeMode::Dark, 1440.0, 150),
         ];
 
-        for (cfg_idx, &(lang, theme_mode, viewport_w, scale_pct)) in configs.iter().enumerate() {
+        let configs = [false, true]
+            .into_iter()
+            .flat_map(|wide| configs.iter().map(move |config| (wide, *config)));
+        for (cfg_idx, (wide, (lang, theme_mode, viewport_w, scale_pct))) in configs.enumerate() {
             let ctx = egui::Context::default();
-            crate::fonts::configure_fonts(&ctx);
+            crate::fonts::configure_test_fonts(&ctx, wide);
             let mut app = isolated_app();
             app.state.set_language(lang);
             app.state.config.theme = theme_mode;
@@ -3573,6 +3576,16 @@ mod preview_tests {
                         ));
                     }
                 }
+                if let Some([title, button]) = grouped.get("files_header").map(Vec::as_slice) {
+                    if title.rect.max.x + 8.0 > button.rect.min.x {
+                        failures.push(format!(
+                            "Encrypt title touches its buttons ({lang:?} @{viewport_w} scale={scale_pct}%): {:.1} vs {:.1}",
+                            title.rect.max.x, button.rect.min.x
+                        ));
+                    }
+                } else if tab == Tab::Encrypt {
+                    failures.push("Encrypt has no files header".to_owned());
+                }
                 if tab == Tab::Settings {
                     let ctrls = grouped
                         .get("settings_controls")
@@ -3725,12 +3738,12 @@ mod preview_tests {
             (AppLanguage::Tr, ThemeMode::Dark, 860.0, 100, 1.25, false),
         ];
 
-        for (cfg_idx, &(lang, theme_mode, viewport_w, scale_pct, native_dpi, use_recovery)) in
-            configs.iter().chain(configs).enumerate()
-        {
-            let folder_mode = cfg_idx >= configs.len();
+        // Both kinds of target B, each with the fonts of this system and with a wide one.
+        let cases = (0..configs.len() * 4).map(|i| (i, configs[i % configs.len()]));
+        for (case, (lang, theme_mode, viewport_w, scale_pct, native_dpi, use_recovery)) in cases {
+            let folder_mode = case / configs.len() % 2 == 1;
             let ctx = egui::Context::default();
-            crate::fonts::configure_fonts(&ctx);
+            crate::fonts::configure_test_fonts(&ctx, case >= configs.len() * 2);
             let mut app = isolated_app();
             app.state.set_language(lang);
             app.state.config.theme = theme_mode;
@@ -3762,7 +3775,7 @@ mod preview_tests {
                     modified_unix: 1_700_000_000,
                 }],
             );
-            app.state.inspect.view_mode = if cfg_idx % 2 == 0 {
+            app.state.inspect.view_mode = if case % 2 == 0 {
                 crate::explorer::ManifestViewMode::Flat
             } else {
                 crate::explorer::ManifestViewMode::Tree

@@ -184,6 +184,22 @@ pub fn configure_fonts(ctx: &egui::Context) -> FontLoadReport {
     report
 }
 
+/// Fonts for layout tests: the ones of this system, or on Windows a font as wide as DejaVu Sans,
+/// the usual one on Linux. A layout that is only right with narrow letters fails here too.
+#[cfg(test)]
+pub(crate) fn configure_test_fonts(ctx: &egui::Context, wide: bool) {
+    #[cfg(target_os = "windows")]
+    if wide {
+        let read = |name| read_first_font(&windows_font_paths(&[name]));
+        let mono = read_first_font(&monospace_candidates());
+        let (fonts, _) = font_definitions(read("verdana.ttf"), read("verdanab.ttf"), mono);
+        ctx.set_fonts(fonts);
+        return;
+    }
+    let _ = wide;
+    configure_fonts(ctx);
+}
+
 fn font_definitions(
     proportional: Option<Vec<u8>>,
     semibold: Option<Vec<u8>>,

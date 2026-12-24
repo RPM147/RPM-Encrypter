@@ -1085,6 +1085,7 @@ mod tests {
             for (w, h) in [(573.0, 373.0), (860.0, 560.0), (1280.0, 800.0)] {
                 for dialog in 0..4 {
                     let ctx = egui::Context::default();
+                    crate::fonts::configure_test_fonts(&ctx, true);
                     let mut app = isolated_app();
                     app.state.set_language(lang);
                     match dialog {
@@ -1177,6 +1178,7 @@ mod tests {
     fn the_opening_view_fits_above_the_card_in_the_smallest_window() {
         for tab in [Tab::Encrypt, Tab::Decrypt] {
             let ctx = egui::Context::default();
+            crate::fonts::configure_test_fonts(&ctx, true);
             let mut app = isolated_app();
             app.state.select_tab(tab);
             app.state.set_status("note", false);

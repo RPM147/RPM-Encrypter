@@ -670,7 +670,9 @@ fn render_sources_and_credentials(
     let mut weak = false;
     theme::section_card(ui, |ui| {
         ui.horizontal(|ui| {
-            theme::section_title(ui, s.enc_sources);
+            let _title = theme::section_title(ui, s.enc_sources);
+            #[cfg(test)]
+            theme::record_form_metric("files_header", false, _title.rect);
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                 if ui.button(s.btn_clear_list).clicked() {
                     state.encrypt.sources.clear();
@@ -678,7 +680,10 @@ fn render_sources_and_credentials(
                 if ui.button(s.btn_add_folder).clicked() {
                     pick_folder(state);
                 }
-                if ui.button(s.btn_add_files).clicked() {
+                let add = ui.button(s.btn_add_files);
+                #[cfg(test)]
+                theme::record_form_metric("files_header", true, add.rect);
+                if add.clicked() {
                     pick_files(state);
                 }
             });
@@ -844,7 +849,7 @@ fn render_protection_and_actions(
 
         ui.add_space(4.0);
         let mut stealth = state.encrypt.stealth;
-        ui.horizontal(|ui| {
+        theme::with_help(ui, s.stealth_help, |ui| {
             let check = theme::Check::new(&mut stealth, s.stealth_mode);
             let resp = ui
                 .add_enabled(!state.encrypt.reed_solomon, check)
@@ -852,11 +857,10 @@ fn render_protection_and_actions(
             if resp.changed() {
                 state.encrypt.set_stealth(stealth);
             }
-            theme::help(ui, s.stealth_help);
         });
 
         let mut rs = state.encrypt.reed_solomon;
-        ui.horizontal(|ui| {
+        theme::with_help(ui, s.rs_help, |ui| {
             let check = theme::Check::new(&mut rs, s.rs_mode);
             let resp = ui
                 .add_enabled(!state.encrypt.stealth, check)
@@ -864,7 +868,6 @@ fn render_protection_and_actions(
             if resp.changed() {
                 state.encrypt.set_reed_solomon(rs);
             }
-            theme::help(ui, s.rs_help);
         });
 
         ui.add_space(6.0);
@@ -1147,7 +1150,7 @@ pub fn ui(
 
     let avail_w = ui.available_width().floor();
     let mut outer_weak = false;
-    if avail_w >= 780.0 {
+    if avail_w >= 840.0 {
         let gap = 12.0_f32;
         let left_w = ((avail_w - gap) * 0.51).floor();
         let right_w = (avail_w - gap - left_w).floor().max(260.0);

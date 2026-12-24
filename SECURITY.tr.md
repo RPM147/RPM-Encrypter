@@ -32,7 +32,7 @@ Saf Rust, Python/Dart çöp toplayıcısından kaynaklı dize kalıntılarını 
 - İşletim sistemi sayfa kilitleme sınırları (`RLIMIT_MEMLOCK` / çalışma kümesi kotaları) yük altında kilitlemenin kilitlenmemiş belleğe düşmesine yol açabilir.
 - Windows hazırda bekletme (`hiberfil.sys`), çökme dökümleri, GPU/OS metin çizim önbellekleri (`egui`) veya IME geçmişi uygulama kontrolü dışındaki geçici arayüz girdilerini tutabilir.
 - GUI parola ve kurtarma cümlesi tamponları `String` bellek yeniden tahsislerini (reallocation) en aza indirmek için ön-ayrılır (`256` bayt) ve her çizim karesinde `egui::TextEditState` geri alma (undo) geçmişi açıkça temizlenir; ancak 256 baytı aşan parolalar yine de standart ayırıcıda yeniden tahsis tetikleyebilir ve serbest bırakılan bellek sayfaları ile OS/GPU/IME önbellekleri uygulama kontrolü dışındadır.
-- RAM-içi önizleme (`İncele → Önizle`) girdileri yalnızca sıfırlanan bellek tamponlarına alır ve pencere kapatma, `Esc`, sekme değişimi veya kasa değişiminde tamponları/dokuları temizler; ancak işletim sistemi takas/hazırda bekletme alanı ve GPU sürücüsü doku tahsisleri uygulama kontrolü dışındadır.
+- RAM-içi önizleme (`Kasa → İncele → Önizle`) girdileri yalnızca sıfırlanan bellek tamponlarına alır ve pencere kapatma, `Esc`, sekme değişimi veya kasa değişiminde tamponları/dokuları temizler; ancak işletim sistemi takas/hazırda bekletme alanı ve GPU sürücüsü doku tahsisleri uygulama kontrolü dışındadır.
 - Tehdit modeliniz uyku/hazırda bekletme sonrası fiziksel bellek adli incelemesini içeriyorsa işletim sistemi tam disk şifrelemesini açın ve hazırda bekletmeyi kapatın.
 
 ### Diğer sınırlar

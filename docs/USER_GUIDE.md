@@ -2,87 +2,162 @@
 
 > **English** (default) · [Türkçe](USER_GUIDE.tr.md)
 
-RPM Encrypter encrypts files and folders locally on your computer and saves them into a `.vault` archive. This guide covers Vault Format v5.
+RPM Encrypter encrypts files and folders on your computer and puts them into a vault, a file with the ending `.vault`. This guide covers Vault Format v5.
 
-## Launching the application
+## Opening the app
 
-On Windows, extract the downloaded ZIP archive into a folder and double-click `rpm-encrypter.exe`. If the window cannot open, a message box gives the reason. Updating the graphics driver usually helps, and `rpm-encrypter-cli.exe` also works without a window. On Linux, extract the `.tar.gz` archive, open a terminal in that folder, and run `./rpm-encrypter`. If it reports that `libxkbcommon-x11.so` could not be loaded, install `libxkbcommon-x11-0` (Debian, Ubuntu) or `libxkbcommon-x11` (Fedora, Arch).
+**Windows:** Extract the downloaded ZIP archive into a folder and double-click `rpm-encrypter.exe`. If the window cannot open, a message box gives the reason. Updating the graphics driver usually helps. `rpm-encrypter-cli.exe` also works without a window.
 
-The application opens in Turkish by default; switch language (`TR / EN`) and theme (**Dark / Light**) anytime from the bottom of the left sidebar or in **Settings**. On Windows, **Settings** also lets standard (non-admin) users install or remove user-scoped (`HKCU`) Explorer right-click **Encrypt with RPM Encrypter** integration and `.vault` double-click association.
+**Linux:** Extract the `.tar.gz` archive, open a terminal in that folder and run `./rpm-encrypter`. If it reports that `libxkbcommon-x11.so` could not be loaded, install `libxkbcommon-x11-0` (Debian, Ubuntu) or `libxkbcommon-x11` (Fedora, Arch).
+
+The app opens in Turkish. Switch the language with the **EN / TR** button at the bottom left.
+
+## The window
+
+The bar on the left has three sections:
+
+- **Encrypt** makes a new vault.
+- **Vault** works with an existing one. The switch at the top has **Decrypt**, **Inspect** and **Change key**.
+- **Tools** generates passwords and keyfiles, makes recovery shares, compares vaults, checks folders and splits vaults.
+
+Below them are the buttons for **Activity**, **Clear session**, the language and **Settings**. You can drop files onto the window. While you drag them, the window says what will happen. The **?** next to an option explains it.
+
+| Shortcut | What it does |
+|---|---|
+| `Ctrl+1` … `Ctrl+6` | Encrypt, Decrypt, Inspect, Change key, Tools, Settings |
+| `Ctrl+L` | Clears the session |
+| `Esc` | Closes the open dialog. If none is open, it stops the running job |
 
 ## Encrypting files
 
-During encryption and decryption, live throughput (e.g., `MiB/s`) and an estimated time remaining (ETA) appear next to the progress bar.
+1. Drop files or folders onto the **Encrypt** page.
+2. Enter a long password that you use nowhere else, and repeat it.
+3. Click **Encrypt**.
+4. The app shows the **24-word recovery phrase**. Write the words down in order, or save them with **Printable card...** and print the card. Confirm that you saved them and click **Start encrypting**.
+5. When the vault is ready, click **Verify**. Before you delete the originals, decrypt the vault into another folder and check that you can open your files.
 
-1. Drag and drop files or folders onto the window (or use **Add Files...** / **Add Folder...**). Verify the source list and destination directory on the **Encrypt** tab. Optionally choose a built-in **Encryption Profile** (*Daily Backup*, *Long-Term Archive (RS)*, *Maximum Privacy (Stealth)*) or save your own non-secret preset; once sources are added, review the **Pre-Flight Size & Fit Estimate** card for total size, RS parity overhead, and fixed-container fit before starting.
-2. Enter and confirm a strong, unique password. Optionally bind a non-empty **keyfile** as a second factor; if bound, that exact file is required alongside the password on every unlock, so back it up safely outside the vault.
-3. Click **Encrypt Now** (or **Add to Queue** to enqueue after another running job). Write down the **24-word BIP-39 recovery phrase** in order — or click **Save Printable Sheet (.html)...** for a single offline A4/Letter card, or choose `M` / `N` (`2..=16`) and click **Save Shamir Share Cards (.html)...** to split the recovery key into `N` independent printable cards with embedded offline SVG QR codes (any `M` shares unlock the vault; `M-1` shares reveal zero information; print offline via `Ctrl+P`, then delete the `.html` files from disk) — store copies separately from the vault, and confirm to start. Anyone holding the 24 words (or `M` shares) can unlock the outer vault without the password or keyfile.
-4. Once finished, use **Verify Now** or **Show in Folder** in the bottom quick-action strip (and test decrypting the new `.vault` into a separate folder) before deleting or wiping the originals.
+Anyone who knows these 24 words can open the vault without the password and without the keyfile. Keep the paper in a safe place away from the vault. If you saved the card as HTML, delete the file after printing.
 
-## Container Size (Padding) & Hidden Vault (Plausible Deniability)
+You can also share the words between people instead of writing them on one sheet: open **Split into shares (Shamir)** in the same dialog. For example, any 2 of 3 shares open the vault, and a single share reveals nothing.
 
-Use a fixed-size padded container to hide the true size of your payload or to embed a second, cryptographically indistinguishable hidden compartment inside the same `.vault` file:
+### Options
 
-- **Container Size (Padding):** In the **Encrypt** tab, change **Container Size (Padding)** from `Auto (Content Size)` to `10 MiB`, `50 MiB`, `100 MiB`, `500 MiB`, or `Custom (MiB)` (1–65536 MiB), or pass `--container-mb <MiB>` in the CLI. Unused space is filled with random `OsRng` bytes, while keeping the exact same public header format.
-- **Hidden Vault (Plausible Deniability):** Expand **Hidden Vault (Plausible Deniability)** on the **Encrypt** tab and enable embedding a secondary hidden vault. Select separate hidden sources, a hidden password that **differs** from the outer password, and an optional hidden keyfile. Unlocking with the outer password reveals only the decoy vault; unlocking with the hidden password transparently reveals only the hidden vault.
-- **Stealth Mode (Encrypted Header):** Check **Stealth Mode (Encrypted Header)** on the **Encrypt** tab (or pass `--stealth` in CLI) to omit the plaintext `RPMV` magic bytes and JSON header so the entire file looks like uniform random data and can be renamed to any extension (`.bin`, `.dat`, etc.). Stealth containers always use a fixed OWASP Argon2id profile (`64 MiB / 3 iterations / 4 lanes`) regardless of Settings, report only file size and SHA-256 on passwordless integrity checks, and still support padding, Hidden Vault, and the 24-word recovery phrase for the outer vault.
-- **Reed-Solomon Bit-Rot Protection (~7% parity):** Check **Reed-Solomon Bit-Rot Protection (~7% parity)** on the **Encrypt** tab (or pass `--reed-solomon` in CLI) to guard standard, padded, or Hidden Vault archives against silent media corruption up to `512` contiguous bytes per `16,320`-byte block. Reed-Solomon cannot be combined with Stealth Mode (unencrypted parity syndromes distinguish RS blocks from random noise), and in-place `rekey` is disabled on RS containers.
-- **Important constraints:**
-  - Hidden vaults require a fixed container size (`Auto` cannot be used).
-  - **The 24-word recovery phrase unlocks only the outer (decoy) vault;** by design, no recovery phrase is generated for the hidden compartment.
-  - To prevent distinguishing padded decoy containers from hidden-vault containers, **Re-Key (`rekey`) is disabled** on all fixed-size padded containers.
-  - **Decrypt**, **Inspect**, selective extraction, and **Vault Diff** automatically choose the decoy or hidden compartment based on the credentials provided.
+They are under **Options** at the bottom of the form. While the section is closed, the options that are on are listed next to its title.
+
+| Option | What it does | Good to know |
+|---|---|---|
+| Save to | Folder for the vault | If empty, the vault is saved next to the first file. |
+| Keyfile | A second key next to the password | Opening the vault with the password needs this file too. Keep a backup outside the vault. |
+| Compress | Makes the vault smaller | |
+| Reed-Solomon protection | Repairs data that decays on the disk (up to 512 contiguous bytes in every block of 16,320 bytes) | The vault grows by ~7%. Not available with Stealth mode. |
+| Stealth mode | Encrypts the header of the vault too. The file looks like random bytes and can have any name. | Argon2id is fixed at 64 MiB, 3 iterations and 4 lanes. |
+| Fixed vault size | Fills the vault with random data up to the chosen size, so nobody can tell how much is inside | 1–65536 MiB. The contents must fit. |
+| Split into parts | Writes the vault as `.vault.001`, `.vault.002` … | Choose 4000 MiB for FAT32 drives. |
+| Exclude | Skips files that match patterns such as `*.log` or `cache/` | The rules in `.rpmignore` files apply as well. |
+| Hidden vault | Keeps a second vault inside the same file | Needs a fixed vault size. See the next section. |
+| Wipe originals after encrypting | Overwrites and deletes the original files | Physical erasure is not guaranteed on SSDs. |
+
+The key of a vault that uses Reed-Solomon, Stealth mode or a fixed size cannot be changed later.
+
+**Profiles:** The **Profile** menu at the top right of the page sets several options at once. *Daily backup*, *Long-term archive* and *Maximum privacy* are built in, and you can save your own options under a name. Passwords and recovery phrases are never part of a profile.
+
+## Hidden vault
+
+A hidden vault is a second vault inside the same `.vault` file. The normal password opens only the visible files, the hidden password opens only the hidden files. Nobody can tell from the file whether it contains a hidden vault.
+
+1. Turn on **Hidden vault** under **Options** and choose a fixed vault size. Both parts together must fit into it.
+2. Add the hidden files and enter a hidden password that **differs** from the normal one. You can also choose a separate keyfile.
+
+The 24 words open only the visible vault. The hidden vault has no recovery phrase, so its files are lost if you forget the hidden password. **Decrypt**, **Inspect** and **Compare vaults** pick the right part from the password you enter.
 
 ```sh
-# Create a 50 MiB container holding an outer decoy vault and an inner hidden vault
-./rpm-encrypter-cli encrypt ./DecoyDocs --container-mb 50 --hidden ./SecretDocs --hidden-keyfile ./hidden.key
+# A vault with a fixed size of 50 MiB, with a visible and a hidden part
+./rpm-encrypter-cli encrypt ./Docs --container-mb 50 --hidden ./SecretDocs --hidden-keyfile ./hidden.key
 
-# Non-interactive scripts: line 1 is outer password, line 2 is hidden password
-printf "OuterPass!\nHiddenPass!\n" | ./rpm-encrypter-cli encrypt ./DecoyDocs --container-mb 10 --hidden ./SecretDocs --password-stdin
+# In scripts: line 1 is the normal password, line 2 is the hidden password
+printf "NormalPass!\nHiddenPass!\n" | ./rpm-encrypter-cli encrypt ./Docs --container-mb 10 --hidden ./SecretDocs --password-stdin
 ```
-
-To decrypt or inspect the hidden compartment in `decrypt`, `inspect`, or `diff`, pass the hidden password (and `--keyfile ./hidden.key` if a hidden keyfile was bound).
 
 ## Decrypting a vault
 
-Drag and drop `.vault` files onto the window. On the **Decrypt** tab, enter the password and select any bound keyfile (or enter the hidden password and hidden keyfile to unlock a hidden compartment). If you lost the outer password or keyfile, check **Use 24-word recovery phrase instead of password** and enter either all 24 words in order or `M` Shamir recovery shares (`RPM-S1-...`, one per line). Click **Decrypt Now**. If the output folder is empty, each vault is extracted into its own folder. To collect the files elsewhere, choose a folder.
+Drop the vault onto **Vault → Decrypt**, enter the password and click **Decrypt**. If the vault was encrypted with a keyfile, choose that file too. The files go into the folder of the vault. Open **Options** to choose another place or to extract only some of the files.
 
-## Inspecting a vault and selective extraction
+- **If you forgot the password,** click **Use the 24 words** and enter the words in order. If you use shares, enter one share (`RPM-S1-...`) per line.
+- **For a split vault,** choose the file `.vault.001`. All parts must be in the same folder.
+- **Several vaults** can be opened together. The same password is used for all of them.
 
-Use the **Inspect** tab to verify integrity or restore specific files without writing the whole archive to disk:
+The extracted files are not encrypted.
 
-- **Integrity Check (No Password) & Repair:** Click **Integrity Check (No Password)** to verify the vault header, chunk framing, exact EOF/container-size boundary, Reed-Solomon repairable bytes (if enabled), and full-file SHA-256 digest without needing credentials. For Reed-Solomon protected vaults with disk damage, click **Repair (Reed-Solomon)** (or run `rpm-encrypter-cli repair <vault> [-o <copy>]`) to atomically write corrected blocks without a password.
-- **Inspect Metadata, Vault Explorer, RAM-Only Preview & Extract Selected:** Unlock the encrypted manifest with a password or recovery phrase to browse files in **Folder Tree** or **Flat List** view with tri-state folder checkboxes, category/size filters, and search. Click **Preview** beside any file (up to `16 MiB`) to view UTF-8 text (with line numbers and `Ctrl+F` search), images (`PNG/JPEG/WebP/GIF/BMP` with zoom and `90°` rotation), or a read-only Hex + ASCII view for binary files purely in RAM after full AEAD authentication completes with zero temporary files on disk (closing, `Esc`, switching tabs, or changing vaults scrubs the preview buffer), or check files/folders and click **Extract Selected**. *(Every chunk in that compartment is still authenticated before anything is returned or written to disk.)*
-- **Split / Join Multi-Part Volumes:** Select a **Split Volume** size on the **Encrypt** tab (including `4000 MiB (FAT32 Safe)` or custom MiB, savable in profiles) or pass `--split-mb <MiB>` in CLI to write `.vault.001`, `.vault.002`, ... directly. Use **Inspect → Split / Join Vault Volumes** (or CLI `split` / `join`) to split an existing `.vault` or reassemble parts. Opening any `.vault.001` part in **Decrypt**, **Inspect**, **Vault Diff**, **Re-Key**, or **Repair** reads all parts virtually with zero temporary merged files on disk. Joining keeps an existing output file unless you confirm it in the save dialog (CLI: `--force`).
-- **Recovering an Interrupted Split Vault:** If the computer stops while a split vault is being updated, repaired or re-keyed, its parts can end up incomplete. Scan the folder with **Cold-Storage Vault Health Auditor** and click **Recover parts** next to the interrupted entry (or run `rpm-encrypter-cli split-recover <any part>`). If the new version was not complete, this restores the previous vault, which opens with its previous password. If every new part was already in place, the new version stays and opens with the password of the interrupted command. The message tells you which one you have. In the second case the old parts stay beside it as `.rpm_bak_*` files. They still open with the previous password, and the next change to the vault deletes them.
-- **Shamir Recovery Shares (Split / Combine):** Expand **Inspect → Shamir Recovery Shares** (or run `rpm-encrypter-cli recovery-shares split` / `combine`) to split any existing 24-word recovery phrase into `M-of-N` `RPM-S1-...` shares + offline printable SVG QR HTML cards, or recombine `M` shares back into the 24-word phrase.
-- **Cold-Storage Vault Health Auditor:** Expand **Inspect → Cold-Storage Vault Health Auditor** (or run `rpm-encrypter-cli audit <dir>`) to recursively check `.vault` and multi-part `.vault.NNN` archives (plus optional **Include all files** / `--all-files` for renamed Stealth containers) for missing split parts, leftover split journals, leftover `.rpm_unpack_*` folders that may hold decrypted files, leftover `.rpm_tmp_*` files, structural corruption, and Reed-Solomon bit-rot — read-only by default, with an explicit **Auto-Repair Degraded RS** action (`--auto-repair`) that atomically repairs degraded RS vaults and re-verifies zero remaining damaged bytes. A leftover `.rpm_tmp_*` file is either an unfinished encrypted copy or its part list, which only takes up space, or a file that may hold unencrypted recovery words or a key. The audit names the kind and never deletes the file. If no operation is running, delete it yourself. Empty the Recycle Bin too if it may hold recovery words or a key.
+## Looking into a vault
 
-## Comparing vaults & local folders (Vault Diff)
+**Vault → Inspect** shows what is inside without extracting everything.
 
-Under **Inspect → Vault Comparison (Vault Diff)**, pick **Vault A** and choose whether Target B is **Vault B** or a **Local Folder**, provide credentials (password + optional keyfile, 24-word recovery phrase, or `M` Shamir shares) for the vault side(s), optionally check **Ignore modification time (mtime)**, and click **Compare Vaults**. For a local folder, **Respect .rpmignore** (on by default) leaves out the files that encryption leaves out as well. Only headers are read (no payload decryption). Added and removed paths are reported directionally from A to B; you can also compare the outer and hidden compartments of the same `.vault` file by giving different credentials for A and B, or check what changed in a local folder since an earlier encrypted backup. “Unchanged” indicates matching metadata (path, size, and modification timestamp unless ignored) — it does not prove identical file bytes.
+- **Show contents:** Enter the password and click it. Browse the files as a tree or a list, and filter them by name, type and size.
+- **Preview:** The button next to a file shows text, images and binary files up to 16 MiB. The file is opened in memory only and is not written to the disk.
+- **Extract selected:** Extracts the files and folders that you checked.
+- **Check structure:** Needs no password. It checks the structure of the vault, damage that can be repaired, and the SHA-256. It does not authenticate the contents.
+- **More actions (⋯):** Repairs a vault with Reed-Solomon protection without the password, and puts a check or a repair into the queue.
 
-Terminal equivalent (supports `--json`, `--ignore-mtime`, `--no-rpmignore`, `--keyfile-a`, `--keyfile-b`, `--recovery-a`, `--recovery-b`; works in both `vault -> folder` and `folder -> vault` directions):
+## Adding or deleting files in a vault
+
+Open **Add or delete files** on **Vault → Inspect**. Choose the files to add, write the ones to delete one per line, and click **Update vault**. **Delete from vault...** copies the files that you checked in the list into this section.
+
+No file is written to the disk unencrypted. Every update gives the vault a new key and 24 new words. Turn on **Keep the old 24 words** if the old ones should stay valid. Vaults with a fixed size and hidden vaults cannot be updated. A Stealth vault needs a new file.
+
+## Changing the password
+
+Choose the vault on **Vault → Change key**, enter the current and the new password, and click **Change key**. You can keep, replace or remove the keyfile.
+
+This works only for standard vaults. The contents are not encrypted again, but the file is copied, so the disk needs about as much free space as the vault. The new password uses the Argon2id values from **Settings**. If the vault has higher values, it keeps them.
+
+> **Security note:** The key that encrypts the contents (DEK) and the 24 words stay the same. Someone who has an old copy of the vault and the old password, or the 24 words, can still open it. If the password or the words leaked, **decrypt the vault and encrypt it again**.
+
+## Tools
+
+**Password generator:** Makes a random password or one that consists of words. If you type your own password into the field, you see how strong it is. A copied password is removed from the clipboard after 30 seconds. **Use in Encrypt** hands it over directly.
+
+**Keyfile generator:** Saves a random keyfile. It never overwrites an existing file.
+
+**Recovery shares (Shamir):** Splits your 24 words into shares, saves a printable card with a QR code for each one, or combines shares into the 24 words again. Every run makes a new set. Shares of different sets do not work together.
+
+**Compare vaults:** Shows the differences between two vaults, or between a vault and a folder. Click **Compare with a folder** to choose a folder. Added and removed files are listed from A to B. Only names, sizes and dates are compared, so “unchanged” does not prove that the contents are the same. You can also compare the visible and the hidden part of one vault.
 
 ```sh
 ./rpm-encrypter-cli diff ./previous.vault ./current.vault
 ./rpm-encrypter-cli diff ./previous.vault ./local-folder --ignore-mtime
 ```
 
-## Settings, Idle Auto-Lock, Batch Queue & Password Generator
+The command also accepts `--json`, `--no-rpmignore`, `--keyfile-a`, `--keyfile-b`, `--recovery-a` and `--recovery-b`. The vault and the folder can be given in either order.
 
-- **Idle Auto-Lock & Clear Session (`Ctrl+L`):** Click **Clear Session (Ctrl+L)** at the bottom of the left sidebar (or press `Ctrl+L`) anytime to scrub all in-app passwords, recovery phrases, RAM previews, loaded manifests, diff results, logs, and pending queued credentials. **Settings → Auto-Clear Idle Session** triggers the same cleanup automatically after `1–30` minutes of inactivity (default `5 min`; active background transfers defer the timer). This cleanup **never touches or overwrites your OS clipboard**.
-- **Batch Job Queue & Quick Actions:** Click **Add to Queue** on **Encrypt** / **Decrypt** (or **+ Queue** beside Repair / Integrity Check on **Inspect**) to run multiple operations sequentially with reorder/pause/cancel-pause support. After Encrypt, Decrypt, Repair, or Re-Key finishes, use **Show in Folder** or **Verify Now** in the bottom quick-action strip; if unfocused, the window can request taskbar attention (configurable in **Settings**).
-- **Settings:** Configure Argon2id memory (`19–256 MiB`, OWASP minimum `19 MiB`), iterations (`2–10`), parallelism (`1–16`), **AEAD / Reed-Solomon Threads** (`Auto` / `1` / `2..=64` for the bounded-memory multi-core pipeline), default gzip compression, secure wipe passes, idle auto-clear duration, unfocused completion alerts, and persistent UI scale (`80–150%`). Click **Save Preferences** to persist settings across restarts.
-- **Password Gen:** Independently toggle uppercase letters, lowercase letters, digits, and symbols, and optionally exclude visually ambiguous characters (`0`, `O`, `1`, `l`, `I`).
+**Folder check:** Looks at all vaults in a folder without a password. It lists missing parts, damage, interrupted jobs and leftover temporary files. **Check** changes nothing. **Check and repair** only repairs vaults that Reed-Solomon can restore. Turn on **Check all files** for Stealth vaults with other names. Entries named `.rpm_tmp_*` and `.rpm_unpack_*` may contain unencrypted data. The check names their kind but never deletes them. If no job is running, delete them yourself and empty the Recycle Bin.
 
-## Changing a password (Re-Key)
+**Split or join a vault:** Cuts an existing vault into parts or joins the parts into one file. You do not need to join a split vault to open it.
 
-On the **Re-Key** tab, select a standard (non-padded) `.vault` file, enter the current password and any bound keyfile, enter and confirm the new password, choose whether to keep or change the keyfile binding, and click **Re-Key Vault**.
+**Save report** stores the result of a comparison or a check as HTML, CSV or JSON. The report contains the file paths in plain text.
 
-Re-keying only re-wraps the DEK under the new credentials (`O(1)` cryptographic cost) while rewriting the container cleanly on disk. The new password uses the Argon2id values from **Settings**. If the vault's own memory or iteration value is higher, the vault keeps its values and the log says so. *(Fixed-size padded containers and containers holding a hidden vault reject `rekey` by design.)*
+### Recovering an interrupted split vault
 
-> **Security note:** `rekey` does **not** rotate the underlying Data Encryption Key (DEK) or the 24-word recovery slot. If an attacker already holds both an older copy of the vault and the old password — or holds a leaked 24-word recovery phrase — they can still decrypt the rekeyed vault. After a credential compromise, **decrypt the vault and re-encrypt into a fresh vault** instead.
+If the computer stops while a split vault is being updated, repaired or getting a new key, its parts can end up incomplete. Check the folder with **Folder check** and click **Recover parts** next to the interrupted entry (on the command line: `rpm-encrypter-cli split-recover <any part>`).
+
+- If the new version was not complete, the previous vault comes back and opens with its previous password.
+- If every new part was already in place, the new version stays and opens with the password of the interrupted job. The old parts stay beside it as `.rpm_bak_*` files. They still open with the previous password, and the next change to the vault deletes them.
+
+The message tells you which version you have.
+
+## Queue and clearing the session
+
+While a job is running, **Add to queue** puts more jobs in line. **Activity** shows the waiting jobs and the latest messages. You can change the order of the jobs there and pause the queue.
+
+**Clear session** (`Ctrl+L`) removes the passwords, the 24 words, the preview, the file lists, the results and the waiting jobs from the app. The app also does this by itself when it is idle (after 5 minutes by default), but never while a job is running. The clipboard is not touched.
+
+## Settings
+
+Changes are saved at once. There is no save button.
+
+- **General:** Theme, language, size of text and buttons (80–150%), the time after which an idle session is cleared, and a signal in the taskbar when a job is done.
+- **Encryption:** Whether new vaults are compressed, how often deleted originals are overwritten, and the processor use.
+- **Password protection (Argon2id):** Memory (19–256 MiB), iterations (2–10) and lanes (1–16). Higher values make guessing the password harder, and opening the vault slower. **Measure** finds the values that open a vault in the time you choose. They are used only after you click **Apply**, and they do not affect existing vaults.
+- **Windows right-click menu:** Adds **Encrypt with RPM Encrypter** to the menu of files and folders, and opens `.vault` files with a double-click. It needs no administrator, and the same row removes it.
 
 ## Quick CLI usage
 
@@ -183,11 +258,11 @@ On Windows, `--exclude` accepts both `sub/file.txt` and `sub\file.txt`. In `.rpm
 
 ## Generating WinGet manifests (Windows)
 
-Place the Windows ZIP package and `SHA256SUMS.txt` into `dist/`, then run from the repository root in PowerShell to emit manifests under `dist/winget/RPM147.RPMEncrypter/4.10.4/`:
+Place the Windows ZIP package and `SHA256SUMS.txt` into `dist/`, then run from the repository root in PowerShell to emit manifests under `dist/winget/RPM147.RPMEncrypter/4.11.0/`:
 
 ```powershell
-.\packaging\winget\generate-manifests.ps1 -Version 4.10.4
-winget validate --manifest .\dist\winget\RPM147.RPMEncrypter\4.10.4
+.\packaging\winget\generate-manifests.ps1 -Version 4.11.0
+winget validate --manifest .\dist\winget\RPM147.RPMEncrypter\4.11.0
 ```
 
 See [WinGet packaging guide](../packaging/winget/README.md) for submission details.

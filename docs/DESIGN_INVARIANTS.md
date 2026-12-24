@@ -14,7 +14,7 @@ This document records the **non-negotiable architectural, cryptographic, and gov
 
 ### `INV-02` — Zero Unverified Plaintext Release
 - Decryption to disk **must** extract into a sibling hidden staging directory (`.rpm_unpack_*.part`) and atomically promote verified output **only after** the final AEAD chunk (`final_flag == 1`) authenticates. On error or cancellation, staging directories are removed with zero plaintext left at the destination.
-- RAM-only preview (`Inspect -> Preview`, default limit `16 MiB`) **must not display decrypted contents** until the entire compartment stream verifies its final AEAD chunk.
+- RAM-only preview (`Vault -> Inspect -> Preview`, default limit `16 MiB`) **must not display decrypted contents** until the entire compartment stream verifies its final AEAD chunk.
 - **No `--password` CLI flag** and **no unauthenticated size/KDF allocation** from untrusted file headers (JSON header capped at `MAX_HEADER_SIZE = 1 MiB`, KDF parameters strictly validated).
 
 ### `INV-03` — Single-Pass Streaming & Bounded O(1) Memory

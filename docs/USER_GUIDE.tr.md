@@ -2,90 +2,162 @@
 
 > [English](USER_GUIDE.md) (varsayılan) · **Türkçe**
 
-RPM Encrypter, dosya ve klasörlerinizi bilgisayarınızda şifreleyip `.vault` uzantılı bir kasaya kaydeder. Bu kılavuz Vault Format v5 içindir.
+RPM Encrypter dosya ve klasörlerinizi bilgisayarınızda şifreler ve `.vault` uzantılı bir kasaya koyar. Bu kılavuz Vault Format v5 içindir.
 
 ## Uygulamayı açma
 
-Windows’ta indirdiğiniz ZIP paketini bir klasöre çıkarın ve `rpm-encrypter.exe` dosyasına çift tıklayın. Pencere açılamazsa bir mesaj kutusu nedenini gösterir. Çoğu zaman ekran kartı sürücüsünü güncellemek yeterlidir, ayrıca `rpm-encrypter-cli.exe` pencere olmadan da çalışır. Linux’ta `.tar.gz` paketini çıkarın, o klasörde bir terminal açın ve `./rpm-encrypter` komutunu çalıştırın. `libxkbcommon-x11.so` yüklenemedi hatası alırsanız `libxkbcommon-x11-0` (Debian, Ubuntu) veya `libxkbcommon-x11` (Fedora, Arch) paketini kurun.
+**Windows:** İndirdiğiniz ZIP paketini bir klasöre çıkarın ve `rpm-encrypter.exe` dosyasına çift tıklayın. Pencere açılamazsa bir mesaj kutusu nedenini gösterir. Çoğu zaman ekran kartı sürücüsünü güncellemek yeter. `rpm-encrypter-cli.exe` pencere olmadan da çalışır.
 
-Uygulama varsayılan olarak Türkçe arayüzle açılır; sol menünün altından veya **Ayarlar** sekmesinden dili (`TR / EN`) ve temayı (**Açık / Koyu**) değiştirebilirsiniz. Windows kullanıcıları **Ayarlar** sekmesinden yönetici izni gerektirmeden (yalnızca kendi oturumu için) Explorer sağ tık **Encrypt with RPM Encrypter** menüsünü ve `.vault` çift tık açma ilişkisini ekleyip kaldırabilir.
+**Linux:** `.tar.gz` paketini çıkarın, o klasörde bir terminal açın ve `./rpm-encrypter` komutunu çalıştırın. `libxkbcommon-x11.so` yüklenemedi hatası alırsanız `libxkbcommon-x11-0` (Debian, Ubuntu) veya `libxkbcommon-x11` (Fedora, Arch) paketini kurun.
+
+Uygulama Türkçe açılır. Dili sol alttaki **EN / TR** düğmesiyle değiştirebilirsiniz.
+
+## Pencere
+
+Soldaki şeritte üç bölüm vardır:
+
+- **Şifrele:** Yeni kasa oluşturur.
+- **Kasa:** Var olan bir kasayla çalışır. Üstteki seçicide **Çöz**, **İncele** ve **Anahtar değiştir** bulunur.
+- **Araçlar:** Parola ve anahtar dosyası üretir, kurtarma paylarını, karşılaştırmayı, klasör denetimini ve kasa bölmeyi içerir.
+
+Şeridin altında **Etkinlik**, **Oturumu temizle**, dil ve **Ayarlar** düğmeleri durur. Dosyaları pencereye bırakabilirsiniz. Ekrandaki yazı, bıraktığınızda ne olacağını söyler. Bir seçeneğin yanındaki **?** simgesi o seçeneği açıklar.
+
+| Kısayol | Ne yapar |
+|---|---|
+| `Ctrl+1` … `Ctrl+6` | Şifrele, Çöz, İncele, Anahtar değiştir, Araçlar, Ayarlar |
+| `Ctrl+L` | Oturumu temizler |
+| `Esc` | Açık pencereyi kapatır, açık pencere yoksa çalışan işi durdurur |
 
 ## Dosyaları şifreleme
 
-Şifreleme ve çözme sırasında ilerleme çubuğunun yanında aktarım hızını (ör. MiB/s) ve tahmini kalan süreyi görebilirsiniz.
+1. Dosya veya klasörleri **Şifrele** ekranına bırakın.
+2. Uzun ve başka yerde kullanmadığınız bir parola yazıp tekrarlayın.
+3. **Şifrele** düğmesine basın.
+4. Uygulama **24 kelimelik kurtarma cümlesini** gösterir. Kelimeleri sırasıyla kâğıda yazın veya **Yazdırılabilir kart...** ile kaydedip yazdırın. Kaydettiğinizi işaretleyin ve **Şifrelemeyi başlat** düğmesine basın.
+5. Kasa hazır olunca **Doğrula** düğmesine basın. Asıl dosyaları silmeden önce kasayı ayrı bir klasöre çözüp dosyalarınızı açabildiğinizi görün.
 
-1. Dosyaları veya klasörleri uygulama penceresine sürükleyin. **Şifrele** sekmesinde listeyi ve kasanın kaydedileceği yeri kontrol edin. İsterseniz **Şifreleme Profili** alanından hazır bir şablon (*Günlük Yedek*, *Uzun Ömürlü Arşiv (RS)*, *Maksimum Gizlilik (Stealth)*) seçebilir veya kendi parolasız profilinizi kaydedebilirsiniz; kaynak eklediğinizde **Ön Kontrol (Boyut ve Kapasite Tahmini)** kartından toplam boyutu, RS ek yükünü ve sabit konteyner sığma durumunu başlatmadan önce görün.
-2. Uzun, benzersiz bir parola girip tekrarlayın. Ek koruma için boş olmayan bir **anahtar dosyası (keyfile)** seçebilirsiniz. Bu durumda kasayı parolayla her açtığınızda aynı içeriğe sahip dosya da gerekir. Anahtar dosyasının yedeğini kasa dışında, güvenli bir yerde saklayın.
-3. **Şimdi Şifrele** düğmesine (veya arka planda başka iş sürerken **Kuyruğa Ekle** düğmesine) basın. Ekrandaki **24 kelimelik BIP-39 kurtarma cümlesini** sırasıyla kâğıda yazın — ya da tekil kart için **Yazdırılabilir Kart Kaydet (.html)...** düğmesini kullanın veya `M` / `N` (`2..=16`) seçip **Shamir Pay Kartları Kaydet (.html)...** ile kurtarma anahtarını gömülü çevrimdışı SVG QR kodlu `N` bağımsız karta bölün (herhangi `M` pay kasayı açar; `M-1` pay hiçbir bilgi vermez; `Ctrl+P` ile çevrimdışı yazdırıp ardından `.html` dosyalarını diskten silin). Kaydettiğinizi onaylayıp devam edin. Bu 24 kelimeyi (veya `M` payı) bilen biri dış kasayı parola veya anahtar dosyası olmadan açabilir. Kâğıtları kasadan ayrı ve güvenli yerlerde tutun.
-4. İşlem tamamlandığında alt hızlı erişim şeridindeki **Şimdi Doğrula** veya **Klasörde Göster** düğmesini kullanın ve yeni kasayı ayrı bir klasöre çözerek dosyalarınızı açabildiğinizi kontrol edin. Bu kontrolü yapana kadar asılları saklayın.
+Bu 24 kelimeyi bilen herkes kasayı parolasız ve anahtar dosyasız açabilir. Kâğıdı kasadan ayrı ve güvenli bir yerde tutun. Kartı HTML olarak kaydettiyseniz yazdırdıktan sonra dosyayı silin.
 
-## Konteyner Boyutu (Padding) ve Gizli Kasa (Makul İnkâr Edilebilirlik)
+Kelimeleri tek kâğıda yazmak yerine kişilere dağıtabilirsiniz: aynı pencerede **Paylara böl (Shamir)** bölümünü açın. Örneğin 3 paydan herhangi 2’si kasayı açar, tek pay hiçbir bilgi vermez.
 
-Gerçek içerik boyutunu gizlemek veya tek bir `.vault` dosyası içine ikinci, kriptografik olarak ayırt edilemeyen bir gizli bölme yerleştirmek için sabit boyutlu konteyner kullanabilirsiniz:
+### Seçenekler
 
-- **Konteyner Boyutu (Padding):** **Şifrele** sekmesinde `Otomatik (İçerik Boyutu)` yerine `10 MiB`, `50 MiB`, `100 MiB`, `500 MiB` veya `Özel (MiB)` (1–65536 MiB arası) bir hedef boyut seçin; ya da CLI’da `--container-mb <MiB>` bayrağını verin. İçerikten kalan boşluk `OsRng` rastgele baytlarıyla doldurulur.
-- **Gizli Kasa (Makul İnkâr Edilebilirlik):** **Şifrele → Gizli Kasa (Makul İnkâr Edilebilirlik)** panelini açıp onay kutusunu işaretleyin. Gizli kaynakları, dış paroladan **farklı** bir gizli parolayı ve isterseniz ayrı bir gizli anahtar dosyasını seçin. Dış parola yalnızca sahte (decoy) kasayı, gizli parola yalnızca gizli kasayı açar; dışarıdan bakıldığında dosyanın normal dolgulu bir kasadan ayırt edilmesi mümkün değildir.
-- **Stealth Modu (Şifreli Başlık):** **Şifrele** sekmesinde **Stealth Modu (Şifreli Başlık)** kutucuğunu işaretleyerek (veya CLI’da `--stealth` vererek) baştaki düz metin `RPMV` imzasını ve JSON başlığı kaldırabilirsiniz. Dosya ilk bayttan son bayta kadar rastgele gürültü gibi görünür, herhangi bir uzantıyla (`.bin`, `.dat` vb.) yeniden adlandırılabilir; her zaman sabit OWASP Argon2id profilini (`64 MiB / 3 yineleme / 4 paralellik`) kullanır ve parolasız kontrolde yalnızca dosya boyutu ile SHA-256 özetini gösterir. Sabit boyut, Gizli Kasa ve dış kasa için 24 kelimelik kurtarma cümlesi ile birlikte kullanılabilir.
-- **Reed-Solomon Bit-Rot Koruması (~%7 parite):** **Şifrele** sekmesinde **Reed-Solomon Bit-Rot Koruması (~%7 parite)** kutucuğunu işaretleyerek (veya CLI’da `--reed-solomon` vererek) standart, dolgulu veya gizli v5 kasalarını disk bozulmasına karşı koruyabilirsiniz (`16.320` baytlık her blokta `512` ardışık bozuk bayta kadar otomatik düzeltme). Stealth Modu ile birlikte seçilemez (şifresiz parite sendromları dosyayı rastgele gürültüden ayırt edilebilir kılar) ve RS korumalı kasalarda `rekey` kapalıdır.
-- **Önemli kısıtlar:**
-  - Gizli kasa için sabit bir konteyner boyutu zorunludur (`Otomatik` kullanılamaz).
-  - **24 kelimelik kurtarma cümlesi yalnızca dış (sahte) kasayı açar;** makul inkâr edilebilirlik gereği gizli kasa için kurtarma cümlesi oluşturulmaz.
-  - Makul inkâr edilebilirliği korumak amacıyla sabit boyutlu (dolgulu) konteynerlerde **Anahtar Değiştir (`rekey`)** devre dışıdır.
-  - **Çöz**, **İncele** ve **Kasa Karşılaştırma (Vault Diff)** girilen kimlik bilgisine göre dış veya gizli bölmeyi otomatik seçer.
+Formun altındaki **Seçenekler** bölümünde bulunurlar. Bölüm kapalıyken açık olan seçenekler başlığın yanında yazar.
+
+| Seçenek | Ne yapar | Bilmeniz gereken |
+|---|---|---|
+| Kayıt yeri | Kasanın kaydedileceği klasör | Boşsa ilk dosyanın yanına kaydedilir. |
+| Anahtar dosyası | Parolaya ek ikinci anahtar | Kasayı parolayla açarken bu dosya da gerekir. Yedeğini kasanın dışında saklayın. |
+| Sıkıştır | Kasayı küçültür | |
+| Reed-Solomon koruması | Diskte bozulan veriyi onarır (16.320 baytlık her blokta 512 ardışık bayta kadar) | Kasa ~%7 büyür. Stealth moduyla birlikte kullanılamaz. |
+| Stealth modu | Kasanın başlığını da şifreler. Dosya rastgele bayt gibi görünür ve her adı taşıyabilir. | Argon2id 64 MiB, 3 tekrar ve 4 şeritte sabittir. |
+| Sabit kasa boyutu | Kasayı seçtiğiniz boyuta rastgele veriyle tamamlar, içeriğin gerçek boyutu anlaşılmaz | 1–65536 MiB. İçerik bu boyuta sığmalı. |
+| Parçalara böl | Kasayı `.vault.001`, `.vault.002` … dosyalarına yazar | FAT32 diskler için 4000 MiB seçin. |
+| Hariç tutulacaklar | `*.log`, `cache/` gibi desenlere uyan dosyaları atlar | `.rpmignore` dosyalarındaki kurallar da uygulanır. |
+| Gizli kasa | Aynı dosyanın içine ikinci bir kasa saklar | Sabit kasa boyutu gerekir. Sonraki bölüme bakın. |
+| Şifreledikten sonra kaynakları sil | Asıl dosyaların üzerine yazıp siler | SSD’lerde fiziksel silme garanti edilmez. |
+
+Reed-Solomon, Stealth veya sabit boyut kullanan kasaların anahtarı sonradan değiştirilemez.
+
+**Profiller:** Sayfanın sağ üstündeki **Profil** menüsü seçenekleri birlikte ayarlar. Hazır olanlar *Günlük yedek*, *Uzun ömürlü arşiv* ve *En yüksek gizlilik*. Kendi seçeneklerinizi de bir adla kaydedebilirsiniz. Parola ve kurtarma cümlesi profile kaydedilmez.
+
+## Gizli kasa
+
+Gizli kasa, aynı `.vault` dosyasının içinde duran ikinci bir kasadır. Normal parola yalnızca görünen dosyaları, gizli parola yalnızca gizli dosyaları açar. Dosyaya bakan biri gizli bir kasa olup olmadığını anlayamaz.
+
+1. **Seçenekler** içinde **Gizli kasa** anahtarını açın ve sabit bir kasa boyutu seçin. İki bölüm birlikte bu boyuta sığmalıdır.
+2. Gizli dosyaları ekleyin ve normal paroladan **farklı** bir gizli parola yazın. İsterseniz ayrı bir anahtar dosyası seçin.
+
+24 kelime yalnızca görünen kasayı açar. Gizli kasanın kurtarma cümlesi yoktur, bu yüzden gizli parolayı unutursanız o dosyalara ulaşamazsınız. **Çöz**, **İncele** ve **Kasa karşılaştırma** hangi bölümü açacağını yazdığınız paroladan anlar.
 
 ```sh
-# Sabit 50 MiB konteyner içine dış (sahte) + gizli kasa oluşturma
-./rpm-encrypter-cli encrypt ./SahteBelgeler --container-mb 50 --hidden ./GizliDosyalar --hidden-keyfile ./gizli.key
+# Sabit 50 MiB kasa içinde görünen ve gizli bölüm
+./rpm-encrypter-cli encrypt ./Belgeler --container-mb 50 --hidden ./GizliDosyalar --hidden-keyfile ./gizli.key
 
-# Etkileşimsiz betiklerde: ilk satır dış parola, ikinci satır gizli parola
-printf "DisParola!\nGizliParola!\n" | ./rpm-encrypter-cli encrypt ./SahteBelgeler --container-mb 10 --hidden ./GizliDosyalar --password-stdin
+# Betiklerde: ilk satır normal parola, ikinci satır gizli parola
+printf "NormalParola!\nGizliParola!\n" | ./rpm-encrypter-cli encrypt ./Belgeler --container-mb 10 --hidden ./GizliDosyalar --password-stdin
 ```
-
-Gizli bölmeyi çözmek veya incelemek için `decrypt`, `inspect` veya `diff` komutlarında gizli parolayı (ve bağlıysa `--keyfile ./gizli.key` seçeneğini) vermeniz yeterlidir.
 
 ## Kasayı açma
 
-`.vault` dosyasını pencereye sürükleyin. **Çöz** sekmesinde parolayı girin ve kasaya bağladıysanız anahtar dosyasını seçin (gizli bölme açıyorsanız gizli parolayı ve varsa gizli anahtar dosyasını girin). Dış kasanın parolasını veya anahtar dosyasını kaybettiyseniz kurtarma cümlesi seçeneğini işaretleyip 24 kelimeyi aynı sırayla veya `M` adet Shamir kurtarma payını (`RPM-S1-...`, her satıra bir pay) girin. **Şimdi Çöz** düğmesine basın. Çıktı klasörü boşsa her kasa kendi klasörüne çıkarılır. Dosyaları başka yerde toplamak için bir klasör seçin. Çıkarılan dosyalar şifresizdir.
+Kasayı **Kasa → Çöz** ekranına bırakın, parolayı yazın ve **Çöz** düğmesine basın. Kasa bir anahtar dosyasıyla şifrelendiyse onu da seçin. Dosyalar kasanın kendi klasörüne çıkar. Başka bir yer seçmek veya yalnızca bazı dosyaları çıkarmak için **Seçenekler** bölümünü açın.
 
-## Kasayı inceleme ve seçici dosya çıkarma
+- **Parolayı unuttuysanız** **24 kelime kullan** bağlantısına tıklayın ve 24 kelimeyi sırasıyla yazın. Payları kullanıyorsanız her satıra bir pay (`RPM-S1-...`) yazın.
+- **Bölünmüş kasada** `.vault.001` dosyasını seçin. Bütün parçalar aynı klasörde durmalıdır.
+- **Birden çok kasayı** birlikte açabilirsiniz. Hepsi aynı parolayla denenir.
 
-Tüm kasayı açmadan içeriği kontrol etmek veya yalnızca belirli dosyaları çıkarmak için **İncele** sekmesini kullanın:
+Çıkan dosyalar şifresizdir.
 
-- **Bütünlük Kontrolü (Parolasız) ve Onarım:** **Bütünlük Kontrolü (Parolasız)** düğmesi kasa başlığını, tüm veri parçalarının (chunk) çerçeve yapısını, sonda bozuk/artık bayt bulunmadığını (veya konteyner boyutunu), Reed-Solomon ile onarılabilir bayt sayısını ve dosyanın SHA-256 özetini parola girmeden doğrular. Disk hasarı almış Reed-Solomon korumalı kasalarda parolasız atomik onarım için **Onar (Reed-Solomon)** düğmesini (veya CLI’da `rpm-encrypter-cli repair <kasa> [-o <kopya>]` komutunu) kullanabilirsiniz.
-- **Meta Veriyi İncele, Kasa Gezgini, RAM-İçi Önizleme ve Seçilenleri Çıkar:** Parola veya kurtarma cümlesiyle şifreli dosya listesini açtıktan sonra dosyaları **Klasör Ağacı** veya **Düz Liste** görünümünde üç durumlu klasör seçimi, tür/boyut filtreleri ve arama kutusuyla gezebilirsiniz. Herhangi bir dosyanın yanındaki **Önizle** düğmesiyle (`16 MiB` sınırına kadar) UTF-8 metinleri (satır numarası ve `Ctrl+F` aramasıyla), görselleri (`PNG/JPEG/WebP/GIF/BMP`, yakınlaştırma ve `90°` döndürmeyle) veya ikili dosyaları salt-okunur Hex + ASCII görünümünde diske tek bayt geçici dosya yazmadan yalnızca RAM içinde görüntüleyebilirsiniz (önizleme yalnızca tüm bölme AEAD doğrulamasından geçtikten sonra açılır; pencere kapatma, `Esc`, sekme veya kasa değişiminde bellek sıfırlanır). Dilerseniz onay kutularıyla seçip **Seçilenleri Çıkar** düğmesine basın. *(Arka planda seçilen bölmenin tüm şifreli parçaları yine doğrulanır.)*
-- **Parçalı Kasa Bölme / Birleştirme (Split / Join):** **Şifrele** sekmesinden **Parçalı Bölme (Split)** boyutunu (`4000 MiB (FAT32 Güvenli)` veya özel MiB; profillere kaydedilebilir) seçerek ya da CLI’da `--split-mb <MiB>` vererek çıktıyı doğrudan `.vault.001`, `.vault.002`, ... parçalarına bölebilirsiniz. Mevcut bir `.vault` dosyasını bölmek veya parçaları yeniden birleştirmek için **İncele → Parçalı Kasa Böl / Birleştir** aracını (ya da CLI `split` / `join`) kullanabilirsiniz. **Çöz**, **İncele**, **Kasa Karşılaştırma**, **Anahtar Değiştir** ve **Onar** `.vault.001` açıldığında tüm parçaları diske geçici birleştirme dosyası yazmadan sanal olarak okur. Birleştirme, kaydetme penceresinde onaylamadığınız sürece var olan bir dosyanın üzerine yazmaz (CLI: `--force`).
-- **Yarım Kalan Parçalı Kasayı Kurtarma:** Parçalı kasa güncellenirken, onarılırken veya parolası değiştirilirken bilgisayar kapanırsa parçalar eksik kalabilir. Klasörü **Soğuk Depolama Sağlık Tarayıcısı** ile tarayıp yarım kalan işlemin yanındaki **Parçaları kurtar** düğmesine basın (veya `rpm-encrypter-cli split-recover <herhangi bir parça>` çalıştırın). Yeni sürüm tamamlanmamışsa önceki kasa geri gelir ve önceki parolasıyla açılır. Bütün yeni parçalar yerindeyse yeni sürüm kalır ve yarım kalan komuttaki parolayla açılır. Mesaj hangisinin kaldığını söyler. İkinci durumda eski parçalar yanında `.rpm_bak_*` dosyaları olarak durur. Bunlar hâlâ önceki parolayla açılır ve kasadaki bir sonraki değişiklikte silinir.
-- **Shamir Kurtarma Payları (Böl / Birleştir):** Mevcut bir 24 kelimelik kurtarma cümlesini `M-of-N` `RPM-S1-...` paylarına ve gömülü SVG QR kodlu çevrimdışı HTML kartlarına bölmek veya `M` payı tekrar 24 kelimeye birleştirmek için **İncele → Shamir Kurtarma Payları** bölümünü (ya da CLI `recovery-shares split` / `combine` komutlarını) kullanabilirsiniz.
-- **Soğuk Depolama Sağlık Tarayıcısı:** `.vault` ve parçalı `.vault.NNN` kasalarını (ve yeniden adlandırılmış Stealth kasalar için isteğe bağlı **Tüm dosyaları tara** / `--all-files`) özyinelemeli tarayıp eksik parçaları, yarım kalmış bölme günlüklerini, çözülmüş dosya içerebilecek `.rpm_unpack_*` klasörlerini, kalmış `.rpm_tmp_*` dosyalarını, yapısal bozulmaları ve Reed-Solomon bit-rot hasarını görmek için **İncele → Soğuk Depolama Sağlık Tarayıcısı** bölümünü (veya CLI `audit <klasor>`) kullanın. Varsayılan olarak salt-okunurdur; **Bozuk RS Kasalarını Onar** (`--auto-repair`) yalnızca onarılabilir RS kasalarını atomik olarak yerinde onarıp kalan bozuk baytın `0` olduğunu yeniden doğrular. Kalmış bir `.rpm_tmp_*` dosyası ya yalnızca yer kaplayan yarım bir şifreli kopya veya parça listesidir ya da açık kurtarma kelimeleri veya anahtar içerebilir. Tarayıcı dosyanın türünü yazar ve dosyayı hiçbir zaman silmez. Çalışan bir işlem yoksa dosyayı siz silin. Kurtarma kelimeleri veya anahtar içerebiliyorsa Geri Dönüşüm Kutusu’nu da boşaltın.
+## Kasanın içine bakma
 
-## Kasa ve klasör karşılaştırma (Vault Diff)
+**Kasa → İncele** kasayı tamamen açmadan içindekileri gösterir.
 
-**İncele → Kasa Karşılaştırma (Vault Diff)** bölümünde **Kasa A**’yı seçin ve Hedef B olarak **Kasa B** veya **Yerel Klasör** seçin. Kasa tarafları için parola + varsa anahtar dosyasını, 24 kelimelik kurtarma cümlesini veya `M` Shamir payını girin; isterseniz **Değişiklik zamanını (mtime) yoksay** kutucuğunu işaretleyip **Kasaları Karşılaştır** düğmesine basın. Yerel klasörde **.rpmignore kurallarını uygula** kutucuğu (varsayılan olarak açık), şifrelemenin dışarıda bıraktığı dosyaları karşılaştırmada da dışarıda bırakır. Yalnızca başlıklar okunur; aynı konteynerin dış ve gizli bölmeleri karşılaştırılabileceği gibi önceki bir şifreli yedek ile diskteki canlı klasör arasındaki farklar da görülebilir. Eklenen ve silinen yollar A’dan B’ye göre gösterilir. “Değişmedi” sonucu üst-verilerin (yol, boyut ve yoksayılmadıysa değişiklik zamanı) eşleştiği anlamına gelir; dosya içeriklerinin birebir aynı olduğunu kanıtlamaz.
+- **İçeriği göster:** Parolayı yazıp basın. Dosyaları ağaç veya liste olarak gezebilir, ada, türe ve boyuta göre süzebilirsiniz.
+- **Önizleme:** Bir dosyanın yanındaki **Önizle** düğmesi metni, görseli veya ikili dosyayı gösterir (en çok 16 MiB). Dosya yalnızca bellekte açılır, diske yazılmaz.
+- **Seçilenleri çıkar:** İşaretlediğiniz dosya ve klasörleri çıkarır.
+- **Yapıyı denetle:** Parola istemez. Kasanın yapısına, onarılabilir bozulmalara ve SHA-256 değerine bakar. İçeriğin şifresini doğrulamaz.
+- **Diğer işlemler (⋯):** Reed-Solomon korumalı bir kasayı parolasız onarır, denetimi veya onarımı kuyruğa ekler.
 
-Terminalde aynı karşılaştırmayı yapmak için aşağıdaki komutları kullanın (`--json`, `--ignore-mtime`, `--no-rpmignore`, `--keyfile-a/b`, `--recovery-a/b` desteklenir; hem `kasa -> klasor` hem `klasor -> kasa` yönünde çalışır):
+## Kasaya dosya ekleme veya silme
+
+**Kasa → İncele** ekranında **Dosya ekle veya sil** bölümünü açın. Eklenecek dosyaları seçin, silinecekleri her satıra bir tane yazın ve **Kasayı güncelle** düğmesine basın. Dosya listesinde işaretlediklerinizi **Kasadan sil...** ile bu bölüme aktarabilirsiniz.
+
+Dosyalar diske şifresiz yazılmaz. Kasa her güncellemede yeni bir anahtar ve yeni 24 kelime alır. Eski kelimeler geçerli kalsın isterseniz **Eski 24 kelime geçerli kalsın** seçeneğini açın. Sabit boyutlu ve gizli kasalar güncellenemez. Stealth kasa için yeni bir dosya seçmeniz gerekir.
+
+## Parolayı değiştirme
+
+**Kasa → Anahtar değiştir** ekranında kasayı seçin, şimdiki parolayı ve yeni parolayı yazın, **Anahtarı değiştir** düğmesine basın. Anahtar dosyasını koruyabilir, değiştirebilir veya kaldırabilirsiniz.
+
+Yalnızca standart kasalarda çalışır. İçerik yeniden şifrelenmez ama dosya kopyalanır, bu yüzden diskte yaklaşık bir kasa kadar boş yer gerekir. Yeni parola **Ayarlar**’daki Argon2id değerlerini kullanır. Kasanın kendi değerleri daha yüksekse onlar korunur.
+
+> **Güvenlik notu:** İçeriği şifreleyen anahtar (DEK) ve 24 kelime aynı kalır. Kasanın eski bir kopyasını ve eski parolayı veya 24 kelimeyi ele geçiren biri kasayı yine açabilir. Parola ya da kelimeler sızdıysa **kasayı çözüp yeniden şifreleyin**.
+
+## Araçlar
+
+**Parola üretici:** Rastgele parola veya kelimelerden oluşan bir parola üretir. Alana kendi parolanızı yazarsanız gücünü görürsünüz. Kopyalanan parola 30 saniye sonra panodan silinir. **Şifrele'de kullan** parolayı doğrudan aktarır.
+
+**Anahtar dosyası üretici:** Rastgele bir anahtar dosyası kaydeder. Var olan bir dosyanın üzerine yazmaz.
+
+**Kurtarma paylaşımı (Shamir):** Elinizdeki 24 kelimeyi paylara böler, her pay için QR kodlu yazdırılabilir bir kart kaydeder veya payları yeniden 24 kelimeye birleştirir. Her üretim yeni bir settir. Farklı setlerin payları birlikte çalışmaz.
+
+**Kasa karşılaştırma:** İki kasanın veya bir kasayla bir klasörün farklarını gösterir. Klasör seçmek için **Klasörle karşılaştır** bağlantısına tıklayın. Eklenen ve silinen dosyalar A’dan B’ye göre yazılır. Yalnızca ad, boyut ve tarih karşılaştırılır, bu yüzden “değişmeyen” sonucu içeriğin aynı olduğunu kanıtlamaz. Aynı kasanın görünen ve gizli bölümlerini de karşılaştırabilirsiniz.
 
 ```sh
 ./rpm-encrypter-cli diff ./onceki.vault ./sonraki.vault
 ./rpm-encrypter-cli diff ./onceki.vault ./yerel-klasor --ignore-mtime
 ```
 
-## Ayarlar, Oturum Kilidi, İş Kuyruğu ve Parola Üretici
+Komut `--json`, `--no-rpmignore`, `--keyfile-a`, `--keyfile-b`, `--recovery-a` ve `--recovery-b` seçeneklerini de kabul eder. Kasa ve klasör iki sırada da verilebilir.
 
-**Hareketsizlikte Oturum Temizleme ve Panik Kilidi (`Ctrl+L`):** Sol kenar çubuğunun altındaki **Oturumu Temizle (Ctrl+L)** düğmesine basarak (veya `Ctrl+L` kısayoluyla) uygulama içindeki tüm parola alanlarını, kurtarma cümlelerini, RAM önizlemeyi, yüklenmiş dosya listesini, karşılaştırma çıktılarını, günlüğü ve bekleyen iş kuyruğunu anında sıfırlayabilirsiniz. **Ayarlar → Hareketsizlikte Oturum Temizleme** `1–30` dakika (varsayılan `5 dakika`) işlem yapılmadığında aynı temizliği otomatik uygular; aktif aktarım sürerken sayaç ertelenir. Bu temizlik **sistem panonuzdaki içeriklere kesinlikle dokunmaz**.
+**Klasör denetimi:** Bir klasördeki bütün kasalara parolasız bakar. Eksik parçaları, bozulmaları, yarım kalmış işlemleri ve geride kalmış geçici dosyaları listeler. **Denetle** hiçbir şeyi değiştirmez. **Denetle ve onar** yalnızca Reed-Solomon ile onarılabilen kasaları düzeltir. Adı değiştirilmiş Stealth kasalar için **Bütün dosyalara bak** seçeneğini açın. Listedeki `.rpm_tmp_*` ve `.rpm_unpack_*` girdileri şifresiz veri içerebilir. Denetim türlerini yazar ama onları silmez. Çalışan bir işlem yoksa siz silin ve Geri Dönüşüm Kutusu’nu boşaltın.
 
-**Toplu İş Kuyruğu ve Hızlı Aksiyonlar:** **Şifrele** / **Çöz** sekmelerindeki **Kuyruğa Ekle** veya **İncele** sekmesindeki **+ Kuyruk** düğmeleriyle işleri sıralayıp duraklatabilir veya sırasını değiştirebilirsiniz. İşlem tamamlanınca alt şeritte **Klasörde Göster** ve uygun işlemlerde **Şimdi Doğrula** düğmeleri görünür; pencere odak dışındaysa görev çubuğu uyarısı tetiklenir (ayarlardan kapatılabilir).
+**Kasayı böl veya birleştir:** Var olan bir kasayı parçalara ayırır veya parçaları tek dosyada birleştirir. Bölünmüş bir kasayı açmak için önce birleştirmeniz gerekmez.
 
-**Ayarlar** sekmesinde Argon2id bellek (`19–256 MiB`, OWASP asgari `19 MiB`), yineleme sayısı (`2–10`), paroladan anahtar türetirken yapılan iş miktarını; paralellik (`1–16`) ise bu işin kaç şeride bölüneceğini ayarlar. **AEAD / Reed-Solomon İş Parçacığı** seçicisiyle sınırlı bellekli çok çekirdekli boru hattı için `Otomatik`, `1` (tek iş parçacığı) veya `2–64` çalışan seçebilirsiniz. Arayüzü büyütmek veya küçültmek için %80–150 arasındaki hazır ölçeklerden birini seçin. Tercihlerin sonraki açılışta da kullanılması için **Tercihleri Kaydet** düğmesine basın.
+Karşılaştırma ve denetim sonuçlarını **Raporu kaydet** menüsüyle HTML, CSV veya JSON olarak kaydedebilirsiniz. Raporda dosya yolları açık metin olarak durur.
 
-**Parola Üretici** sekmesinde büyük harf, küçük harf, rakam ve sembol sınıflarından en az birini seçin. Parolayı elle yazacaksanız karıştırılabilir karakterleri hariç tutarak `0`, `O`, `1`, `l` ve `I` karakterlerini elemeniz mümkün.
+### Yarım kalan parçalı kasayı kurtarma
 
-## Parolayı değiştirme
+Bölünmüş bir kasa güncellenirken, onarılırken veya anahtarı değiştirilirken bilgisayar kapanırsa parçalar eksik kalabilir. Klasörü **Klasör denetimi** ile denetleyin ve yarım kalan işlemin yanındaki **Parçaları kurtar** düğmesine basın (komut satırında `rpm-encrypter-cli split-recover <herhangi bir parça>`).
 
-**Anahtar Değiştir** sekmesinde kasayı seçin. Mevcut parolayı, varsa bağlı anahtar dosyasını ve yeni parolayı girin. Yeni parolayı doğrulayıp **Anahtarı Güncelle** düğmesine basın.
+- Yeni sürüm tamamlanmamışsa önceki kasa geri gelir ve önceki parolasıyla açılır.
+- Bütün yeni parçalar yerindeyse yeni sürüm kalır ve yarım kalan işlemdeki parolayla açılır. Eski parçalar yanında `.rpm_bak_*` dosyaları olarak durur. Bunlar hâlâ önceki parolayla açılır ve kasadaki bir sonraki değişiklikte silinir.
 
-Bu işlem yalnızca standart (dolgusuz) kasalarda kasa anahtarını yeni parolayla yeniden şifreler. Bu adımın maliyeti kasa boyutundan bağımsızdır (O(1)). Uygulama değişikliği kaydederken şifreli içeriği kopyalar. Büyük kasalarda işlem süresi uzayabilir ve diskte yaklaşık bir kasa boyutu kadar boş yer gerekir. Yeni parola **Ayarlar**’daki Argon2id değerlerini kullanır. Kasanın kendi bellek veya yineleme değeri daha yüksekse kasa kendi değerlerini korur ve bu günlüğe yazılır. *(Sabit boyutlu veya gizli kasa içeren konteynerler güvenlik gerekçesiyle `rekey` işlemini reddeder.)*
+Mesaj hangi sürümün kaldığını söyler.
 
-> **Güvenlik notu:** `rekey` mevcut Veri Şifreleme Anahtarını (DEK) ve 24 kelimelik kurtarma slotunu **değiştirmez**. Eski parola ile birlikte eski bir kasa kopyasını ele geçirmiş veya 24 kelimelik kurtarma cümlesini bilen biri yenilenmiş kasayı hâlâ çözebilir. Kimlik bilgisi sızıntısı durumunda **kasayı çözüp yeni bir kasa olarak yeniden şifreleyin**.
+## Kuyruk ve oturumu temizleme
+
+Bir iş sürerken **Kuyruğa ekle** düğmesiyle sıraya yeni işler koyabilirsiniz. **Etkinlik** düğmesi bekleyen işleri ve son mesajları gösterir. İşlerin sırasını orada değiştirebilir, kuyruğu duraklatabilirsiniz.
+
+**Oturumu temizle** (`Ctrl+L`) uygulamadaki parolaları, 24 kelimeyi, önizlemeyi, dosya listelerini, sonuçları ve bekleyen işleri siler. Uygulama boşta kalınca bunu kendiliğinden yapar (varsayılan 5 dakika). Çalışan bir iş varken beklenir. Panonuzdaki içeriğe dokunulmaz.
+
+## Ayarlar
+
+Değişiklikler hemen kaydedilir, ayrıca bir kaydet düğmesi yoktur.
+
+- **Genel:** Tema, dil, yazı ve düğme boyutu (%80–150), boşta kalınca temizleme süresi ve iş bitince görev çubuğunda uyarı.
+- **Şifreleme:** Yeni kasaların sıkıştırılması, silinen kaynakların üzerine kaç kez yazılacağı ve işlemci kullanımı.
+- **Parola koruması (Argon2id):** Bellek (19–256 MiB), tekrar (2–10) ve şerit (1–16). Büyük değerler parola tahminini zorlaştırır, kasayı açmak da uzar. **Ölç** düğmesi, kasanın seçtiğiniz sürede açılacağı değerleri bulur. Değerler ancak **Uygula** düğmesine basarsanız değişir ve var olan kasaları etkilemez.
+- **Windows sağ tık menüsü:** Dosya ve klasörlerin sağ tık menüsüne **Encrypt with RPM Encrypter** seçeneğini ekler ve `.vault` dosyalarını çift tıklamayla açar. Yönetici izni gerekmez. Aynı satırdan kaldırabilirsiniz.
 
 ## Komut satırından hızlı kullanım
 
@@ -186,11 +258,11 @@ Windows’ta `--exclude` hem `alt/dosya.txt` hem `alt\dosya.txt` yazımını kab
 
 ## Windows için WinGet manifesti oluşturma
 
-Windows ZIP paketini ve `SHA256SUMS.txt` dosyasını `dist/` klasörüne koyun. Proje kökünde PowerShell ile aşağıdaki komutları çalıştırın. Betik, manifestleri `dist/winget/RPM147.RPMEncrypter/4.10.4/` klasörüne yazar.
+Windows ZIP paketini ve `SHA256SUMS.txt` dosyasını `dist/` klasörüne koyun. Proje kökünde PowerShell ile aşağıdaki komutları çalıştırın. Betik, manifestleri `dist/winget/RPM147.RPMEncrypter/4.11.0/` klasörüne yazar.
 
 ```powershell
-.\packaging\winget\generate-manifests.ps1 -Version 4.10.4
-winget validate --manifest .\dist\winget\RPM147.RPMEncrypter\4.10.4
+.\packaging\winget\generate-manifests.ps1 -Version 4.11.0
+winget validate --manifest .\dist\winget\RPM147.RPMEncrypter\4.11.0
 ```
 
 WinGet’e gönderim adımları için paketleme belgesine bakın. [WinGet paketleme belgesi](../packaging/winget/README.tr.md)

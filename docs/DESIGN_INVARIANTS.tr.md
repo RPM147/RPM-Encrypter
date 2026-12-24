@@ -14,7 +14,7 @@ Bu belge, RPM Encrypter (`v4.4.0+`) için **taviz verilemez mimari, kriptografik
 
 ### `INV-02` — Doğrulanmamış Düz Metin Çıkışına Sıfır İzin
 - Diske çözme işlemleri **yalnızca** kardeş gizli geçici klasöre (`.rpm_unpack_*.part`) açmalı ve son AEAD parçası (`final_flag == 1`) doğrulandıktan sonra atomik olarak hedefe taşımalıdır. Hata veya iptalde hedefte düz metin bırakılmadan geçici alan temizlenir.
-- RAM-içi önizleme (`İncele -> Önizle`, varsayılan sınır `16 MiB`), bölmenin **tüm akışı** son AEAD parçasını doğrulayana kadar çözülmüş içeriği göstermemelidir.
+- RAM-içi önizleme (`Kasa -> İncele -> Önizle`, varsayılan sınır `16 MiB`), bölmenin **tüm akışı** son AEAD parçasını doğrulayana kadar çözülmüş içeriği göstermemelidir.
 - **CLI'da `--password` bayrağı yoktur** ve güvenilmeyen başlıklardan sınırsız bellek/KDF ayırması yapılamaz (JSON başlığı `MAX_HEADER_SIZE = 1 MiB` ile sınırlıdır, KDF parametreleri doğrulanır).
 
 ### `INV-03` — Tek-Geçiş Akış ve Sınırlı O(1) Bellek

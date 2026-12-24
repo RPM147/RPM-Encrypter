@@ -1058,14 +1058,9 @@ fn phase3_container_and_hidden_bilingual_strings_parity() {
         (tr.container_custom, en.container_custom),
         (tr.hint_container_padding, en.hint_container_padding),
         (tr.hidden_section_title, en.hidden_section_title),
-        (tr.chk_enable_hidden, en.chk_enable_hidden),
         (tr.hidden_section_hint, en.hidden_section_hint),
-        (tr.hidden_sources_hint, en.hidden_sources_hint),
-        (tr.hidden_no_sources, en.hidden_no_sources),
         (tr.lbl_hidden_password, en.lbl_hidden_password),
-        (tr.lbl_hidden_confirm, en.lbl_hidden_confirm),
-        (tr.lbl_hidden_keyfile_opt, en.lbl_hidden_keyfile_opt),
-        (tr.chk_hidden_compress, en.chk_hidden_compress),
+        (tr.keyfile_help_hidden, en.keyfile_help_hidden),
         (tr.hidden_recovery_note, en.hidden_recovery_note),
         (tr.err_container_invalid_mb, en.err_container_invalid_mb),
         (tr.err_container_out_of_range, en.err_container_out_of_range),
@@ -2355,7 +2350,6 @@ fn split_volumes_presets_profiles_estimator_drop_dedup_workers_and_i18n() {
         [
             s.lbl_split_volume,
             s.split_none,
-            s.split_4000_fat32,
             s.split_custom,
             s.hint_split_volume,
             s.err_split_invalid_mb,
@@ -2363,7 +2357,6 @@ fn split_volumes_presets_profiles_estimator_drop_dedup_workers_and_i18n() {
             s.err_split_too_many_parts,
             s.err_compartment_overlap,
             s.err_wipe_protected_target,
-            s.preflight_split_parts,
             s.split_tool_heading,
             s.split_tool_subtitle,
             s.lbl_split_source,
@@ -2390,6 +2383,7 @@ fn split_volumes_presets_profiles_estimator_drop_dedup_workers_and_i18n() {
         assert!(!s.split_100_mib.is_empty());
         assert!(!s.split_500_mib.is_empty());
         assert!(!s.split_2000_mib.is_empty());
+        assert!(s.split_4000_fat32.contains("FAT32"));
     }
 }
 

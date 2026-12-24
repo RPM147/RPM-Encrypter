@@ -141,6 +141,19 @@ pub fn paint(painter: &Painter, icon: Icon, rect: Rect, color: Color32) {
     paint_with(painter, icon, rect, color, 1.75);
 }
 
+/// Arrow of a part that can be opened. It turns from down (0) to up (1).
+pub fn paint_chevron(painter: &Painter, rect: Rect, open: f32, color: Color32) {
+    let size = rect.width().min(rect.height());
+    let pen = Pen {
+        painter,
+        origin: rect.center() - Vec2::splat(size * 0.5),
+        scale: size / 24.0,
+        stroke: Stroke::new((2.0 * size / 24.0).max(1.2), color),
+    };
+    let bend = 3.0 * (1.0 - 2.0 * open.clamp(0.0, 1.0));
+    pen.line(&[(6.0, 12.0 - bend), (12.0, 12.0 + bend), (18.0, 12.0 - bend)]);
+}
+
 /// Like [`paint`], with a line width in grid units.
 pub fn paint_with(painter: &Painter, icon: Icon, rect: Rect, color: Color32, width: f32) {
     let size = rect.width().min(rect.height());

@@ -14,13 +14,15 @@ use rpm_storage::{
 };
 use zeroize::{Zeroize, Zeroizing};
 
-use crate::estimator::{rs_wire_size, ContainerFitStatus, SplitEstimateStatus};
+use crate::estimator::{
+    rs_wire_size, ContainerFitStatus, EncryptPreflightEstimate, SourceSizeSummary,
+    SplitEstimateStatus,
+};
 use crate::i18n::Strings;
-use crate::icons::Icon;
 use crate::progress::format_bytes;
 use crate::queue::QueuedJobKind;
 use crate::state::{
-    strength_from_score, AppState, BuiltinEncryptPreset, ContainerSizeError, ContainerSizePreset,
+    AppState, BuiltinEncryptPreset, ContainerSizeError, ContainerSizePreset, EncryptFields,
     LaunchedEncrypt, RecoveryPrompt, SplitSizeError, SplitSizePreset, Tab, WorkerUpdate,
 };
 use crate::{theme, worker};
@@ -276,45 +278,84 @@ fn recovery_words(
 ) {
     ui.label(s.modal_rec_body);
     if enable_hidden_now {
-        ui.weak(s.hidden_recovery_note);
+        ui.colored_label(theme::semantic_warn(ui.visuals()), s.hidden_recovery_note);
     }
     ui.add_space(4.0);
-    let mut view = prompt.phrase.as_str();
-    let rec_resp = ui.add(
-        egui::TextEdit::multiline(&mut view)
-            .desired_width(ui.available_width())
-            .desired_rows(3)
-            .margin(egui::Margin::same(12))
-            .font(egui::FontId::monospace(14.0)),
-    );
-    theme::clear_text_edit_undoer(ui.ctx(), rec_resp.id);
+    word_grid(ui, &prompt.phrase);
     ui.add_space(4.0);
-    ui.horizontal_wrapped(|ui| {
+    theme::controls_row(ui, |ui| {
         if ui.button(s.btn_copy_phrase).clicked() {
             actions.copy = Some(Zeroizing::new(prompt.phrase.clone()));
         }
         if ui.button(s.btn_save_recovery_sheet).clicked() {
             actions.sheet = Some(Zeroizing::new(prompt.phrase.clone()));
         }
+        theme::help(ui, s.modal_rec_sheet_note);
     });
-    ui.small(s.modal_rec_sheet_note);
-    ui.add_space(4.0);
-    ui.separator();
-    if super::shamir::counts(ui, s, &mut prompt.share_threshold, &mut prompt.share_total) {
-        prompt.share_status.zeroize();
-    }
-    if ui.button(s.shamir_cards).clicked() {
-        actions.folder = rfd::FileDialog::new().pick_folder();
-    }
-    ui.small(s.shamir_warning);
-    if let Some(msg) = &prompt.share_status {
-        super::shamir::show_status(ui, msg, prompt.share_status_error);
-    }
+    ui.collapsing(s.rec_split_title, |ui| {
+        if super::shamir::counts(ui, s, &mut prompt.share_threshold, &mut prompt.share_total) {
+            prompt.share_status.zeroize();
+        }
+        theme::controls_row(ui, |ui| {
+            if ui.button(s.shamir_cards).clicked() {
+                actions.folder = rfd::FileDialog::new().pick_folder();
+            }
+            theme::help(ui, s.shamir_warning);
+        });
+        if let Some(msg) = &prompt.share_status {
+            super::shamir::show_status(ui, msg, prompt.share_status_error);
+        }
+    });
+}
+
+/// The recovery words with their numbers, easy to copy to paper.
+fn word_grid(ui: &mut egui::Ui, phrase: &str) {
+    const ROW: f32 = 24.0;
+    const CELL: f32 = 108.0;
+    theme::dropzone_frame(ui.visuals()).show(ui, |ui| {
+        let width = ui.available_width().floor();
+        ui.set_width(width);
+        ui.spacing_mut().item_spacing = egui::Vec2::ZERO;
+        let words: Vec<&str> = phrase.split_whitespace().collect();
+        let columns = ((width / CELL) as usize).clamp(1, 4);
+        let rows = words.len().div_ceil(columns);
+        for row in 0..rows {
+            ui.horizontal(|ui| {
+                // Read down, column by column, like the printed card.
+                for i in (row..words.len()).step_by(rows) {
+                    let cell = egui::vec2(width / columns as f32, ROW);
+                    let layout = egui::Layout::left_to_right(egui::Align::Center);
+                    ui.allocate_ui_with_layout(cell, layout, |ui| {
+                        ui.set_min_size(cell);
+                        let number = egui::RichText::new(format!("{:>2} ", i + 1));
+                        ui.weak(number.monospace().size(12.0));
+                        ui.label(egui::RichText::new(words[i]).monospace().size(14.0));
+                    });
+                }
+            });
+        }
+    });
+}
+
+/// Report what is wrong with the form. If it is inside the closed options, open them.
+fn show_input_error(state: &mut AppState, s: &'static Strings, err: &'static str) {
+    state.encrypt.show_options |= [
+        s.err_invalid_out_dir,
+        s.err_container_invalid_mb,
+        s.err_container_out_of_range,
+        s.err_hidden_requires_container,
+        s.err_split_invalid_mb,
+        s.err_split_out_of_range,
+        s.err_split_too_many_parts,
+        s.err_wipe_protected_target,
+    ]
+    .contains(&err);
+    state.set_status(err, true);
 }
 
 fn open_recovery_prompt(state: &mut AppState, s: &'static Strings, queue_after_confirm: bool) {
     if let Err(err_msg) = validate_encrypt_inputs(state, s) {
-        state.set_status(err_msg, true);
+        show_input_error(state, s, err_msg);
         return;
     }
     let entropy = generate_recovery_entropy();
@@ -337,317 +378,106 @@ fn open_recovery_prompt(state: &mut AppState, s: &'static Strings, queue_after_c
     }
 }
 
-fn format_scan_summary(
-    count: u64,
-    bytes: u64,
-    lang: AppLanguage,
-    label_tr: &str,
-    label_en: &str,
-) -> String {
+fn count_files(count: u64, lang: AppLanguage) -> String {
     match lang {
-        AppLanguage::Tr => format!("{label_tr}: {count} dosya ({})", format_bytes(bytes)),
-        AppLanguage::En => format!("{label_en}: {count} file(s) ({})", format_bytes(bytes)),
+        AppLanguage::Tr => format!("{count} dosya"),
+        AppLanguage::En if count == 1 => "1 file".to_owned(),
+        AppLanguage::En => format!("{count} files"),
     }
 }
 
-fn render_profile_card(ui: &mut egui::Ui, state: &mut AppState, s: &'static Strings) {
-    theme::section_card(ui, |ui| {
-        let row_h = theme::form_control_height(ui);
-        theme::controls_row(ui, |ui| {
-            ui.label(s.lbl_profile);
-            let selected_text = state
-                .encrypt
-                .selected_profile_name
-                .as_deref()
-                .unwrap_or(s.profile_custom_none);
-            let mut apply_profile = None;
-            egui::ComboBox::from_id_salt("enc_profile_combo")
-                .selected_text(selected_text)
-                .show_ui(ui, |ui| {
-                    for preset in BuiltinEncryptPreset::ALL {
-                        let label = preset.localized_label(s);
-                        let is_selected =
-                            state.encrypt.selected_profile_name.as_deref() == Some(label);
-                        if ui.selectable_label(is_selected, label).clicked() {
-                            apply_profile = Some(preset.to_profile(s));
-                        }
-                    }
-                    if !state.config.encrypt_profiles.is_empty() {
-                        ui.separator();
-                        for prof in &state.config.encrypt_profiles {
-                            let prof_key = normalize_profile_name_key(&prof.name);
-                            let is_selected = state
-                                .encrypt
-                                .selected_profile_name
-                                .as_deref()
-                                .is_some_and(|n| normalize_profile_name_key(n) == prof_key);
-                            if ui.selectable_label(is_selected, &prof.name).clicked() {
-                                apply_profile = Some(prof.clone());
-                            }
+/// The chosen profile, while the form still has its settings.
+fn current_profile<'a>(state: &'a AppState, s: &'static Strings) -> Option<&'a str> {
+    let name = state.encrypt.selected_profile_name.as_deref()?;
+    let key = normalize_profile_name_key(name);
+    let saved = &state.config.encrypt_profiles;
+    let saved = saved
+        .iter()
+        .find(|p| normalize_profile_name_key(&p.name) == key)
+        .is_some_and(|p| state.encrypt.uses_profile(p));
+    let builtin = || {
+        BuiltinEncryptPreset::ALL
+            .iter()
+            .any(|p| p.localized_label(s) == name && state.encrypt.uses_profile(&p.to_profile(s)))
+    };
+    (saved || builtin()).then_some(name)
+}
+
+fn profile_menu(ui: &mut egui::Ui, state: &mut AppState, s: &'static Strings) {
+    let current = current_profile(state, s).map(str::to_owned);
+    let text = current.as_deref().unwrap_or(s.lbl_profile);
+    let response = theme::menu_button(ui, text, s.lbl_profile);
+    #[cfg(test)]
+    theme::record_form_metric("profile_menu", true, response.rect);
+    let mut apply = None;
+    let mut delete = None;
+    let mut save = false;
+    egui::Popup::menu(&response)
+        .close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside)
+        // A menu would draw the field and the button without a frame.
+        .style(egui::style::StyleModifier::default())
+        .align(egui::RectAlign::BOTTOM_END)
+        .gap(6.0)
+        .width(280.0)
+        .show(|ui| {
+            for preset in BuiltinEncryptPreset::ALL {
+                let label = preset.localized_label(s);
+                let chosen = current.as_deref() == Some(label);
+                if theme::menu_item(ui, chosen, label, None).0 {
+                    apply = Some(preset.to_profile(s));
+                    ui.close();
+                }
+            }
+            if !state.config.encrypt_profiles.is_empty() {
+                ui.separator();
+            }
+            // About five lines. The field below stays inside the smallest window.
+            egui::ScrollArea::vertical()
+                .max_height(190.0)
+                .show(ui, |ui| {
+                    for profile in &state.config.encrypt_profiles {
+                        let chosen = current.as_deref().is_some_and(|name| {
+                            let name = normalize_profile_name_key(name);
+                            name == normalize_profile_name_key(&profile.name)
+                        });
+                        let remove = Some(s.btn_delete_profile);
+                        let (picked, removed) = theme::menu_item(ui, chosen, &profile.name, remove);
+                        if removed {
+                            delete = Some(profile.name.clone());
+                        } else if picked {
+                            apply = Some(profile.clone());
+                            ui.close();
                         }
                     }
                 });
-            if let Some(prof) = apply_profile {
-                state.apply_encrypt_profile(&prof);
-            }
-
-            let name_w = ui.available_width().clamp(80.0, 160.0);
-            let name_resp = ui.add(
-                theme::styled_singleline_edit(&mut state.encrypt.profile_name_input, name_w, row_h)
-                    .hint_text(s.profile_name_hint),
-            );
-            #[cfg(test)]
-            theme::record_form_metric("inline_inputs", false, name_resp.rect);
-            let _ = name_resp;
-
-            if ui
-                .add(egui::Button::new(s.btn_save_profile).min_size(egui::vec2(0.0, row_h)))
-                .clicked()
-            {
-                let name = state.encrypt.profile_name_input.clone();
-                let _ = state.save_current_encrypt_profile(&name);
-            }
-            let selected_is_user =
-                state
-                    .encrypt
-                    .selected_profile_name
-                    .as_deref()
-                    .is_some_and(|sel| {
-                        let sel_key = normalize_profile_name_key(sel);
-                        state
-                            .config
-                            .encrypt_profiles
-                            .iter()
-                            .any(|p| normalize_profile_name_key(&p.name) == sel_key)
-                    });
-            if selected_is_user
-                && ui
-                    .add(egui::Button::new(s.btn_delete_profile).min_size(egui::vec2(0.0, row_h)))
-                    .clicked()
-            {
-                if let Some(name) = state.encrypt.selected_profile_name.clone() {
-                    state.delete_encrypt_profile(&name);
-                }
-            }
-            theme::help(ui, s.profile_note);
+            ui.separator();
+            let row_h = theme::form_control_height(ui);
+            let row = egui::vec2(ui.available_width(), row_h);
+            let layout = egui::Layout::right_to_left(egui::Align::Center);
+            ui.allocate_ui_with_layout(row, layout, |ui| {
+                let button = egui::Button::new(s.btn_save_profile);
+                let button = ui.add(button.min_size(egui::vec2(0.0, row_h)));
+                #[cfg(test)]
+                theme::record_form_metric("save_profile", true, button.rect);
+                save = button.on_hover_text(s.profile_note).clicked();
+                let name = &mut state.encrypt.profile_name_input;
+                let width = ui.available_width();
+                let edit = theme::styled_singleline_edit(name, width, row_h);
+                ui.add(edit.hint_text(s.profile_name_hint));
+            });
         });
-    });
-}
-
-fn render_preflight_summary(ui: &mut egui::Ui, state: &AppState, s: &'static Strings) {
-    if state.encrypt.sources.is_empty()
-        && !(state.encrypt.enable_hidden && !state.encrypt.hidden_sources.is_empty())
-    {
-        return;
+    if let Some(profile) = apply {
+        state.apply_encrypt_profile(&profile);
     }
-    theme::section_title(ui, s.preflight_heading);
-    if state.encrypt.preflight_scanning {
-        ui.weak(s.preflight_scanning);
-        return;
+    if let Some(name) = delete {
+        state.delete_encrypt_profile(&name);
     }
-    let est = state.encrypt.preflight_estimate();
-    let lang = state.config.language;
-    let outer_summary = format_scan_summary(
-        est.outer.file_count,
-        est.outer.raw_bytes,
-        lang,
-        "Dış kaynak",
-        "Outer sources",
-    );
-    if state.encrypt.enable_hidden {
-        let hidden_summary = format_scan_summary(
-            est.hidden.file_count,
-            est.hidden.raw_bytes,
-            lang,
-            "Gizli kaynak",
-            "Hidden sources",
-        );
-        ui.label(format!("{outer_summary}  •  {hidden_summary}"));
-    } else {
-        ui.label(outer_summary);
-    }
-
-    let mut count = est.outer.excluded_files;
-    let mut bytes = est.outer.excluded_bytes;
-    if state.encrypt.enable_hidden {
-        count += est.hidden.excluded_files;
-        bytes = bytes.saturating_add(est.hidden.excluded_bytes);
-    }
-    if count > 0 {
-        ui.label(format!(
-            "{} {count} (~{})",
-            s.preflight_excluded,
-            format_bytes(bytes)
-        ));
-    }
-    if est.outer.truncated
-        || est.hidden.truncated
-        || est.outer.skipped_symlinks > 0
-        || est.hidden.skipped_symlinks > 0
-        || est.outer.unreadable_entries > 0
-        || est.hidden.unreadable_entries > 0
-    {
-        let skipped = est.outer.skipped_symlinks + est.hidden.skipped_symlinks;
-        let unreadable = est.outer.unreadable_entries + est.hidden.unreadable_entries;
-        let truncated = est.outer.truncated || est.hidden.truncated;
-        let note = match lang {
-            AppLanguage::Tr => format!(
-                "Tarama notu: atlanan sembolik bağ={skipped}, okunamayan={unreadable}{}",
-                if truncated { ", sınırda kesildi" } else { "" }
-            ),
-            AppLanguage::En => format!(
-                "Scan note: skipped symlinks={skipped}, unreadable={unreadable}{}",
-                if truncated {
-                    ", truncated at limit"
-                } else {
-                    ""
-                }
-            ),
-        };
-        ui.weak(note);
-    }
-
-    let output_line = if state.encrypt.reed_solomon {
-        format!(
-            "{} ~{}  ({} +{})",
-            s.preflight_est_output,
-            format_bytes(est.estimated_disk_bytes),
-            s.preflight_rs_overhead,
-            format_bytes(est.rs_overhead_bytes)
-        )
-    } else {
-        format!(
-            "{} ~{}",
-            s.preflight_est_output,
-            format_bytes(est.estimated_disk_bytes)
-        )
-    };
-    ui.label(output_line);
-
-    match est.split {
-        SplitEstimateStatus::Off => {}
-        SplitEstimateStatus::Invalid(err) => {
-            ui.colored_label(
-                theme::semantic_err(ui.visuals()),
-                split_size_error_msg(err, s),
-            );
-        }
-        SplitEstimateStatus::TooManyParts {
-            part_bytes,
-            estimated_parts,
-        } => {
-            let warn = match lang {
-                AppLanguage::Tr => format!(
-                    "{} (~{estimated_parts} parça, {} boyutunda — sınır: {MAX_SPLIT_PARTS})",
-                    s.err_split_too_many_parts,
-                    format_bytes(part_bytes)
-                ),
-                AppLanguage::En => format!(
-                    "{} (~{estimated_parts} parts at {} each — max: {MAX_SPLIT_PARTS})",
-                    s.err_split_too_many_parts,
-                    format_bytes(part_bytes)
-                ),
-            };
-            ui.colored_label(theme::semantic_err(ui.visuals()), warn);
-        }
-        SplitEstimateStatus::Parts {
-            part_bytes,
-            estimated_parts,
-        } => {
-            let split_line = match lang {
-                AppLanguage::Tr => format!(
-                    "{} ~{estimated_parts} parça (parça başına en fazla {})",
-                    s.preflight_split_parts,
-                    format_bytes(part_bytes)
-                ),
-                AppLanguage::En => format!(
-                    "{} ~{estimated_parts} part(s) (max {} each)",
-                    s.preflight_split_parts,
-                    format_bytes(part_bytes)
-                ),
-            };
-            ui.label(split_line);
+    if save {
+        let name = state.encrypt.profile_name_input.clone();
+        if state.save_current_encrypt_profile(&name).is_ok() {
+            egui::Popup::close_all(ui.ctx());
         }
     }
-
-    match est.fit {
-        ContainerFitStatus::NoContainer => {}
-        ContainerFitStatus::InvalidContainer(err) => {
-            ui.colored_label(
-                theme::semantic_err(ui.visuals()),
-                container_size_error_msg(err, s),
-            );
-        }
-        ContainerFitStatus::Fits {
-            used_bytes,
-            container_bytes,
-            free_bytes,
-        } => {
-            let frac = (used_bytes as f32 / container_bytes.max(1) as f32).clamp(0.0, 1.0);
-            let fill = theme::semantic_ok(ui.visuals());
-            theme::slim_progress_bar(ui, frac, 150.0, fill);
-            let msg = match lang {
-                AppLanguage::Tr => {
-                    format!("{} (~{} boş)", s.preflight_fit_ok, format_bytes(free_bytes))
-                }
-                AppLanguage::En => format!(
-                    "{} (~{} free)",
-                    s.preflight_fit_ok,
-                    format_bytes(free_bytes)
-                ),
-            };
-            ui.colored_label(fill, msg);
-        }
-        ContainerFitStatus::CompressionDependent {
-            required_uncompressed,
-            container_bytes,
-            suggested_mib,
-        } => {
-            let amber = theme::semantic_warn(ui.visuals());
-            theme::slim_progress_bar(ui, 1.0, 150.0, amber);
-            let msg = match lang {
-                AppLanguage::Tr => format!(
-                    "{}: ~{} > {} — güvenli öneri: >= {suggested_mib} MiB",
-                    s.preflight_fit_comp,
-                    format_bytes(required_uncompressed),
-                    format_bytes(container_bytes)
-                ),
-                AppLanguage::En => format!(
-                    "{}: ~{} > {} — safe minimum: >= {suggested_mib} MiB",
-                    s.preflight_fit_comp,
-                    format_bytes(required_uncompressed),
-                    format_bytes(container_bytes)
-                ),
-            };
-            ui.colored_label(amber, msg);
-        }
-        ContainerFitStatus::ExceedsContainer {
-            required_bytes,
-            container_bytes,
-            suggested_mib,
-        } => {
-            let red = theme::semantic_err(ui.visuals());
-            theme::slim_progress_bar(ui, 1.0, 150.0, red);
-            let msg = match lang {
-                AppLanguage::Tr => format!(
-                    "{}: ~{} > {} — en az {suggested_mib} MiB seçin",
-                    s.preflight_fit_exceeds,
-                    format_bytes(required_bytes),
-                    format_bytes(container_bytes)
-                ),
-                AppLanguage::En => format!(
-                    "{}: ~{} > {} — choose at least {suggested_mib} MiB",
-                    s.preflight_fit_exceeds,
-                    format_bytes(required_bytes),
-                    format_bytes(container_bytes)
-                ),
-            };
-            ui.colored_label(red, msg);
-        }
-    }
-    ui.add_space(8.0);
-    ui.separator();
-    ui.add_space(8.0);
 }
 
 fn pick_files(state: &mut AppState) {
@@ -662,454 +492,503 @@ fn pick_folder(state: &mut AppState) {
     }
 }
 
-fn render_sources_and_credentials(
-    ui: &mut egui::Ui,
-    state: &mut AppState,
-    s: &'static Strings,
-) -> bool {
-    let mut weak = false;
-    theme::section_card(ui, |ui| {
-        ui.horizontal(|ui| {
-            let _title = theme::section_title(ui, s.enc_sources);
-            #[cfg(test)]
-            theme::record_form_metric("files_header", false, _title.rect);
-            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                if ui.button(s.btn_clear_list).clicked() {
-                    state.encrypt.sources.clear();
-                }
-                if ui.button(s.btn_add_folder).clicked() {
-                    pick_folder(state);
-                }
-                let add = ui.button(s.btn_add_files);
-                #[cfg(test)]
-                theme::record_form_metric("files_header", true, add.rect);
-                if add.clicked() {
-                    pick_files(state);
-                }
-            });
-        });
-        ui.add_space(6.0);
-        super::file_list(
-            ui,
-            "enc_sources",
-            120.0,
-            &mut state.encrypt.sources,
-            s.btn_remove,
-        );
-        let header = egui::CollapsingHeader::new(s.enc_exclude)
-            .id_salt("enc_exclude_filter")
-            .default_open(false);
-        #[cfg(test)]
-        let header = header.open(state.encrypt.exclude_force_open_for_test.then_some(true));
-        header.show(ui, |ui| {
-            theme::check(
-                ui,
-                &mut state.encrypt.respect_rpmignore,
-                s.enc_respect_ignore,
-            );
-            theme::check(
-                ui,
-                &mut state.encrypt.use_dev_exclude_preset,
-                s.enc_dev_junk,
-            )
-            .on_hover_text(rpm_storage::DEV_OS_EXCLUDE_PRESET.join(", "));
-            ui.add(
-                egui::TextEdit::multiline(&mut state.encrypt.exclude_patterns_text)
-                    .desired_rows(2)
-                    .desired_width(f32::INFINITY)
-                    .hint_text(s.enc_glob_hint),
-            );
-        });
-    });
-
-    ui.add_space(12.0);
-    theme::section_card(ui, |ui| {
-        let form = theme::FormLayout::with_action_button(
-            ui,
-            ui.available_width(),
-            &[
-                s.lbl_password,
-                s.lbl_strength,
-                s.lbl_confirm,
-                s.lbl_output_dir,
-            ],
-            105.0,
-            theme::FORM_MAX_FIELD_WIDTH,
-        );
-
-        form.row(ui, s.lbl_password, |ui| {
-            let pw_resp = theme::form_secret_edit(
-                ui,
-                "encrypt_creds",
-                &mut state.encrypt.password,
-                form.field_w,
-                form.row_h,
-                !state.encrypt.show_password,
-            );
-            if pw_resp.changed() {
-                state.encrypt.allow_weak_password = false;
-            }
-            theme::reveal_button(
-                ui,
-                "encrypt_creds",
-                &mut state.encrypt.show_password,
-                s,
-                form.row_h,
-            );
-        });
-
-        let pw_score = state
-            .encrypt
-            .pw_strength_cache
-            .score(&state.encrypt.password);
-        let (label, frac) = strength_from_score(pw_score, state.config.language);
-        weak = pw_score.is_some_and(|v| v < zxcvbn::Score::Two);
-        form.row_with_height(ui, s.lbl_strength, 18.0, |ui| {
-            theme::strength_meter(ui, frac, label);
-        });
-
-        form.row(ui, s.lbl_confirm, |ui| {
-            theme::form_secret_edit(
-                ui,
-                "encrypt_creds",
-                &mut state.encrypt.confirm_password,
-                form.field_w,
-                form.row_h,
-                !state.encrypt.show_password,
-            );
-        });
-
-        ui.add_space(6.0);
-        theme::keyfile_row(
-            ui,
-            s.lbl_keyfile_opt,
-            false,
-            s.btn_select_keyfile,
-            s.btn_clear,
-            &mut state.encrypt.keyfile,
-        );
-
-        ui.add_space(6.0);
-        ui.separator();
-        ui.add_space(6.0);
-
-        theme::check(
-            ui,
-            &mut state.encrypt.save_next_to_source,
-            s.chk_save_next_to_source,
-        );
-        if !state.encrypt.save_next_to_source {
-            ui.add_space(4.0);
-            form.row(ui, s.lbl_output_dir, |ui| {
-                theme::form_text_edit(
-                    ui,
-                    "encrypt_creds",
-                    &mut state.encrypt.output_dir,
-                    form.field_w,
-                    form.row_h,
-                    false,
-                );
-                if theme::form_action_button(
-                    ui,
-                    "encrypt_creds",
-                    Icon::Folder,
-                    s.btn_browse,
-                    form.row_h,
-                )
-                .clicked()
-                {
-                    if let Some(dir) = rfd::FileDialog::new().pick_folder() {
-                        state.encrypt.output_dir = dir.display().to_string();
-                    }
-                }
-            });
-        }
-    });
-    weak
+enum AddSources {
+    Files,
+    Folder,
 }
 
-fn render_protection_and_actions(
+/// Title with the buttons that fill the list, and the list below it.
+fn sources(
     ui: &mut egui::Ui,
-    state: &mut AppState,
     s: &'static Strings,
-    outer_weak: bool,
-) {
-    let mut hidden_weak = None;
-    theme::section_card(ui, |ui| {
-        ui.horizontal_wrapped(|ui| {
-            theme::check(ui, &mut state.encrypt.compress, s.chk_compress);
-            theme::check(ui, &mut state.encrypt.secure_wipe, s.chk_secure_wipe);
-        });
-        if state.encrypt.secure_wipe {
-            ui.colored_label(
-                theme::semantic_warn(ui.visuals()),
-                egui::RichText::new(s.wipe_warning_note).small(),
-            );
+    (id, title, help): (&'static str, &str, Option<&str>),
+    paths: &mut Vec<PathBuf>,
+) -> Option<AddSources> {
+    let mut add = None;
+    ui.horizontal(|ui| {
+        let title = theme::semibold(ui.ctx(), title, 14.0);
+        let _title = ui.label(title);
+        #[cfg(test)]
+        theme::record_form_metric("files_header", false, _title.rect);
+        if let Some(help) = help {
+            theme::help(ui, help);
         }
-
+        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+            if paths.len() > 1 && ui.button(s.btn_clear_list).clicked() {
+                paths.clear();
+            }
+            if ui.button(s.btn_add_folder).clicked() {
+                add = Some(AddSources::Folder);
+            }
+            let files = ui.button(s.btn_add_files);
+            #[cfg(test)]
+            theme::record_form_metric("files_header", true, files.rect);
+            if files.clicked() {
+                add = Some(AddSources::Files);
+            }
+        });
+    });
+    if !paths.is_empty() {
         ui.add_space(4.0);
-        let mut stealth = state.encrypt.stealth;
-        theme::with_help(ui, s.stealth_help, |ui| {
-            let check = theme::Check::new(&mut stealth, s.stealth_mode);
-            let resp = ui
-                .add_enabled(!state.encrypt.reed_solomon, check)
-                .on_disabled_hover_text(s.stealth_disabled_tip);
-            if resp.changed() {
-                state.encrypt.set_stealth(stealth);
+        // Half of the next row shows that there are more.
+        super::file_list(ui, id, 151.0, paths, s.btn_remove);
+    }
+    add
+}
+
+fn weak_password_row(ui: &mut egui::Ui, allow: &mut bool, s: &'static Strings) {
+    ui.horizontal_wrapped(|ui| {
+        ui.colored_label(theme::semantic_warn(ui.visuals()), s.warn_weak_pw);
+        ui.add_space(8.0);
+        let _check = theme::check(ui, allow, s.chk_allow_weak_pw);
+        #[cfg(test)]
+        theme::record_form_metric("accept_weak", true, _check.rect);
+    });
+}
+
+fn is_weak(score: Option<zxcvbn::Score>) -> bool {
+    score.is_some_and(|score| score < zxcvbn::Score::Two)
+}
+
+fn custom_size(ui: &mut egui::Ui, mib: &mut String) {
+    let row = egui::vec2(ui.available_width(), theme::form_control_height(ui));
+    let layout = egui::Layout::right_to_left(egui::Align::Center);
+    ui.allocate_ui_with_layout(row, layout, |ui| {
+        ui.weak("MiB");
+        let _field = ui.add(theme::styled_singleline_edit(mib, 72.0, row.y));
+        #[cfg(test)]
+        theme::record_form_metric("inline_inputs", false, _field.rect);
+    });
+}
+
+fn size_text(label: &str, custom: bool, mib: &str) -> String {
+    if custom {
+        format!("{} MiB", mib.trim())
+    } else {
+        label.to_owned()
+    }
+}
+
+/// What is set in the options, the most important first.
+fn options_summary(e: &EncryptFields, s: &'static Strings) -> String {
+    let mut parts = Vec::new();
+    if let Some(path) = &e.keyfile {
+        let name = path.file_name().unwrap_or(path.as_os_str());
+        parts.push(format!("{}: {}", s.opt_keyfile, name.to_string_lossy()));
+    }
+    for (on, name) in [
+        (e.enable_hidden, s.hidden_section_title),
+        (e.stealth, s.opt_stealth),
+        (e.reed_solomon, s.rs_mode),
+    ] {
+        if on {
+            parts.push(name.to_owned());
+        }
+    }
+    if e.container_preset != ContainerSizePreset::Auto {
+        let custom = e.container_preset == ContainerSizePreset::Custom;
+        let label = e.container_preset.localized_label(s);
+        let size = size_text(label, custom, &e.container_custom_mb);
+        parts.push(format!("{}: {size}", s.lbl_container_size));
+    }
+    if e.split_preset != SplitSizePreset::None {
+        let custom = e.split_preset == SplitSizePreset::Custom;
+        let label = e.split_preset.localized_label(s);
+        let size = size_text(label, custom, &e.split_custom_mb);
+        parts.push(format!("{}: {size}", s.lbl_split_volume));
+    }
+    if !e.save_next_to_source {
+        parts.push(format!("{}: {}", s.opt_save_to, e.output_dir.trim()));
+    }
+    if e.use_dev_exclude_preset || !e.exclude_filter_config().exclude_patterns.is_empty() {
+        parts.push(s.opt_exclude.to_owned());
+    }
+    if e.compress {
+        parts.push(s.chk_compress.to_owned());
+    }
+    parts.join("  ·  ")
+}
+
+fn options(ui: &mut egui::Ui, e: &mut EncryptFields, s: &'static Strings) {
+    theme::columns(
+        ui,
+        e,
+        |ui, e| {
+            // While the vault goes next to its first file, the field is empty.
+            let mut dir = if e.save_next_to_source {
+                String::new()
+            } else {
+                e.output_dir.clone()
+            };
+            if theme::folder_field(ui, s.opt_save_to, s.hint_first_file, &mut dir, s) {
+                e.set_output_dir(dir);
             }
-        });
-
-        let mut rs = state.encrypt.reed_solomon;
-        theme::with_help(ui, s.rs_help, |ui| {
-            let check = theme::Check::new(&mut rs, s.rs_mode);
-            let resp = ui
-                .add_enabled(!state.encrypt.stealth, check)
-                .on_disabled_hover_text(s.rs_disabled_tip);
-            if resp.changed() {
-                state.encrypt.set_reed_solomon(rs);
+        },
+        |ui, e| theme::keyfile_field(ui, s.opt_keyfile, Some(s.keyfile_help), &mut e.keyfile, s),
+    );
+    ui.add_space(4.0);
+    theme::columns(
+        ui,
+        e,
+        |ui, e| {
+            ui.spacing_mut().item_spacing.y = 2.0;
+            theme::switch_row(ui, &mut e.compress, s.chk_compress, None);
+            let mut stealth = e.stealth;
+            let row = ui.add_enabled_ui(!e.reed_solomon, |ui| {
+                theme::switch_row(ui, &mut stealth, s.opt_stealth, Some(s.stealth_help))
+            });
+            let row = row.inner.on_disabled_hover_text(s.stealth_disabled_tip);
+            if row.changed() {
+                e.set_stealth(stealth);
             }
-        });
+            let mut rs = e.reed_solomon;
+            let row = ui.add_enabled_ui(!e.stealth, |ui| {
+                theme::switch_row(ui, &mut rs, s.rs_mode, Some(s.rs_help))
+            });
+            let row = row.inner.on_disabled_hover_text(s.rs_disabled_tip);
+            if row.changed() {
+                e.set_reed_solomon(rs);
+            }
 
-        ui.add_space(6.0);
-        ui.separator();
-        ui.add_space(6.0);
-
-        let opt_form = theme::FormLayout::for_controls(
-            ui,
-            ui.available_width(),
-            &[s.lbl_container_size, s.lbl_split_volume],
-            140.0,
-            170.0,
-        );
-        opt_form.row(ui, s.lbl_container_size, |ui| {
-            let wrap = ui.horizontal_wrapped(|ui| {
-                let combo = egui::ComboBox::from_id_salt("enc_container_preset")
-                    .selected_text(state.encrypt.container_preset.localized_label(s))
+            let help = s.hint_container_padding;
+            theme::option_row(ui, s.lbl_container_size, help, |ui| {
+                let _combo = egui::ComboBox::from_id_salt("enc_container_preset")
+                    .icon(theme::combo_arrow)
+                    .selected_text(e.container_preset.localized_label(s))
                     .show_ui(ui, |ui| {
                         for preset in ContainerSizePreset::ALL {
-                            if state.encrypt.enable_hidden && preset == ContainerSizePreset::Auto {
+                            if e.enable_hidden && preset == ContainerSizePreset::Auto {
                                 continue;
                             }
-                            ui.selectable_value(
-                                &mut state.encrypt.container_preset,
-                                preset,
-                                preset.localized_label(s),
-                            );
+                            let label = preset.localized_label(s);
+                            ui.selectable_value(&mut e.container_preset, preset, label);
                         }
                     });
                 #[cfg(test)]
-                theme::record_form_metric("encrypt_opt_controls", false, combo.response.rect);
-                let _ = combo;
-                if state.encrypt.container_preset == ContainerSizePreset::Custom {
-                    let resp = ui.add(theme::styled_singleline_edit(
-                        &mut state.encrypt.container_custom_mb,
-                        72.0,
-                        opt_form.row_h,
-                    ));
-                    #[cfg(test)]
-                    theme::record_form_metric("inline_inputs", false, resp.rect);
-                    let _ = resp;
-                    ui.label("MiB");
-                }
+                theme::record_form_metric("encrypt_opt_controls", false, _combo.response.rect);
             });
-            let _ = wrap;
-        });
-        opt_form.row(ui, s.lbl_split_volume, |ui| {
-            let wrap = ui.horizontal_wrapped(|ui| {
-                let combo = egui::ComboBox::from_id_salt("enc_split_preset")
-                    .selected_text(state.encrypt.split_preset.localized_label(s))
+            if e.container_preset == ContainerSizePreset::Custom {
+                custom_size(ui, &mut e.container_custom_mb);
+            }
+            theme::option_row(ui, s.lbl_split_volume, s.hint_split_volume, |ui| {
+                let _combo = egui::ComboBox::from_id_salt("enc_split_preset")
+                    .icon(theme::combo_arrow)
+                    .selected_text(e.split_preset.localized_label(s))
                     .show_ui(ui, |ui| {
                         for preset in SplitSizePreset::ALL {
-                            ui.selectable_value(
-                                &mut state.encrypt.split_preset,
-                                preset,
-                                preset.localized_label(s),
-                            );
+                            let label = preset.localized_label(s);
+                            ui.selectable_value(&mut e.split_preset, preset, label);
                         }
                     });
                 #[cfg(test)]
-                theme::record_form_metric("encrypt_opt_controls", false, combo.response.rect);
-                let _ = combo;
-                if state.encrypt.split_preset == SplitSizePreset::Custom {
-                    let resp = ui.add(theme::styled_singleline_edit(
-                        &mut state.encrypt.split_custom_mb,
-                        72.0,
-                        opt_form.row_h,
-                    ));
-                    #[cfg(test)]
-                    theme::record_form_metric("inline_inputs", false, resp.rect);
-                    let _ = resp;
-                    ui.label("MiB");
-                }
+                theme::record_form_metric("encrypt_opt_controls", false, _combo.response.rect);
             });
-            let _ = wrap;
-        });
-
-        if state.encrypt.container_preset != ContainerSizePreset::Auto {
-            ui.add_space(2.0);
-            ui.weak(s.hint_container_padding);
-        }
-        if state.encrypt.split_preset != SplitSizePreset::None {
-            ui.add_space(2.0);
-            ui.weak(s.hint_split_volume);
-        }
-    });
-
-    ui.add_space(12.0);
-    theme::section_card(ui, |ui| {
-        egui::CollapsingHeader::new(s.hidden_section_title)
-            .id_salt("enc_hidden_vault")
-            .default_open(state.encrypt.enable_hidden)
-            .show(ui, |ui| {
-                let mut enable_hidden = state.encrypt.enable_hidden;
-                if theme::check(ui, &mut enable_hidden, s.chk_enable_hidden).changed() {
-                    state.encrypt.set_hidden_enabled(enable_hidden);
-                }
-                ui.weak(s.hidden_section_hint);
-
-                if state.encrypt.enable_hidden {
-                    ui.add_space(6.0);
-                    ui.label(s.hidden_sources_hint);
-                    ui.horizontal_wrapped(|ui| {
-                        if ui.button(s.btn_add_files).clicked() {
-                            if let Some(files) = rfd::FileDialog::new().pick_files() {
-                                state.encrypt.add_hidden_sources(files);
-                            }
-                        }
-                        if ui.button(s.btn_add_folder).clicked() {
-                            if let Some(folder) = rfd::FileDialog::new().pick_folder() {
-                                state.encrypt.add_hidden_sources(vec![folder]);
-                            }
-                        }
-                        if !state.encrypt.hidden_sources.is_empty()
-                            && ui.button(s.btn_clear_list).clicked()
-                        {
-                            state.encrypt.hidden_sources.clear();
-                        }
-                    });
-                    ui.add_space(4.0);
-                    if state.encrypt.hidden_sources.is_empty() {
-                        ui.weak(s.hidden_no_sources);
-                    } else {
-                        super::file_list(
-                            ui,
-                            "enc_hidden_sources",
-                            100.0,
-                            &mut state.encrypt.hidden_sources,
-                            s.btn_remove,
-                        );
-                    }
-
-                    ui.add_space(6.0);
-                    let h_form = theme::FormLayout::with_action_button(
-                        ui,
-                        ui.available_width(),
-                        &[s.lbl_hidden_password, s.lbl_strength, s.lbl_hidden_confirm],
-                        105.0,
-                        theme::FORM_MAX_FIELD_WIDTH,
-                    );
-                    h_form.row(ui, s.lbl_hidden_password, |ui| {
-                        let hpw_resp = theme::form_secret_edit(
-                            ui,
-                            "encrypt_hidden_creds",
-                            &mut state.encrypt.hidden_password,
-                            h_form.field_w,
-                            h_form.row_h,
-                            !state.encrypt.show_hidden_password,
-                        );
-                        if hpw_resp.changed() {
-                            state.encrypt.allow_weak_password = false;
-                        }
-                        theme::reveal_button(
-                            ui,
-                            "encrypt_hidden_creds",
-                            &mut state.encrypt.show_hidden_password,
-                            s,
-                            h_form.row_h,
-                        );
-                    });
-
-                    let h_score = state
-                        .encrypt
-                        .hidden_pw_strength_cache
-                        .score(&state.encrypt.hidden_password);
-                    let (h_label, h_frac) = strength_from_score(h_score, state.config.language);
-                    hidden_weak = Some(h_score.is_some_and(|v| v < zxcvbn::Score::Two));
-                    h_form.row_with_height(ui, s.lbl_strength, 18.0, |ui| {
-                        theme::strength_meter(ui, h_frac, h_label);
-                    });
-
-                    h_form.row(ui, s.lbl_hidden_confirm, |ui| {
-                        theme::form_secret_edit(
-                            ui,
-                            "encrypt_hidden_creds",
-                            &mut state.encrypt.hidden_confirm_password,
-                            h_form.field_w,
-                            h_form.row_h,
-                            !state.encrypt.show_hidden_password,
-                        );
-                    });
-
-                    ui.add_space(4.0);
-                    theme::keyfile_row(
-                        ui,
-                        s.lbl_hidden_keyfile_opt,
-                        false,
-                        s.btn_select_keyfile,
-                        s.btn_clear,
-                        &mut state.encrypt.hidden_keyfile,
-                    );
-
-                    ui.add_space(4.0);
-                    theme::check(
-                        ui,
-                        &mut state.encrypt.hidden_compress,
-                        s.chk_hidden_compress,
-                    );
-                    ui.weak(s.hidden_recovery_note);
-                    ui.weak(s.hidden_limits_note);
-                }
-            });
-    });
-
-    ui.add_space(12.0);
-    theme::section_card(ui, |ui| {
-        render_preflight_summary(ui, state, s);
-        let any_weak_pw = outer_weak
-            || (state.encrypt.enable_hidden
-                && hidden_weak.unwrap_or_else(|| {
-                    state
-                        .encrypt
-                        .hidden_pw_strength_cache
-                        .is_weak(&state.encrypt.hidden_password)
-                }));
-        if any_weak_pw {
-            ui.colored_label(theme::semantic_warn(ui.visuals()), s.warn_weak_pw);
-            theme::check(
-                ui,
-                &mut state.encrypt.allow_weak_password,
-                s.chk_allow_weak_pw,
-            );
-            ui.add_space(6.0);
-        }
-        ui.horizontal_wrapped(|ui| {
-            if ui
-                .add_enabled(
-                    !state.busy,
-                    theme::primary_button(s.btn_encrypt_now, ui.visuals()),
+            if e.split_preset == SplitSizePreset::Custom {
+                custom_size(ui, &mut e.split_custom_mb);
+            }
+        },
+        |ui, e| {
+            ui.spacing_mut().item_spacing.y = 2.0;
+            let mut hidden = e.enable_hidden;
+            let help = Some(s.hidden_section_hint);
+            if theme::switch_row(ui, &mut hidden, s.hidden_section_title, help).changed() {
+                e.set_hidden_enabled(hidden);
+            }
+            theme::switch_row(ui, &mut e.secure_wipe, s.chk_secure_wipe, None);
+            theme::switch_row(ui, &mut e.respect_rpmignore, s.enc_respect_ignore, None);
+            let junk = rpm_storage::DEV_OS_EXCLUDE_PRESET.join(", ");
+            let help = Some(junk.as_str());
+            theme::switch_row(ui, &mut e.use_dev_exclude_preset, s.enc_dev_junk, help);
+            theme::named_field(ui, s.opt_exclude, None, |ui, label| {
+                ui.add(
+                    egui::TextEdit::multiline(&mut e.exclude_patterns_text)
+                        .desired_rows(2)
+                        .desired_width(f32::INFINITY)
+                        .hint_text(s.enc_glob_hint),
                 )
-                .clicked()
-            {
-                open_recovery_prompt(state, s, false);
+                .labelled_by(label);
+            });
+        },
+    );
+}
+
+fn hidden_vault(ui: &mut egui::Ui, state: &mut AppState, s: &'static Strings, outer_weak: bool) {
+    let lang = state.config.language;
+    let e = &mut state.encrypt;
+    let head = (
+        "enc_hidden_sources",
+        s.hidden_section_title,
+        Some(s.hidden_limits_note),
+    );
+    match sources(ui, s, head, &mut e.hidden_sources) {
+        Some(AddSources::Files) => {
+            if let Some(files) = rfd::FileDialog::new().pick_files() {
+                e.add_hidden_sources(files);
             }
-            if ui
-                .add(theme::secondary_button(s.btn_add_to_queue))
-                .clicked()
-            {
-                open_recovery_prompt(state, s, true);
+        }
+        Some(AddSources::Folder) => {
+            if let Some(folder) = rfd::FileDialog::new().pick_folder() {
+                e.add_hidden_sources(vec![folder]);
             }
+        }
+        None => {}
+    }
+    ui.add_space(4.0);
+    let password = super::NewPassword {
+        group: "encrypt_hidden_creds",
+        name: s.lbl_hidden_password,
+        password: &mut e.hidden_password,
+        confirm: &mut e.hidden_confirm_password,
+        shown: &mut e.show_hidden_password,
+        cache: &mut e.hidden_pw_strength_cache,
+    };
+    let (changed, score) = password.show(ui, s, lang);
+    if changed {
+        e.allow_weak_password = false;
+    }
+    if is_weak(score) && !outer_weak {
+        weak_password_row(ui, &mut e.allow_weak_password, s);
+    }
+    theme::columns(
+        ui,
+        e,
+        |ui, e| {
+            let help = Some(s.keyfile_help_hidden);
+            theme::keyfile_field(ui, s.opt_keyfile, help, &mut e.hidden_keyfile, s);
+        },
+        |ui, e| {
+            ui.add_space(21.0);
+            theme::switch_row(ui, &mut e.hidden_compress, s.chk_compress, None);
+        },
+    );
+    ui.add_space(4.0);
+    ui.colored_label(theme::semantic_warn(ui.visuals()), s.hidden_recovery_note);
+}
+
+/// The scanned files that go into the vault.
+fn scans<'a>(state: &AppState, est: &'a EncryptPreflightEstimate) -> Vec<&'a SourceSizeSummary> {
+    let hidden = state.encrypt.enable_hidden.then_some(&est.hidden);
+    std::iter::once(&est.outer).chain(hidden).collect()
+}
+
+/// Everything about the coming vault that the user has to know before the start.
+fn notes(
+    state: &AppState,
+    s: &'static Strings,
+    visuals: &egui::Visuals,
+) -> Vec<(egui::Color32, String)> {
+    let mut out = Vec::new();
+    let (warn, err) = (theme::semantic_warn(visuals), theme::semantic_err(visuals));
+    if state.encrypt.secure_wipe {
+        out.push((warn, s.wipe_warning_note.to_owned()));
+    }
+    if state.encrypt.preflight_scanning {
+        return out;
+    }
+    let lang = state.config.language;
+    let est = state.encrypt.preflight_estimate();
+    let scans = scans(state, &est);
+    let skipped: u64 = scans.iter().map(|x| x.skipped_symlinks).sum();
+    let unreadable: u64 = scans.iter().map(|x| x.unreadable_entries).sum();
+    let truncated = scans.iter().any(|x| x.truncated);
+    if skipped > 0 {
+        out.push((warn, format!("{} {skipped}", s.preflight_symlinks)));
+    }
+    if unreadable > 0 {
+        out.push((warn, format!("{} {unreadable}", s.preflight_unreadable)));
+    }
+    if truncated {
+        out.push((warn, s.preflight_truncated.to_owned()));
+    }
+    match est.split {
+        SplitEstimateStatus::Off | SplitEstimateStatus::Parts { .. } => {}
+        SplitEstimateStatus::Invalid(e) => out.push((err, split_size_error_msg(e, s).to_owned())),
+        SplitEstimateStatus::TooManyParts { .. } => {
+            out.push((err, s.err_split_too_many_parts.to_owned()));
+        }
+    }
+    match est.fit {
+        ContainerFitStatus::NoContainer | ContainerFitStatus::Fits { .. } => {}
+        ContainerFitStatus::InvalidContainer(e) => {
+            out.push((err, container_size_error_msg(e, s).to_owned()));
+        }
+        ContainerFitStatus::CompressionDependent {
+            required_uncompressed,
+            container_bytes,
+            suggested_mib,
+        } => {
+            let need = format_bytes(required_uncompressed);
+            let have = format_bytes(container_bytes);
+            let text = match lang {
+                AppLanguage::Tr => format!(
+                    "Sabit kasa boyutu ({have}) yetmeyebilir: sıkıştırmadan ~{need}. En az {suggested_mib} MiB seçin."
+                ),
+                AppLanguage::En => format!(
+                    "The fixed vault size ({have}) may be too small: ~{need} without compression. Choose at least {suggested_mib} MiB."
+                ),
+            };
+            out.push((warn, text));
+        }
+        ContainerFitStatus::ExceedsContainer {
+            required_bytes,
+            container_bytes,
+            suggested_mib,
+        } => {
+            let need = format_bytes(required_bytes);
+            let have = format_bytes(container_bytes);
+            let text = match lang {
+                AppLanguage::Tr => format!(
+                    "Sabit kasa boyutu ({have}) yetmiyor: ~{need} gerekli. En az {suggested_mib} MiB seçin."
+                ),
+                AppLanguage::En => format!(
+                    "The fixed vault size ({have}) is too small: ~{need} needed. Choose at least {suggested_mib} MiB."
+                ),
+            };
+            out.push((err, text));
+        }
+    }
+    out
+}
+
+fn has_no_files(e: &EncryptFields) -> bool {
+    e.sources.is_empty() && !(e.enable_hidden && !e.hidden_sources.is_empty())
+}
+
+/// One line about the coming vault: "2 files (4 B) → ~7.2 KiB".
+fn vault_summary(state: &AppState, s: &'static Strings) -> String {
+    if has_no_files(&state.encrypt) {
+        return String::new();
+    }
+    if state.encrypt.preflight_scanning {
+        return s.preflight_scanning.to_owned();
+    }
+    let lang = state.config.language;
+    let est = state.encrypt.preflight_estimate();
+    let scans = scans(state, &est);
+    let sum = |value: fn(&SourceSizeSummary) -> u64| -> u64 {
+        scans.iter().fold(0, |n, x| n.saturating_add(value(x)))
+    };
+    let files = count_files(sum(|x| x.file_count), lang);
+    let bytes = format_bytes(sum(|x| x.raw_bytes));
+    let vault = format_bytes(est.estimated_disk_bytes);
+    let mut line = format!("{files} ({bytes})  →  ~{vault}");
+    if let SplitEstimateStatus::Parts {
+        estimated_parts, ..
+    } = est.split
+    {
+        let parts = match lang {
+            AppLanguage::Tr => "parça",
+            AppLanguage::En if estimated_parts == 1 => "part",
+            AppLanguage::En => "parts",
+        };
+        line.push_str(&format!("  ·  ~{estimated_parts} {parts}"));
+    }
+    if let ContainerFitStatus::Fits { free_bytes, .. } = est.fit {
+        let free = format_bytes(free_bytes);
+        line.push_str(&match lang {
+            AppLanguage::Tr => format!("  ·  ~{free} boş"),
+            AppLanguage::En => format!("  ·  ~{free} free"),
         });
+    }
+    let excluded = sum(|x| x.excluded_files);
+    if excluded > 0 {
+        line.push_str(&match lang {
+            AppLanguage::Tr => format!("  ·  {excluded} dosya hariç"),
+            AppLanguage::En => format!("  ·  {excluded} excluded"),
+        });
+    }
+    line
+}
+
+fn action_card(ui: &mut egui::Ui, state: &mut AppState, s: &'static Strings) {
+    const BUTTONS: f32 = 300.0;
+    let notes = notes(state, s, ui.visuals());
+    for (color, text) in &notes {
+        ui.colored_label(*color, text);
+    }
+    if !notes.is_empty() {
+        ui.add_space(4.0);
+    }
+    let summary = vault_summary(state, s);
+    let narrow = ui.available_width() < BUTTONS + 240.0;
+    if narrow {
+        ui.label(&summary);
+    }
+    let mut start = None;
+    let row = egui::vec2(ui.available_width(), 40.0);
+    let layout = egui::Layout::right_to_left(egui::Align::Center);
+    ui.allocate_ui_with_layout(row, layout, |ui| {
+        let main = theme::primary_button(s.btn_encrypt_now, ui.visuals());
+        let main = ui.add_enabled(!state.busy, main);
+        #[cfg(test)]
+        theme::record_form_metric("encrypt_main", true, main.rect);
+        if main.clicked() {
+            start = Some(false);
+        }
+        let queue = theme::secondary_button(s.btn_add_to_queue);
+        if ui.add(queue).clicked() {
+            start = Some(true);
+        }
+        if !narrow {
+            ui.with_layout(egui::Layout::left_to_right(egui::Align::Center), |ui| {
+                ui.add(egui::Label::new(&summary).truncate());
+            });
+        }
     });
+    if let Some(queue) = start {
+        open_recovery_prompt(state, s, queue);
+    }
+}
+
+fn form(ui: &mut egui::Ui, state: &mut AppState, s: &'static Strings) {
+    const GAP: f32 = 12.0;
+    theme::page_header_with(ui, s.tab_encrypt, |ui| profile_menu(ui, state, s));
+
+    let head = ("enc_sources", s.enc_sources, None);
+    let add = theme::section_card(ui, |ui| sources(ui, s, head, &mut state.encrypt.sources));
+    match add {
+        Some(AddSources::Files) => pick_files(state),
+        Some(AddSources::Folder) => pick_folder(state),
+        None => {}
+    }
+
+    ui.add_space(GAP);
+    let lang = state.config.language;
+    let e = &mut state.encrypt;
+    let outer_weak = theme::section_card(ui, |ui| {
+        let password = super::NewPassword {
+            group: "encrypt_creds",
+            name: s.lbl_password,
+            password: &mut e.password,
+            confirm: &mut e.confirm_password,
+            shown: &mut e.show_password,
+            cache: &mut e.pw_strength_cache,
+        };
+        let (changed, score) = password.show(ui, s, lang);
+        if changed {
+            e.allow_weak_password = false;
+        }
+        if is_weak(score) {
+            weak_password_row(ui, &mut e.allow_weak_password, s);
+        }
+        is_weak(score)
+    });
+
+    ui.add_space(GAP);
+    let summary = options_summary(e, s);
+    let mut open = e.show_options;
+    theme::expander(ui, "enc_options", &mut open, s.opt_title, &summary, |ui| {
+        options(ui, e, s);
+    });
+    e.show_options = open;
+
+    if state.encrypt.enable_hidden {
+        ui.add_space(GAP);
+        theme::section_card(ui, |ui| hidden_vault(ui, state, s, outer_weak));
+    }
+
+    ui.add_space(GAP);
+    theme::section_card(ui, |ui| action_card(ui, state, s));
 }
 
 pub fn ui(
@@ -1121,10 +1000,7 @@ pub fn ui(
 ) {
     state.trigger_preflight_scan_if_needed(ctx, tx);
     let s = state.strings();
-    if state.encrypt.sources.is_empty()
-        && state.encrypt.hidden_sources.is_empty()
-        && state.encrypt.recovery_prompt.is_none()
-    {
+    if has_no_files(&state.encrypt) && state.encrypt.recovery_prompt.is_none() {
         let just_done = state
             .last_action
             .as_ref()
@@ -1143,46 +1019,7 @@ pub fn ui(
         }
         return;
     }
-    theme::page_header(ui, s.tab_encrypt);
-
-    render_profile_card(ui, state, s);
-    ui.add_space(12.0);
-
-    let avail_w = ui.available_width().floor();
-    let mut outer_weak = false;
-    if avail_w >= 840.0 {
-        let gap = 12.0_f32;
-        let left_w = ((avail_w - gap) * 0.51).floor();
-        let right_w = (avail_w - gap - left_w).floor().max(260.0);
-        let orig_spacing_x = ui.spacing().item_spacing.x;
-        ui.horizontal_top(|ui| {
-            ui.spacing_mut().item_spacing.x = gap;
-            ui.allocate_ui_with_layout(
-                egui::vec2(left_w, 0.0),
-                egui::Layout::top_down(egui::Align::Min),
-                |ui| {
-                    ui.spacing_mut().item_spacing.x = orig_spacing_x;
-                    ui.set_width(left_w);
-                    ui.set_max_width(left_w);
-                    outer_weak = render_sources_and_credentials(ui, state, s);
-                },
-            );
-            ui.allocate_ui_with_layout(
-                egui::vec2(right_w, 0.0),
-                egui::Layout::top_down(egui::Align::Min),
-                |ui| {
-                    ui.spacing_mut().item_spacing.x = orig_spacing_x;
-                    ui.set_width(right_w);
-                    ui.set_max_width(right_w);
-                    render_protection_and_actions(ui, state, s, outer_weak);
-                },
-            );
-        });
-    } else {
-        outer_weak = render_sources_and_credentials(ui, state, s);
-        ui.add_space(12.0);
-        render_protection_and_actions(ui, state, s, outer_weak);
-    }
+    form(ui, state, s);
 
     // Modal recovery phrase confirmation before launching worker thread
     let mut launch = false;
@@ -1200,7 +1037,11 @@ pub fn ui(
             None,
             enable_hidden_now,
             busy_now,
-            s.btn_continue_encrypt,
+            if prompt.queue_after_confirm {
+                s.btn_add_to_queue
+            } else {
+                s.btn_continue_encrypt
+            },
         );
         launch = actions.launch;
         close_modal = actions.cancel;
@@ -1315,7 +1156,7 @@ pub fn ui(
             Ok(pair) => pair,
             Err(err_msg) => {
                 state.encrypt.recovery_prompt = None;
-                state.set_status(err_msg, true);
+                show_input_error(state, s, err_msg);
                 return;
             }
         };
@@ -1482,7 +1323,354 @@ pub fn ui(
 
 #[cfg(test)]
 mod tests {
+    use eframe::egui::{Event, Key};
+
     use super::*;
+    use crate::app::preview_tests::{isolated_app, run_frame};
+    use crate::app::RpmApp;
+
+    const STRONG: &str = "Correct-Horse!42";
+
+    fn ready_app(dir: &Path) -> RpmApp {
+        let source = dir.join("note.txt");
+        std::fs::write(&source, b"note").unwrap();
+        let mut app = isolated_app();
+        app.state.encrypt.sources = vec![source];
+        app.state.encrypt.password = STRONG.into();
+        app.state.encrypt.confirm_password = STRONG.into();
+        app
+    }
+
+    fn click(ctx: &egui::Context, app: &mut RpmApp, pos: egui::Pos2) {
+        run_frame(ctx, app, vec![Event::PointerMoved(pos)]);
+        for pressed in [true, false] {
+            let event = Event::PointerButton {
+                pos,
+                button: egui::PointerButton::Primary,
+                pressed,
+                modifiers: egui::Modifiers::NONE,
+            };
+            run_frame(ctx, app, vec![event]);
+        }
+    }
+
+    fn rects(ctx: &egui::Context, app: &mut RpmApp, group: &str) -> Vec<egui::Rect> {
+        let (_, all) = theme::capture_form_metrics(|| run_frame(ctx, app, vec![]));
+        let wanted = all.iter().filter(|m| m.group == group);
+        wanted.map(|m| m.rect).collect()
+    }
+
+    #[test]
+    fn the_main_button_is_visible_without_scrolling() {
+        let dir = tempfile::tempdir().unwrap();
+        for (width, height, files, card) in [(1080.0, 760.0, 3, true), (860.0, 560.0, 1, false)] {
+            for (lang, wide) in [
+                (AppLanguage::Tr, false),
+                (AppLanguage::En, false),
+                (AppLanguage::Tr, true),
+                (AppLanguage::En, true),
+            ] {
+                let ctx = egui::Context::default();
+                crate::fonts::configure_test_fonts(&ctx, wide);
+                let mut app = ready_app(dir.path());
+                app.state.set_language(lang);
+                app.state.encrypt.sources = (0..files)
+                    .map(|i| dir.path().join(format!("{i}.txt")))
+                    .collect();
+                if card {
+                    app.state.set_status("an error that stays", true);
+                } else {
+                    app.state.status.clear();
+                }
+                let mut button = egui::Rect::NOTHING;
+                for _ in 0..40 {
+                    let raw = egui::RawInput {
+                        screen_rect: Some(egui::Rect::from_min_size(
+                            egui::Pos2::ZERO,
+                            egui::vec2(width, height),
+                        )),
+                        ..Default::default()
+                    };
+                    let (mut out, all) =
+                        theme::capture_form_metrics(|| ctx.run_ui(raw, |ui| app.render_ui(ui)));
+                    out.textures_delta.clear();
+                    button = all
+                        .iter()
+                        .rfind(|m| m.group == "encrypt_main")
+                        .unwrap()
+                        .rect;
+                }
+                let bottom = height - app.last_status_bar_height;
+                assert_eq!(app.last_status_bar_height > 0.0, card);
+                assert!(
+                    button.max.y <= bottom,
+                    "{lang:?} {wide}: {button:?} {bottom}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn an_error_inside_the_closed_options_opens_them() {
+        type Break = fn(&mut EncryptFields);
+        let dir = tempfile::tempdir().unwrap();
+        let inside: [(&str, Break); 7] = [
+            ("folder", |e| e.set_output_dir("no/such/folder".into())),
+            ("size", |e| {
+                e.container_preset = ContainerSizePreset::Custom;
+                e.container_custom_mb = "x".into();
+            }),
+            ("size limit", |e| {
+                e.container_preset = ContainerSizePreset::Custom;
+                e.container_custom_mb = "65537".into();
+            }),
+            ("part", |e| {
+                e.split_preset = SplitSizePreset::Custom;
+                e.split_custom_mb = "0".into();
+            }),
+            ("part limit", |e| {
+                e.split_preset = SplitSizePreset::Custom;
+                e.split_custom_mb = "65537".into();
+            }),
+            ("too many parts", |e| {
+                e.container_preset = ContainerSizePreset::Custom;
+                e.container_custom_mb = "20000".into();
+                e.split_preset = SplitSizePreset::Custom;
+                e.split_custom_mb = "1".into();
+            }),
+            ("wiped keyfile", |e| {
+                e.secure_wipe = true;
+                e.keyfile = Some(e.sources[0].clone());
+            }),
+        ];
+        let outside: [(&str, Break); 4] = [
+            ("no file", |e| e.sources.clear()),
+            ("no password", |e| e.password.clear()),
+            ("other password", |e| e.confirm_password.push('x')),
+            ("hidden vault without files", |e| e.set_hidden_enabled(true)),
+        ];
+        let cases = inside.map(|c| (c, true)).into_iter();
+        for ((name, change), opens) in cases.chain(outside.map(|c| (c, false))) {
+            let mut app = ready_app(dir.path());
+            let state = &mut app.state;
+            change(&mut state.encrypt);
+            let s = state.strings();
+            open_recovery_prompt(state, s, false);
+            assert!(state.is_error, "{name}");
+            assert!(state.encrypt.recovery_prompt.is_none(), "{name}");
+            assert_eq!(
+                state.encrypt.show_options, opens,
+                "{name}: {}",
+                state.status
+            );
+        }
+    }
+
+    #[test]
+    fn closed_options_tell_what_is_set_and_wiping_is_always_announced() {
+        let dir = tempfile::tempdir().unwrap();
+        for lang in [AppLanguage::Tr, AppLanguage::En] {
+            let mut app = ready_app(dir.path());
+            app.state.set_language(lang);
+            let s = app.state.strings();
+            let e = &mut app.state.encrypt;
+            e.compress = false;
+            assert_eq!(options_summary(e, s), "");
+
+            e.compress = true;
+            e.keyfile = Some(dir.path().join("my.key"));
+            e.set_stealth(true);
+            e.set_hidden_enabled(true);
+            e.split_preset = SplitSizePreset::Custom;
+            e.split_custom_mb = " 7 ".into();
+            e.set_output_dir("D:/backup".into());
+            e.exclude_patterns_text = "*.log".into();
+            let summary = options_summary(e, s);
+            for part in [
+                "my.key",
+                s.opt_stealth,
+                s.hidden_section_title,
+                "50 MiB",
+                "7 MiB",
+                "D:/backup",
+                s.opt_exclude,
+                s.chk_compress,
+            ] {
+                assert!(summary.contains(part), "{part} is missing in {summary}");
+            }
+            e.set_reed_solomon(true);
+            assert!(options_summary(e, s).contains(s.rs_mode));
+
+            let visuals = egui::Visuals::dark();
+            let warned = |state: &AppState| {
+                let notes = notes(state, s, &visuals);
+                notes.iter().any(|(_, text)| text == s.wipe_warning_note)
+            };
+            assert!(!warned(&app.state));
+            app.state.encrypt.secure_wipe = true;
+            for scanning in [false, true] {
+                app.state.encrypt.preflight_scanning = scanning;
+                assert!(warned(&app.state));
+            }
+        }
+    }
+
+    #[test]
+    fn the_summary_counts_both_vaults() {
+        let mut app = isolated_app();
+        app.state.set_language(AppLanguage::En);
+        let s = app.state.strings();
+        assert_eq!(vault_summary(&app.state, s), "");
+        let size = |file_count, raw_bytes, excluded_files| SourceSizeSummary {
+            file_count,
+            raw_bytes,
+            excluded_files,
+            ..Default::default()
+        };
+        app.state.encrypt.sources = vec!["a".into()];
+        app.state.encrypt.preflight_outer = size(1, 1024, 0);
+        app.state.encrypt.preflight_hidden = size(2, 2048, 4);
+        let line = vault_summary(&app.state, s);
+        assert!(line.starts_with("1 file (1.0 KiB)"), "{line}");
+        assert!(!line.contains("excluded"), "{line}");
+        app.state.encrypt.set_hidden_enabled(true);
+        let line = vault_summary(&app.state, s);
+        assert!(line.starts_with("3 files (3.0 KiB)"), "{line}");
+        for part in ["50.0 MiB", "free", "4 excluded"] {
+            assert!(line.contains(part), "{line}");
+        }
+    }
+
+    #[test]
+    fn files_that_stay_out_of_the_vault_are_reported() {
+        let mut app = isolated_app();
+        let s = app.state.strings();
+        app.state.encrypt.preflight_outer = SourceSizeSummary {
+            skipped_symlinks: 2,
+            unreadable_entries: 3,
+            truncated: true,
+            ..Default::default()
+        };
+        // Without a hidden vault its old scan does not count.
+        app.state.encrypt.preflight_hidden = app.state.encrypt.preflight_outer.clone();
+        let notes = notes(&app.state, s, &egui::Visuals::dark());
+        let text: Vec<_> = notes.into_iter().map(|(_, text)| text).collect();
+        assert_eq!(
+            text,
+            [
+                format!("{} 2", s.preflight_symlinks),
+                format!("{} 3", s.preflight_unreadable),
+                s.preflight_truncated.to_owned(),
+            ]
+        );
+    }
+
+    #[test]
+    fn a_profile_name_is_shown_only_while_its_settings_are_unchanged() {
+        let mut app = isolated_app();
+        let s = app.state.strings();
+        assert_eq!(current_profile(&app.state, s), None);
+        for preset in BuiltinEncryptPreset::ALL {
+            let profile = preset.to_profile(s);
+            app.state.apply_encrypt_profile(&profile);
+            assert_eq!(current_profile(&app.state, s), Some(profile.name.as_str()));
+            app.state.encrypt.secure_wipe = true;
+            assert_eq!(current_profile(&app.state, s), None);
+            app.state.encrypt.secure_wipe = false;
+        }
+
+        // An old profile can name a folder that it does not use.
+        let old = rpm_storage::EncryptProfile {
+            name: "Old".into(),
+            save_next_to_source: true,
+            output_dir: "D:/unused".into(),
+            ..Default::default()
+        };
+        app.state.config.encrypt_profiles = vec![old.clone()];
+        app.state.encrypt.set_output_dir("D:/other".into());
+        app.state.apply_encrypt_profile(&old);
+        assert!(app.state.encrypt.save_next_to_source);
+        assert_eq!(app.state.encrypt.output_dir, "");
+        assert_eq!(current_profile(&app.state, s), Some("Old"));
+        app.state.encrypt.set_output_dir(" D:/other ".into());
+        assert!(!app.state.encrypt.save_next_to_source);
+        assert_eq!(current_profile(&app.state, s), None);
+        app.state.encrypt.set_output_dir("  ".into());
+        assert!(app.state.encrypt.save_next_to_source);
+    }
+
+    #[test]
+    fn escape_closes_the_profile_menu_and_leaves_the_job_alone() {
+        let dir = tempfile::tempdir().unwrap();
+        let ctx = egui::Context::default();
+        let mut app = ready_app(dir.path());
+        let (_, cancel) = app
+            .state
+            .begin_transfer_job("working", &Arc::new(AtomicBool::new(false)));
+        run_frame(&ctx, &mut app, vec![]);
+        let button = rects(&ctx, &mut app, "profile_menu")[0];
+        click(&ctx, &mut app, button.center());
+        assert!(egui::Popup::is_any_open(&ctx));
+        let escape = || {
+            vec![Event::Key {
+                key: Key::Escape,
+                physical_key: None,
+                pressed: true,
+                repeat: false,
+                modifiers: egui::Modifiers::NONE,
+            }]
+        };
+        let stopped = || cancel.load(std::sync::atomic::Ordering::Relaxed);
+        run_frame(&ctx, &mut app, escape());
+        assert!(!egui::Popup::is_any_open(&ctx) && !stopped());
+        run_frame(&ctx, &mut app, vec![]);
+        run_frame(&ctx, &mut app, escape());
+        assert!(stopped(), "without a menu the key still cancels the job");
+    }
+
+    #[test]
+    fn many_profiles_do_not_push_the_save_button_out_of_the_window() {
+        let dir = tempfile::tempdir().unwrap();
+        let ctx = egui::Context::default();
+        let mut app = ready_app(dir.path());
+        app.state.config.encrypt_profiles = (0..rpm_storage::config::MAX_ENCRYPT_PROFILES)
+            .map(|i| rpm_storage::EncryptProfile {
+                name: format!("Profile {i}"),
+                ..Default::default()
+            })
+            .collect();
+        run_frame(&ctx, &mut app, vec![]);
+        let button = rects(&ctx, &mut app, "profile_menu")[0];
+        click(&ctx, &mut app, button.center());
+        let mut save = egui::Rect::NOTHING;
+        for _ in 0..10 {
+            save = *rects(&ctx, &mut app, "save_profile").last().unwrap();
+        }
+        assert!(save.min.y > button.max.y && save.max.y < 520.0, "{save:?}");
+    }
+
+    #[test]
+    fn a_weak_password_can_be_accepted_where_it_was_typed() {
+        let dir = tempfile::tempdir().unwrap();
+        for (outer, hidden, count) in [
+            (STRONG, "Other-Horse!77x", 0),
+            ("abc", "Other-Horse!77x", 1),
+            (STRONG, "abc", 1),
+            ("abc", "abd", 1),
+        ] {
+            let ctx = egui::Context::default();
+            let mut app = ready_app(dir.path());
+            let e = &mut app.state.encrypt;
+            e.password = outer.into();
+            e.confirm_password = outer.into();
+            e.set_hidden_enabled(true);
+            e.hidden_password = hidden.into();
+            e.hidden_confirm_password = hidden.into();
+            run_frame(&ctx, &mut app, vec![]);
+            let boxes = rects(&ctx, &mut app, "accept_weak");
+            assert_eq!(boxes.len(), count, "{outer} {hidden}");
+        }
+    }
 
     #[test]
     fn recovery_sheet_save_path_rejects_sources_hidden_sources_and_keyfiles() {

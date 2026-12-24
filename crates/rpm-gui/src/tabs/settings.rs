@@ -149,6 +149,7 @@ pub(crate) fn ui_with_worker(
             let selected_lbl =
                 idle_clear_label(state.config.idle_clear_minutes, s, state.config.language);
             let resp = egui::ComboBox::from_id_salt("set_idle_clear_minutes")
+                .icon(theme::combo_arrow)
                 .selected_text(selected_lbl)
                 .show_ui(ui, |ui| {
                     for mins in IDLE_CLEAR_PRESET_MINUTES {
@@ -181,6 +182,7 @@ pub(crate) fn ui_with_worker(
 
         form.row(ui, s.lbl_argon_mem, |ui| {
             let resp = egui::ComboBox::from_id_salt("argon_mem")
+                .icon(theme::combo_arrow)
                 .selected_text(format!("{} MiB", argon_mem / 1024))
                 .show_ui(ui, |ui| {
                     for kib in rpm_core::KDF_MEMORY_STEPS_KIB {
@@ -219,6 +221,7 @@ pub(crate) fn ui_with_worker(
             let selected_lbl =
                 pipeline_threads_label(state.config.pipeline_threads, s, state.config.language);
             let resp = egui::ComboBox::from_id_salt("set_pipeline_threads")
+                .icon(theme::combo_arrow)
                 .selected_text(selected_lbl)
                 .show_ui(ui, |ui| {
                     for threads in PIPELINE_THREADS_PRESETS {
@@ -316,7 +319,7 @@ pub(crate) fn ui_with_worker(
         }
         ui.weak(s.set_argon_scope_note);
         ui.weak(s.pipeline_threads_note);
-        ui.weak(s.wipe_warning_note);
+        ui.weak(s.wipe_ssd_note);
         ui.add_space(4.0);
         theme::check(
             ui,

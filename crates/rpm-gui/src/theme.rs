@@ -386,8 +386,18 @@ pub fn dropzone_frame(visuals: &Visuals) -> egui::Frame {
 }
 
 pub fn page_header(ui: &mut egui::Ui, title: &str) {
-    let text = semibold(ui.ctx(), title, 26.0);
-    ui.label(text);
+    page_header_with(ui, title, |_| {});
+}
+
+/// Page title with controls on the right side.
+pub fn page_header_with(ui: &mut egui::Ui, title: &str, add_controls: impl FnOnce(&mut egui::Ui)) {
+    ui.horizontal(|ui| {
+        let text = semibold(ui.ctx(), title, 26.0);
+        ui.label(text);
+        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+            add_controls(ui);
+        });
+    });
     ui.add_space(12.0);
 }
 
@@ -598,6 +608,255 @@ pub fn with_help<R>(
     .inner
 }
 
+/// Small button on top of a widget that is already there. Nothing else moves.
+fn overlay(ui: &mut egui::Ui, center: Pos2, button: IconButton<'_>, size: f32) -> egui::Response {
+    let place = Rect::from_center_size(center, egui::Vec2::splat(size));
+    ui.new_child(egui::UiBuilder::new().max_rect(place))
+        .add(button.size(size))
+}
+
+const SWITCH: egui::Vec2 = egui::vec2(38.0, 22.0);
+/// Height of [`switch_row`] and [`option_row`].
+const OPTION_HEIGHT: f32 = 38.0;
+
+/// Row of an option that is on or off: the name on the left, the switch on the right. The whole
+/// row reacts to a click.
+pub fn switch_row(
+    ui: &mut egui::Ui,
+    on: &mut bool,
+    text: &str,
+    help_text: Option<&str>,
+) -> egui::Response {
+    let p = palette(ui.visuals());
+    let gap = ui.spacing().item_spacing.x;
+    let help_w = help_text.map_or(0.0, |_| HELP_SIZE + gap);
+    let width = ui.available_width();
+    let font = egui::TextStyle::Body.resolve(ui.style());
+    let text_w = (width - SWITCH.x - gap * 2.0 - help_w).max(24.0);
+    let galley = ui.painter().layout(text.to_owned(), font, p.text, text_w);
+    let height = OPTION_HEIGHT.max(galley.size().y + 12.0);
+    let (rect, mut response) = ui.allocate_exact_size(egui::vec2(width, height), Sense::click());
+    if response.clicked() {
+        *on = !*on;
+        response.mark_changed();
+    }
+    response.widget_info(|| WidgetInfo::selected(Role::Switch, ui.is_enabled(), *on, text));
+    let end = rect.left() + galley.size().x;
+    if ui.is_rect_visible(rect) {
+        let t = ui.ctx().animate_bool(response.id, *on);
+        let pill = Rect::from_center_size(
+            egui::pos2(rect.right() - SWITCH.x * 0.5, rect.center().y),
+            SWITCH,
+        );
+        let line = if response.hovered() {
+            p.accent
+        } else {
+            p.line_strong
+        };
+        let painter = ui.painter();
+        painter.rect(
+            pill,
+            CornerRadius::same(11),
+            mix(p.field, p.blue_top, t),
+            Stroke::new(1.25_f32, mix(line, p.blue_top, t)),
+            egui::StrokeKind::Inside,
+        );
+        let travel = SWITCH.x - SWITCH.y;
+        let knob = egui::pos2(pill.left() + SWITCH.y * 0.5 + travel * t, pill.center().y);
+        painter.circle_filled(knob, 6.0 + t, mix(p.muted, p.on_blue, t));
+        painter.galley(
+            egui::pos2(rect.left(), centered_text_top(rect.center().y, &galley)),
+            galley,
+            p.text,
+        );
+        focus_ring(ui, &response, pill, 11);
+    }
+    if let Some(help_text) = help_text {
+        let at = egui::pos2(end + gap + HELP_SIZE * 0.5, rect.center().y);
+        let button = IconButton::new(Icon::Help, help_text).icon_size(16.0);
+        overlay(ui, at, button, HELP_SIZE);
+    }
+    response
+}
+
+/// Row of an option with a control on the right side, as high as a [`switch_row`].
+pub fn option_row<R>(
+    ui: &mut egui::Ui,
+    text: &str,
+    help_text: &str,
+    add_control: impl FnOnce(&mut egui::Ui) -> R,
+) -> R {
+    let row = egui::vec2(ui.available_width(), OPTION_HEIGHT);
+    let layout = egui::Layout::right_to_left(egui::Align::Center);
+    ui.allocate_ui_with_layout(row, layout, |ui| {
+        let out = add_control(ui);
+        let left = egui::Layout::left_to_right(egui::Align::Center);
+        ui.with_layout(left, |ui| {
+            let width = ui.available_width() - HELP_SIZE - ui.spacing().item_spacing.x;
+            ui.scope(|ui| {
+                ui.set_max_width(width.max(0.0));
+                ui.add(egui::Label::new(text).wrap());
+            });
+            help(ui, help_text);
+        });
+        out
+    })
+    .inner
+}
+
+/// Field with its name above it. Two of them stand side by side in [`pair`].
+pub fn named_field<R>(
+    ui: &mut egui::Ui,
+    name: &str,
+    help_text: Option<&str>,
+    add_field: impl FnOnce(&mut egui::Ui, egui::Id) -> R,
+) -> R {
+    const NAME: f32 = 20.0;
+    ui.vertical(|ui| {
+        ui.spacing_mut().item_spacing.y = 2.0;
+        let row = egui::vec2(ui.available_width(), NAME);
+        let layout = egui::Layout::left_to_right(egui::Align::Center);
+        let label = ui
+            .allocate_ui_with_layout(row, layout, |ui| {
+                ui.set_min_height(NAME);
+                let text = egui::RichText::new(name.trim_end_matches(':')).small();
+                let label = ui.weak(text);
+                if let Some(help_text) = help_text {
+                    let button = IconButton::new(Icon::Help, help_text);
+                    ui.add(button.size(NAME).icon_size(15.0));
+                }
+                label.id
+            })
+            .inner;
+        add_field(ui, label)
+    })
+    .inner
+}
+
+/// Narrowest column of [`columns`], and the space between the two.
+const MIN_COLUMN: f32 = 270.0;
+const COLUMN_GAP: f32 = 24.0;
+
+/// Two equal columns, or one below the other in a narrow window.
+pub fn columns<S, A, B>(
+    ui: &mut egui::Ui,
+    state: &mut S,
+    left: impl FnOnce(&mut egui::Ui, &mut S) -> A,
+    right: impl FnOnce(&mut egui::Ui, &mut S) -> B,
+) -> (A, B) {
+    let avail = ui.available_width().floor();
+    let width = ((avail - COLUMN_GAP) * 0.5).floor();
+    if width < MIN_COLUMN {
+        return (left(ui, state), right(ui, state));
+    }
+    let spacing = ui.spacing().item_spacing.x;
+    let layout = egui::Layout::top_down(egui::Align::Min);
+    ui.horizontal_top(|ui| {
+        ui.spacing_mut().item_spacing.x = COLUMN_GAP;
+        let a = ui.allocate_ui_with_layout(egui::vec2(width, 0.0), layout, |ui| {
+            ui.spacing_mut().item_spacing.x = spacing;
+            ui.set_width(width);
+            left(ui, state)
+        });
+        let b = ui.allocate_ui_with_layout(egui::vec2(width, 0.0), layout, |ui| {
+            ui.spacing_mut().item_spacing.x = spacing;
+            ui.set_width(width);
+            right(ui, state)
+        });
+        (a.inner, b.inner)
+    })
+    .inner
+}
+
+/// Card that opens on a click. While it is closed, `summary` tells what is set inside.
+pub fn expander(
+    ui: &mut egui::Ui,
+    id: &'static str,
+    open: &mut bool,
+    title: &str,
+    summary: &str,
+    add_contents: impl FnOnce(&mut egui::Ui),
+) {
+    let id = egui::Id::unique(id);
+    let p = palette(ui.visuals());
+    card_frame(ui.visuals())
+        .inner_margin(egui::Margin::ZERO)
+        .show(ui, |ui| {
+            let width = ui.available_width().floor();
+            ui.set_width(width);
+            ui.spacing_mut().item_spacing.y = 0.0;
+            let (rect, response) = ui.allocate_exact_size(egui::vec2(width, 54.0), Sense::click());
+            if response.clicked() {
+                *open = !*open;
+            }
+            response.widget_info(|| {
+                WidgetInfo::selected(Role::DisclosureTriangle, ui.is_enabled(), *open, title)
+            });
+            use egui::collapsing_header::CollapsingState;
+            let mut body = CollapsingState::load_with_default_open(ui.ctx(), id, *open);
+            body.set_open(*open);
+            let shown = body.openness(ui.ctx());
+            if ui.is_rect_visible(rect) {
+                let hover = ui.ctx().animate_bool(response.id, response.hovered());
+                let painter = ui.painter();
+                let fill = mix(p.surface, p.raised, hover * (1.0 - shown));
+                painter.rect_filled(rect, CornerRadius::same(CARD_RADIUS), fill);
+                let inner = rect.shrink2(egui::vec2(CARD_PADDING, 0.0));
+                let font = egui::FontId::new(14.0, crate::fonts::semibold(ui.ctx()));
+                let name = painter.layout_no_wrap(title.to_owned(), font, p.text);
+                let arrow = Rect::from_center_size(
+                    egui::pos2(inner.right() - 9.0, inner.center().y),
+                    egui::Vec2::splat(18.0),
+                );
+                icons::paint_chevron(painter, arrow, shown, mix(p.muted, p.text, hover));
+                let left = inner.left() + name.size().x + 16.0;
+                let room = arrow.left() - 12.0 - left;
+                painter.galley(
+                    egui::pos2(inner.left(), centered_text_top(rect.center().y, &name)),
+                    name,
+                    p.text,
+                );
+                if shown < 1.0 && room > 24.0 {
+                    let color = p.muted.gamma_multiply(1.0 - shown);
+                    let mut job = egui::text::LayoutJob::simple_singleline(
+                        summary.to_owned(),
+                        egui::FontId::proportional(12.0),
+                        color,
+                    );
+                    job.wrap = egui::text::TextWrapping::truncate_at_width(room);
+                    let text = painter.layout_job(job);
+                    let y = centered_text_top(rect.center().y, &text);
+                    let x = arrow.left() - 12.0 - text.size().x;
+                    painter.galley(egui::pos2(x, y), text, color);
+                }
+                focus_ring(ui, &response, rect.shrink(3.0), CARD_RADIUS - 3);
+            }
+            if !*open && !summary.is_empty() {
+                response.on_hover_text(summary);
+            }
+            body.show_body_unindented(ui, |ui| {
+                let margin = egui::Margin {
+                    left: CARD_PADDING as i8,
+                    right: CARD_PADDING as i8,
+                    top: 4,
+                    bottom: CARD_PADDING as i8,
+                };
+                egui::Frame::NONE.inner_margin(margin).show(ui, |ui| {
+                    ui.spacing_mut().item_spacing.y = 8.0;
+                    ui.set_width(ui.available_width().floor());
+                    add_contents(ui);
+                });
+            });
+        });
+}
+
+/// Arrow of a drop-down list, in the style of the other icons.
+pub fn combo_arrow(ui: &egui::Ui, rect: Rect, _: &egui::style::WidgetVisuals, open: bool) {
+    let rect = Rect::from_center_size(rect.center(), egui::Vec2::splat(16.0));
+    let turn = if open { 1.0 } else { 0.0 };
+    icons::paint_chevron(ui.painter(), rect, turn, palette(ui.visuals()).muted);
+}
+
 /// Row of exclusive choices. Returns the index that was clicked.
 pub fn segmented(ui: &mut egui::Ui, labels: &[&str], selected: usize) -> Option<usize> {
     const HEIGHT: f32 = 38.0;
@@ -686,7 +945,11 @@ pub fn strength_meter(ui: &mut egui::Ui, frac: f32, label: &str) {
     };
     let color = [p.muted, p.err, p.warn, p.accent, p.ok][filled_count];
 
-    ui.horizontal(|ui| {
+    const HEIGHT: f32 = 18.0;
+    let row = egui::vec2(ui.available_width(), HEIGHT);
+    let layout = egui::Layout::left_to_right(egui::Align::Center);
+    ui.allocate_ui_with_layout(row, layout, |ui| {
+        ui.set_min_height(HEIGHT);
         let total_w = (ui.available_width() - 76.0).clamp(96.0, 160.0);
         let height = 4.0_f32;
         let gap = 4.0_f32;
@@ -704,8 +967,6 @@ pub fn strength_meter(ui: &mut egui::Ui, frac: f32, label: &str) {
         }
         if frac > 0.0 {
             ui.colored_label(color, egui::RichText::new(label).small());
-        } else {
-            ui.weak(egui::RichText::new(label).small());
         }
     });
 }
@@ -1059,6 +1320,236 @@ pub fn controls_row<R>(ui: &mut egui::Ui, add_contents: impl FnOnce(&mut egui::U
     ui.scope(|ui| {
         ui.spacing_mut().interact_size.y = row_h;
         ui.horizontal_wrapped(add_contents).inner
+    })
+    .inner
+}
+
+/// Password field with its name above it. The eye inside the field shows or hides the text.
+/// Returns whether the text changed.
+pub fn secret_field(
+    ui: &mut egui::Ui,
+    _group: &'static str,
+    name: &str,
+    text: &mut String,
+    masked: bool,
+    eye: Option<(&mut bool, &Strings)>,
+) -> bool {
+    named_field(ui, name, None, |ui, label| {
+        let row_h = form_control_height(ui);
+        let width = ui.available_width().floor();
+        let mut edit = styled_singleline_edit(text, width, row_h).password(masked);
+        if eye.is_some() {
+            let pad = ui.spacing().button_padding;
+            edit = edit.margin(egui::Margin {
+                left: pad.x as i8,
+                right: 40,
+                top: pad.y as i8,
+                bottom: pad.y as i8,
+            });
+        }
+        let resp = ui.add(edit).labelled_by(label);
+        clear_text_edit_undoer(ui.ctx(), resp.id);
+        #[cfg(test)]
+        record_form_metric(_group, false, resp.rect);
+        if let Some((shown, s)) = eye {
+            let (icon, tip) = if *shown {
+                (Icon::EyeOff, s.btn_hide)
+            } else {
+                (Icon::Eye, s.btn_show)
+            };
+            let at = egui::pos2(resp.rect.right() - 20.0, resp.rect.center().y);
+            let button = overlay(ui, at, IconButton::new(icon, tip), 28.0);
+            #[cfg(test)]
+            record_form_metric(_group, true, button.rect);
+            if button.clicked() {
+                *shown = !*shown;
+            }
+        }
+        resp.changed()
+    })
+}
+
+/// Folder with its name above the field and a button to choose it. Returns whether it changed.
+pub fn folder_field(
+    ui: &mut egui::Ui,
+    name: &str,
+    hint: &'static str,
+    folder: &mut String,
+    s: &Strings,
+) -> bool {
+    named_field(ui, name, None, |ui, label| {
+        ui.horizontal(|ui| {
+            let row_h = form_control_height(ui);
+            let gap = ui.spacing().item_spacing.x;
+            let width = (ui.available_width() - gap - FORM_ACTION_BTN_WIDTH).floor();
+            let edit = form_folder_edit(ui, "encrypt_paths", folder, hint, width, row_h);
+            let mut changed = edit.labelled_by(label).changed();
+            if form_action_button(ui, "encrypt_paths", Icon::Folder, s.btn_browse, row_h).clicked()
+            {
+                if let Some(dir) = rfd::FileDialog::new().pick_folder() {
+                    *folder = dir.display().to_string();
+                    changed = true;
+                }
+            }
+            changed
+        })
+        .inner
+    })
+}
+
+/// Optional keyfile with its name above the field. A click chooses the file.
+pub fn keyfile_field(
+    ui: &mut egui::Ui,
+    name: &str,
+    help_text: Option<&str>,
+    keyfile: &mut Option<std::path::PathBuf>,
+    s: &Strings,
+) {
+    named_field(ui, name, help_text, |ui, _| {
+        ui.horizontal(|ui| {
+            let p = palette(ui.visuals());
+            let row_h = form_control_height(ui);
+            let gap = ui.spacing().item_spacing.x;
+            let width = (ui.available_width() - gap - FORM_ACTION_BTN_WIDTH).floor();
+            let path = keyfile.as_ref().map(|path| path.display().to_string());
+            let file = keyfile.as_deref().map(|path| {
+                let name = path.file_name().unwrap_or(path.as_os_str());
+                name.to_string_lossy().into_owned()
+            });
+            let (text, color) = match &file {
+                Some(file) => (file.as_str(), p.text),
+                None => (s.keyfile_none, p.muted),
+            };
+            let (rect, field) = ui.allocate_exact_size(egui::vec2(width, row_h), Sense::click());
+            field.widget_info(|| {
+                let text = format!("{name}: {text}");
+                WidgetInfo::labeled(Role::Button, ui.is_enabled(), text)
+            });
+            #[cfg(test)]
+            record_form_metric("encrypt_paths", false, rect);
+            if ui.is_rect_visible(rect) {
+                let line = if field.hovered() {
+                    p.line_strong
+                } else {
+                    p.line
+                };
+                let painter = ui.painter();
+                painter.rect(
+                    rect,
+                    CornerRadius::same(RADIUS),
+                    p.field,
+                    Stroke::new(1.0_f32, line),
+                    egui::StrokeKind::Inside,
+                );
+                let pad = ui.spacing().button_padding.x;
+                let mut job = egui::text::LayoutJob::simple_singleline(
+                    text.to_owned(),
+                    egui::TextStyle::Body.resolve(ui.style()),
+                    color,
+                );
+                job.wrap = egui::text::TextWrapping::truncate_at_width(width - pad * 2.0);
+                let galley = painter.layout_job(job);
+                let y = centered_text_top(rect.center().y, &galley);
+                painter.galley(egui::pos2(rect.left() + pad, y), galley, color);
+                focus_ring(ui, &field, rect, RADIUS);
+            }
+            let mut choose = field.clicked();
+            if let Some(path) = &path {
+                field.on_hover_text(path);
+                let clear =
+                    form_action_button(ui, "encrypt_paths", Icon::Close, s.btn_clear, row_h);
+                if clear.clicked() {
+                    *keyfile = None;
+                }
+            } else {
+                let tip = s.btn_select_keyfile;
+                choose |= form_action_button(ui, "encrypt_paths", Icon::Key, tip, row_h).clicked();
+            }
+            if choose {
+                if let Some(file) = rfd::FileDialog::new().pick_file() {
+                    *keyfile = Some(file);
+                }
+            }
+        });
+    });
+}
+
+/// Button that opens a menu. It shows the current choice.
+pub fn menu_button(ui: &mut egui::Ui, text: &str, name: &str) -> egui::Response {
+    let p = palette(ui.visuals());
+    let font = egui::TextStyle::Button.resolve(ui.style());
+    let mut job = egui::text::LayoutJob::simple_singleline(text.to_owned(), font, p.text);
+    let room = (ui.available_width() - 60.0).clamp(24.0, 220.0);
+    job.wrap = egui::text::TextWrapping::truncate_at_width(room);
+    let galley = ui.painter().layout_job(job);
+    let size = egui::vec2(galley.size().x + 50.0, form_control_height(ui));
+    let (rect, response) = ui.allocate_exact_size(size, Sense::click());
+    response.widget_info(|| {
+        let mut info = WidgetInfo::labeled(Role::ComboBox, ui.is_enabled(), name);
+        info.current_text_value = Some(text.to_owned());
+        info
+    });
+    if ui.is_rect_visible(rect) {
+        let open = egui::Popup::is_id_open(ui.ctx(), egui::Popup::default_response_id(&response));
+        let turn = ui.ctx().animate_bool(response.id.with("open"), open);
+        let hover = ui.ctx().animate_bool(response.id, response.hovered());
+        let painter = ui.painter();
+        painter.rect(
+            rect,
+            CornerRadius::same(RADIUS),
+            mix(p.raised, p.hover, hover),
+            Stroke::new(1.0_f32, mix(p.line, p.line_strong, hover)),
+            egui::StrokeKind::Inside,
+        );
+        let y = centered_text_top(rect.center().y, &galley);
+        painter.galley(egui::pos2(rect.left() + 14.0, y), galley, p.text);
+        let at = egui::pos2(rect.right() - 20.0, rect.center().y);
+        let arrow = Rect::from_center_size(at, egui::Vec2::splat(16.0));
+        icons::paint_chevron(painter, arrow, turn, p.muted);
+        focus_ring(ui, &response, rect, RADIUS);
+    }
+    response
+}
+
+/// Line of a menu, with a button to remove it where `remove` names one. Returns the clicks on
+/// the line and on that button.
+pub fn menu_item(
+    ui: &mut egui::Ui,
+    chosen: bool,
+    text: &str,
+    remove: Option<&str>,
+) -> (bool, bool) {
+    let row = egui::vec2(ui.available_width(), 34.0);
+    let layout = egui::Layout::right_to_left(egui::Align::Center);
+    ui.allocate_ui_with_layout(row, layout, |ui| {
+        let removed = remove.is_some_and(|tip| {
+            let button = IconButton::new(Icon::Close, tip);
+            ui.add(button.size(28.0).icon_size(14.0)).clicked()
+        });
+        let p = palette(ui.visuals());
+        let size = egui::vec2(ui.available_width(), row.y);
+        let (rect, response) = ui.allocate_exact_size(size, Sense::click());
+        response.widget_info(|| {
+            WidgetInfo::selected(Role::MenuItemRadio, ui.is_enabled(), chosen, text)
+        });
+        if ui.is_rect_visible(rect) {
+            let hover = ui.ctx().animate_bool(response.id, response.hovered());
+            let painter = ui.painter();
+            let (fill, color) = if chosen {
+                (p.accent_soft, p.accent)
+            } else {
+                (p.hover.gamma_multiply(hover), p.text)
+            };
+            painter.rect_filled(rect, CornerRadius::same(RADIUS), fill);
+            let font = egui::TextStyle::Body.resolve(ui.style());
+            let mut job = egui::text::LayoutJob::simple_singleline(text.to_owned(), font, color);
+            job.wrap = egui::text::TextWrapping::truncate_at_width(rect.width() - 24.0);
+            let galley = painter.layout_job(job);
+            let y = centered_text_top(rect.center().y, &galley);
+            painter.galley(egui::pos2(rect.left() + 12.0, y), galley, color);
+            focus_ring(ui, &response, rect.shrink(2.0), RADIUS - 2);
+        }
+        (response.clicked(), removed)
     })
     .inner
 }

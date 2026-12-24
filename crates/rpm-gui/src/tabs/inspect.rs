@@ -723,6 +723,7 @@ pub fn ui(
                 let _ = filter_resp;
                 ui.label(s.lbl_filter_type);
                 egui::ComboBox::from_id_salt("ins_category_filter")
+                    .icon(theme::combo_arrow)
                     .selected_text(state.inspect.category_filter.localized_label(s))
                     .show_ui(ui, |ui| {
                         for cat in FileCategoryFilter::ALL {
@@ -735,6 +736,7 @@ pub fn ui(
                     });
                 ui.label(s.lbl_filter_size);
                 egui::ComboBox::from_id_salt("ins_size_filter")
+                    .icon(theme::combo_arrow)
                     .selected_text(state.inspect.size_filter.localized_label(s))
                     .show_ui(ui, |ui| {
                         for sz in SizeFilter::ALL {
@@ -1388,6 +1390,7 @@ pub fn ui(
             sj_form.row(ui, s.lbl_split_part_size, |ui| {
                 ui.horizontal_wrapped(|ui| {
                     egui::ComboBox::from_id_salt("tool_split_preset")
+                        .icon(theme::combo_arrow)
                         .selected_text(state.split_join.split_preset.localized_label(s))
                         .show_ui(ui, |ui| {
                             for preset in SplitSizePreset::STANDALONE_ALL {

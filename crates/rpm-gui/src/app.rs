@@ -38,7 +38,7 @@ pub struct RpmApp {
     #[cfg(test)]
     last_status_bar_width: f32,
     #[cfg(test)]
-    last_status_bar_height: f32,
+    pub(crate) last_status_bar_height: f32,
 }
 
 impl RpmApp {
@@ -1134,12 +1134,12 @@ impl eframe::App for RpmApp {
 }
 
 #[cfg(test)]
-mod preview_tests {
+pub(crate) mod preview_tests {
     use super::*;
     use rpm_storage::config::{AppConfig, ThemeMode};
     use zeroize::Zeroizing;
 
-    pub(super) fn isolated_app() -> RpmApp {
+    pub(crate) fn isolated_app() -> RpmApp {
         let (tx, rx) = mpsc::channel();
         RpmApp {
             state: AppState::from_config(AppConfig::default(), None),
@@ -2756,7 +2756,7 @@ mod preview_tests {
             .any(|l| l.contains("simulated worker panic")));
     }
 
-    pub(super) fn run_frame(ctx: &egui::Context, app: &mut RpmApp, events: Vec<egui::Event>) {
+    pub(crate) fn run_frame(ctx: &egui::Context, app: &mut RpmApp, events: Vec<egui::Event>) {
         let input = egui::RawInput {
             screen_rect: Some(egui::Rect::from_min_size(
                 egui::pos2(0.0, 0.0),
@@ -3278,6 +3278,69 @@ mod preview_tests {
         );
     }
 
+    /// Fields that belong together have one size and stand in one row or one column, and every
+    /// button stays next to its field.
+    fn encrypt_form_failures(
+        grouped: &std::collections::BTreeMap<&'static str, Vec<theme::FormWidgetMetric>>,
+        options_open: bool,
+        what: &str,
+    ) -> Vec<String> {
+        let mut out = Vec::new();
+        let near = |a: f32, b: f32| (a - b).abs() <= 0.5;
+        let get = |group: &str| grouped.get(group).map(Vec::as_slice).unwrap_or(&[]);
+        for group in ["encrypt_creds", "encrypt_hidden_creds"] {
+            let [password, eye, confirm] = get(group) else {
+                out.push(format!("{group} is incomplete ({what})"));
+                continue;
+            };
+            let (a, b) = (password.rect, confirm.rect);
+            let same_size = near(a.width(), b.width()) && near(a.height(), b.height());
+            if !same_size || !(near(a.min.y, b.min.y) || near(a.min.x, b.min.x)) {
+                out.push(format!("{group} is uneven ({what}): {a:?} vs {b:?}"));
+            }
+            if !a.contains_rect(eye.rect) {
+                out.push(format!("{group}: the eye left its field ({what})"));
+            }
+        }
+        let headers = get("files_header");
+        if headers.len() != 4 {
+            out.push(format!("{} file headers ({what})", headers.len()));
+        }
+        for [title, button] in headers.as_chunks().0 {
+            let (title, button) = (title.rect, button.rect);
+            if title.max.x + 8.0 > button.min.x {
+                out.push(format!(
+                    "a title touches its buttons ({what}): {title:?} {button:?}"
+                ));
+            }
+        }
+        if options_open {
+            let paths = get("encrypt_paths");
+            if paths.len() != 6 {
+                out.push(format!("{} path widgets ({what})", paths.len()));
+            }
+            for [field, button] in paths.as_chunks().0 {
+                let (field, button) = (field.rect, button.rect);
+                let base = paths[0].rect;
+                if !near(field.width(), base.width())
+                    || !near(field.height(), button.height())
+                    || !near(field.center().y, button.center().y)
+                    || button.min.x <= field.max.x
+                {
+                    out.push(format!("a path is uneven ({what}): {field:?} {button:?}"));
+                }
+            }
+            match get("encrypt_opt_controls") {
+                [a, b] if near(a.rect.max.x, b.rect.max.x) => {}
+                other => out.push(format!("the two sizes are not aligned ({what}): {other:?}")),
+            }
+        }
+        if get("encrypt_main").len() != 1 {
+            out.push(format!("no main button ({what})"));
+        }
+        out
+    }
+
     #[test]
     fn input_boxes_and_action_buttons_stay_symmetric_and_contained_across_tabs() {
         use std::collections::BTreeMap;
@@ -3293,7 +3356,7 @@ mod preview_tests {
             (AppLanguage::En, ThemeMode::Light, 1280.0, 100),
             (AppLanguage::Tr, ThemeMode::Dark, 860.0, 100),
             (AppLanguage::En, ThemeMode::Dark, 860.0, 100),
-            (AppLanguage::Tr, ThemeMode::Light, 986.0, 100), // Just above 2-col Encrypt threshold
+            (AppLanguage::Tr, ThemeMode::Light, 986.0, 100),
             (AppLanguage::En, ThemeMode::Dark, 1920.0, 100),
             (AppLanguage::Tr, ThemeMode::Dark, 1280.0, 80),
             (AppLanguage::En, ThemeMode::Dark, 1280.0, 120),
@@ -3323,6 +3386,7 @@ mod preview_tests {
             app.state.rekey.show_password = show_pw;
 
             // Populate realistic & adversarial UI states across all tabs
+            app.state.encrypt.show_options = true;
             app.state.encrypt.save_next_to_source = false;
             app.state.encrypt.output_dir = long_path.parent().unwrap().display().to_string();
             app.state.encrypt.sources = vec![long_path.clone()];
@@ -3431,7 +3495,6 @@ mod preview_tests {
 
                 // Verify expected groups & widget counts per tab
                 let expected_counts: &[(&'static str, usize, usize)] = match tab {
-                    Tab::Encrypt => &[("encrypt_creds", 3, 2), ("encrypt_hidden_creds", 2, 1)],
                     Tab::Decrypt => &[("decrypt_creds", 2, 2)],
                     Tab::Inspect => &[
                         ("inspect_top", 2, 2),
@@ -3441,7 +3504,7 @@ mod preview_tests {
                         ("inspect_split_join", 4, 4),
                     ],
                     Tab::Rekey => &[("rekey_form", 4, 2)],
-                    Tab::Password | Tab::Settings => &[],
+                    Tab::Encrypt | Tab::Password | Tab::Settings => &[],
                 };
 
                 for &(group, exp_inputs, exp_buttons) in expected_counts {
@@ -3559,34 +3622,9 @@ mod preview_tests {
                         }
                     }
                 }
-                // Verify aligned control columns on Encrypt (Container Size vs Split Volume)
-                // and Settings (Appearance vs Crypto cards), plus uniform inline input heights.
-                if let Some(opt_ctrls) = grouped.get("encrypt_opt_controls") {
-                    if opt_ctrls.len() == 2 {
-                        let a = opt_ctrls[0].rect;
-                        let b = opt_ctrls[1].rect;
-                        if (a.min.x - b.min.x).abs() > 0.5 {
-                            failures.push(format!(
-                                "Encrypt Container/Split ComboBoxes misaligned ({lang:?} @{viewport_w} scale={scale_pct}%): {:.1} vs {:.1}",
-                                a.min.x, b.min.x
-                            ));
-                        }
-                    } else {
-                        failures.push(format!(
-                            "Encrypt expected 2 encrypt_opt_controls, got {} ({lang:?} @{viewport_w} scale={scale_pct}%)",
-                            opt_ctrls.len()
-                        ));
-                    }
-                }
-                if let Some([title, button]) = grouped.get("files_header").map(Vec::as_slice) {
-                    if title.rect.max.x + 8.0 > button.rect.min.x {
-                        failures.push(format!(
-                            "Encrypt title touches its buttons ({lang:?} @{viewport_w} scale={scale_pct}%): {:.1} vs {:.1}",
-                            title.rect.max.x, button.rect.min.x
-                        ));
-                    }
-                } else if tab == Tab::Encrypt {
-                    failures.push("Encrypt has no files header".to_owned());
+                if tab == Tab::Encrypt {
+                    let what = format!("{lang:?} @{viewport_w} scale={scale_pct}%");
+                    failures.extend(encrypt_form_failures(&grouped, true, &what));
                 }
                 if tab == Tab::Settings {
                     let ctrls = grouped
@@ -3788,7 +3826,7 @@ mod preview_tests {
             app.state.diff.vault_b_path = long_unbreakable_path.display().to_string();
             app.state.split_join.force_open_for_test = true;
             app.state.shamir.force_open_for_test = true;
-            app.state.encrypt.exclude_force_open_for_test = true;
+            app.state.encrypt.show_options = true;
             app.state.decrypt.filter_force_open_for_test = true;
             app.state.encrypt.exclude_patterns_text = "*.log,cache/".repeat(45);
             app.state.decrypt.only_filter_text = "docs/**/*.md".repeat(45);
@@ -3957,9 +3995,11 @@ mod preview_tests {
                     }
                 }
                 // Every form group must remain symmetric even when stacked on narrow/scaled viewports
+                if tab == Tab::Encrypt {
+                    let what = format!("{lang:?} @{viewport_w} scale={scale_pct}%");
+                    failures.extend(encrypt_form_failures(&grouped, true, &what));
+                }
                 for group in [
-                    "encrypt_creds",
-                    "encrypt_hidden_creds",
                     "decrypt_creds",
                     "inspect_top",
                     "inspect_extract",

@@ -946,8 +946,6 @@ pub struct EncryptFields {
     pub respect_rpmignore: bool,
     pub use_dev_exclude_preset: bool,
     pub exclude_patterns_text: String,
-    #[cfg(test)]
-    pub(crate) exclude_force_open_for_test: bool,
     pub reed_solomon: bool,
     pub stealth: bool,
     pub sources: Vec<PathBuf>,
@@ -975,6 +973,8 @@ pub struct EncryptFields {
     pub show_hidden_password: bool,
     pub hidden_pw_strength_cache: PasswordStrengthCache,
     pub hidden_compress: bool,
+    /// The options of the form are open.
+    pub show_options: bool,
     pub profile_name_input: String,
     pub selected_profile_name: Option<String>,
     pub preflight_outer: SourceSizeSummary,
@@ -1090,6 +1090,24 @@ impl EncryptFields {
             output_dir: self.output_dir.clone(),
             keyfile_path: self.keyfile.clone(),
         })
+    }
+
+    /// Whether the form still has the settings of this profile.
+    pub(crate) fn uses_profile(&self, profile: &EncryptProfile) -> bool {
+        self.current_profile_snapshot(profile.name.clone())
+            .is_ok_and(|mut now| {
+                if profile.save_next_to_source {
+                    // The folder has no meaning then.
+                    now.output_dir.clone_from(&profile.output_dir);
+                }
+                now == *profile
+            })
+    }
+
+    /// Folder of the new vault. Empty means next to the first file.
+    pub fn set_output_dir(&mut self, dir: String) {
+        self.save_next_to_source = dir.trim().is_empty();
+        self.output_dir = dir;
     }
 
     pub fn preflight_estimate(&self) -> EncryptPreflightEstimate {
@@ -1754,8 +1772,6 @@ impl AppState {
                 respect_rpmignore: true,
                 use_dev_exclude_preset: false,
                 exclude_patterns_text: String::new(),
-                #[cfg(test)]
-                exclude_force_open_for_test: false,
                 reed_solomon: false,
                 stealth: false,
                 sources: Vec::new(),
@@ -1783,6 +1799,7 @@ impl AppState {
                 show_hidden_password: false,
                 hidden_pw_strength_cache: PasswordStrengthCache::default(),
                 hidden_compress: compress,
+                show_options: false,
                 profile_name_input: String::new(),
                 selected_profile_name: None,
                 preflight_outer: SourceSizeSummary::default(),
@@ -2299,8 +2316,11 @@ impl AppState {
             self.encrypt.reed_solomon = false;
         }
         self.encrypt.secure_wipe = profile.secure_wipe;
-        self.encrypt.save_next_to_source = profile.save_next_to_source;
-        self.encrypt.output_dir = profile.output_dir.clone();
+        self.encrypt.set_output_dir(if profile.save_next_to_source {
+            String::new()
+        } else {
+            profile.output_dir.clone()
+        });
         self.encrypt.keyfile = profile.keyfile_path.clone();
 
         match profile.container_size_mib {

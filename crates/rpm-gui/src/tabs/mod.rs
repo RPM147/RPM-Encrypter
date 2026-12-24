@@ -2,8 +2,12 @@ use std::path::PathBuf;
 
 use eframe::egui::{self, accesskit::Role, vec2, Rect, Sense, WidgetInfo};
 
+use rpm_storage::config::AppLanguage;
+
 use crate::dial::{self, Dial};
+use crate::i18n::Strings;
 use crate::icons::{Icon, IconButton};
+use crate::state::{strength_from_score, PasswordStrengthCache};
 use crate::theme;
 
 pub mod decrypt;
@@ -154,6 +158,72 @@ fn centered_buttons(ui: &mut egui::Ui, labels: &[&str], height: f32) -> Option<u
         ui.data_mut(|d| d.insert_temp(id, row.inner));
     }
     clicked
+}
+
+/// A new password and its repetition, next to each other where there is room.
+pub(crate) struct NewPassword<'a> {
+    pub group: &'static str,
+    pub name: &'a str,
+    pub password: &'a mut String,
+    pub confirm: &'a mut String,
+    pub shown: &'a mut bool,
+    pub cache: &'a mut PasswordStrengthCache,
+}
+
+impl NewPassword<'_> {
+    /// Returns whether the password changed, and its strength.
+    pub fn show(
+        self,
+        ui: &mut egui::Ui,
+        s: &'static Strings,
+        lang: AppLanguage,
+    ) -> (bool, Option<zxcvbn::Score>) {
+        // Both columns keep the line below the field, so nothing moves while the user types.
+        const NOTE: f32 = 18.0;
+        let Self {
+            group,
+            name,
+            password,
+            confirm,
+            shown,
+            cache,
+        } = self;
+        let masked = !*shown;
+        let mut texts = (password, confirm);
+        let (out, ()) = theme::columns(
+            ui,
+            &mut texts,
+            |ui, (password, _)| {
+                let changed =
+                    theme::secret_field(ui, group, name, password, masked, Some((shown, s)));
+                let score = cache.score(password);
+                let (label, frac) = strength_from_score(score, lang);
+                theme::strength_meter(ui, frac, label);
+                (changed, score)
+            },
+            |ui, (password, confirm)| {
+                theme::secret_field(ui, group, s.lbl_confirm, confirm, masked, None);
+                let row = vec2(ui.available_width(), NOTE);
+                let layout = egui::Layout::left_to_right(egui::Align::Center);
+                ui.allocate_ui_with_layout(row, layout, |ui| {
+                    ui.set_min_height(NOTE);
+                    if confirm.is_empty() {
+                        return;
+                    }
+                    let p = theme::palette(ui.visuals());
+                    let (icon, color, text) = if *confirm == *password {
+                        (Icon::Check, p.ok, s.pw_match)
+                    } else {
+                        (Icon::Close, p.err, s.pw_mismatch)
+                    };
+                    ui.spacing_mut().item_spacing.x = 5.0;
+                    ui.add(theme::IconMark::new(icon).size(13.0).color(color));
+                    ui.colored_label(color, egui::RichText::new(text).small());
+                });
+            },
+        );
+        out
+    }
 }
 
 /// List of selected files: the name first, then its folder.

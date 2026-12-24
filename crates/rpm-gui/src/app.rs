@@ -913,7 +913,9 @@ impl RpmApp {
                 self.cancel.store(false, Ordering::Relaxed);
             }
         }
-        if esc_pressed && self.shell.activity_open {
+        if esc_pressed && egui::Popup::is_any_open(ctx) {
+            // The key closes the open menu. The job behind it goes on.
+        } else if esc_pressed && self.shell.activity_open {
             self.shell.activity_open = false;
         } else if esc_pressed {
             let had_pending = self.state.inspect.preview_pending.is_some();

@@ -815,7 +815,7 @@ impl RpmApp {
         let mut painter = ctx.layer_painter(layer);
         painter.multiply_opacity(shown);
         let window = ctx.content_rect();
-        painter.rect_filled(window, 0.0, p.bg.gamma_multiply(0.98));
+        painter.rect_filled(window, 0.0, p.bg);
         let (text, open) = drop_text(target, self.state.strings());
         // The dial of the opening view grows. Without one it appears in the middle of the page.
         let (center, radius) = match DialPlace::current(ctx) {

@@ -6,9 +6,14 @@ use std::sync::Arc;
 
 use eframe::egui::{self, FontData, FontDefinitions, FontFamily};
 
+/// Family of the headings and buttons. Read it through [`semibold`]: `egui` panics if a text
+/// uses a family that was never registered.
+const SEMIBOLD: &str = "rpm_semibold";
+
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct FontLoadReport {
     pub proportional_loaded: bool,
+    pub semibold_loaded: bool,
     pub monospace_loaded: bool,
 }
 
@@ -61,6 +66,11 @@ fn proportional_candidates() -> Vec<PathBuf> {
 }
 
 #[cfg(target_os = "windows")]
+fn semibold_candidates() -> Vec<PathBuf> {
+    windows_font_paths(&["seguisb.ttf", "segoeuib.ttf", "arialbd.ttf"])
+}
+
+#[cfg(target_os = "windows")]
 fn monospace_candidates() -> Vec<PathBuf> {
     windows_font_paths(&["consola.ttf", "lucon.ttf"])
 }
@@ -71,6 +81,19 @@ fn proportional_candidates() -> Vec<PathBuf> {
         "/usr/share/fonts/truetype/noto/NotoSans-Regular.ttf",
         "/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf",
         "/usr/share/fonts/truetype/liberation/LiberationSans-Regular.ttf",
+    ]
+    .into_iter()
+    .map(PathBuf::from)
+    .collect()
+}
+
+#[cfg(target_os = "linux")]
+fn semibold_candidates() -> Vec<PathBuf> {
+    [
+        "/usr/share/fonts/truetype/noto/NotoSans-SemiBold.ttf",
+        "/usr/share/fonts/truetype/noto/NotoSans-Bold.ttf",
+        "/usr/share/fonts/truetype/dejavu/DejaVuSans-Bold.ttf",
+        "/usr/share/fonts/truetype/liberation/LiberationSans-Bold.ttf",
     ]
     .into_iter()
     .map(PathBuf::from)
@@ -100,6 +123,13 @@ fn proportional_candidates() -> Vec<PathBuf> {
 }
 
 #[cfg(target_os = "macos")]
+fn semibold_candidates() -> Vec<PathBuf> {
+    vec![PathBuf::from(
+        "/System/Library/Fonts/Supplemental/Arial Bold.ttf",
+    )]
+}
+
+#[cfg(target_os = "macos")]
 fn monospace_candidates() -> Vec<PathBuf> {
     vec![PathBuf::from(
         "/System/Library/Fonts/Supplemental/Courier New.ttf",
@@ -108,6 +138,11 @@ fn monospace_candidates() -> Vec<PathBuf> {
 
 #[cfg(not(any(target_os = "windows", target_os = "linux", target_os = "macos")))]
 fn proportional_candidates() -> Vec<PathBuf> {
+    Vec::new()
+}
+
+#[cfg(not(any(target_os = "windows", target_os = "linux", target_os = "macos")))]
+fn semibold_candidates() -> Vec<PathBuf> {
     Vec::new()
 }
 
@@ -127,40 +162,92 @@ fn read_first_font(candidates: &[PathBuf]) -> Option<Vec<u8>> {
     None
 }
 
+/// The heavier family for headings and buttons, or the normal one if it is not registered.
+pub fn semibold(ctx: &egui::Context) -> FontFamily {
+    let family = FontFamily::Name(SEMIBOLD.into());
+    if ctx.fonts(|f| f.definitions().families.contains_key(&family)) {
+        family
+    } else {
+        FontFamily::Proportional
+    }
+}
+
 /// Prepend an OS-provided UTF-8/Turkish-complete font to `Proportional` and `Monospace`,
 /// preserving `egui`'s built-in fonts as glyph fallbacks.
 pub fn configure_fonts(ctx: &egui::Context) -> FontLoadReport {
-    let mut fonts = FontDefinitions::default();
-    let mut report = FontLoadReport::default();
-
-    let proportional = proportional_candidates();
-    if let Some(bytes) = read_first_font(&proportional) {
-        fonts
-            .font_data
-            .insert("rpm_sys_sans".into(), Arc::new(FontData::from_owned(bytes)));
-        if let Some(family) = fonts.families.get_mut(&FontFamily::Proportional) {
-            family.insert(0, "rpm_sys_sans".into());
-        }
-        report.proportional_loaded = true;
-    }
-
-    let monospace = monospace_candidates();
-    if let Some(bytes) = read_first_font(&monospace) {
-        fonts
-            .font_data
-            .insert("rpm_sys_mono".into(), Arc::new(FontData::from_owned(bytes)));
-        if let Some(family) = fonts.families.get_mut(&FontFamily::Monospace) {
-            family.insert(0, "rpm_sys_mono".into());
-        }
-        report.monospace_loaded = true;
-    }
-
+    let (fonts, report) = font_definitions(
+        read_first_font(&proportional_candidates()),
+        read_first_font(&semibold_candidates()),
+        read_first_font(&monospace_candidates()),
+    );
     ctx.set_fonts(fonts);
     report
 }
 
-#[cfg(all(test, target_os = "windows"))]
+fn font_definitions(
+    proportional: Option<Vec<u8>>,
+    semibold: Option<Vec<u8>>,
+    monospace: Option<Vec<u8>>,
+) -> (FontDefinitions, FontLoadReport) {
+    let mut fonts = FontDefinitions::default();
+    let report = FontLoadReport {
+        proportional_loaded: proportional.is_some(),
+        semibold_loaded: semibold.is_some(),
+        monospace_loaded: monospace.is_some(),
+    };
+    add_first(
+        &mut fonts,
+        "rpm_sys_sans",
+        FontFamily::Proportional,
+        proportional,
+    );
+    add_first(&mut fonts, "rpm_sys_mono", FontFamily::Monospace, monospace);
+    // Without a heavier file the headings use the normal one.
+    let family = FontFamily::Name(SEMIBOLD.into());
+    let normal = fonts.families[&FontFamily::Proportional].clone();
+    fonts.families.insert(family.clone(), normal);
+    add_first(&mut fonts, "rpm_sys_semibold", family, semibold);
+    (fonts, report)
+}
+
+fn add_first(fonts: &mut FontDefinitions, name: &str, family: FontFamily, bytes: Option<Vec<u8>>) {
+    if let Some(bytes) = bytes {
+        fonts
+            .font_data
+            .insert(name.into(), Arc::new(FontData::from_owned(bytes)));
+        fonts
+            .families
+            .entry(family)
+            .or_default()
+            .insert(0, name.into());
+    }
+}
+
+#[cfg(test)]
 mod tests {
+    use super::*;
+
+    #[test]
+    fn headings_work_without_a_heavier_font_and_before_the_fonts_are_set() {
+        let draw = |ctx: &egui::Context| {
+            let mut out = ctx.run_ui(Default::default(), |ui| {
+                let font = egui::FontId::new(26.0, semibold(ui.ctx()));
+                ui.label(egui::RichText::new("Şifrele").font(font));
+            });
+            out.textures_delta.clear();
+        };
+        let ctx = egui::Context::default();
+        draw(&ctx);
+        let (fonts, report) = font_definitions(None, None, None);
+        assert_eq!(report, FontLoadReport::default());
+        ctx.set_fonts(fonts);
+        draw(&ctx);
+        assert_eq!(semibold(&ctx), FontFamily::Name(SEMIBOLD.into()));
+    }
+}
+
+#[cfg(all(test, target_os = "windows"))]
+mod windows_tests {
     use super::*;
     use std::ffi::OsString;
 

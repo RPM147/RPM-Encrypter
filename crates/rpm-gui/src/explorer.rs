@@ -150,16 +150,6 @@ pub fn classify_file_category(path: &str) -> FileCategory {
     FileCategory::Other
 }
 
-pub fn category_badge(cat: FileCategory) -> &'static str {
-    match cat {
-        FileCategory::Text => "[TXT]",
-        FileCategory::Image => "[IMG]",
-        FileCategory::Archive => "[ARC]",
-        FileCategory::Media => "[MED]",
-        FileCategory::Other => "[BIN]",
-    }
-}
-
 pub fn file_basename(path: &str) -> &str {
     path.rsplit(['/', '\\'])
         .find(|seg| !seg.is_empty())
@@ -480,6 +470,10 @@ impl ExplorerCache {
         let open = &mut self.dirs[i].expanded[self.filtered as usize];
         *open = !*open;
         self.rows_dirty = true;
+    }
+    /// How many of the files that the filters show are selected.
+    pub fn shown_selected(&self) -> usize {
+        self.dirs.first().map_or(0, |root| root.selected)
     }
     pub fn category(&self, i: usize) -> FileCategory {
         self.keys[i].category

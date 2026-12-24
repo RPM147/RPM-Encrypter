@@ -17,6 +17,7 @@ pub mod password;
 pub mod rekey;
 pub mod settings;
 mod shamir;
+pub mod tools;
 pub mod update;
 
 /// Place of the dial of [`empty_state`], if it was visible in this or the last frame.
@@ -194,15 +195,16 @@ impl NewPassword<'_> {
             ui,
             &mut texts,
             |ui, (password, _)| {
-                let changed =
-                    theme::secret_field(ui, group, name, password, masked, Some((shown, s)));
+                let eye = Some((shown, s));
+                let (field, _) = theme::secret_field(ui, group, name, None, password, masked, eye);
+                let changed = field.changed();
                 let score = cache.score(password);
                 let (label, frac) = strength_from_score(score, lang);
                 theme::strength_meter(ui, frac, label);
                 (changed, score)
             },
             |ui, (password, confirm)| {
-                theme::secret_field(ui, group, s.lbl_confirm, confirm, masked, None);
+                theme::secret_field(ui, group, s.lbl_confirm, None, confirm, masked, None);
                 let row = vec2(ui.available_width(), NOTE);
                 let layout = egui::Layout::left_to_right(egui::Align::Center);
                 ui.allocate_ui_with_layout(row, layout, |ui| {
@@ -224,6 +226,170 @@ impl NewPassword<'_> {
         );
         out
     }
+}
+
+pub(crate) fn is_weak(score: Option<zxcvbn::Score>) -> bool {
+    score.is_some_and(|score| score < zxcvbn::Score::Two)
+}
+
+/// Says that the password is weak. The box next to it accepts it.
+pub(crate) fn weak_password_row(ui: &mut egui::Ui, allow: &mut bool, s: &'static Strings) {
+    ui.horizontal_wrapped(|ui| {
+        ui.colored_label(theme::semantic_warn(ui.visuals()), s.warn_weak_pw);
+        ui.add_space(8.0);
+        let _check = theme::check(ui, allow, s.chk_allow_weak_pw);
+        #[cfg(test)]
+        theme::record_form_metric("accept_weak", true, _check.rect);
+    });
+}
+
+/// What opens a vault: a password with an optional keyfile, or the recovery words.
+pub(crate) struct Unlock<'a> {
+    pub group: &'static str,
+    pub name: &'a str,
+    pub password: &'a mut String,
+    pub shown: &'a mut bool,
+    pub keyfile: &'a mut Option<PathBuf>,
+    /// Whether the words are used, and the words. None where only a password works.
+    pub words: Option<(&'a mut bool, &'a mut String)>,
+    /// Put the cursor into the field once.
+    pub focus: &'a mut bool,
+}
+
+impl Unlock<'_> {
+    pub fn show(self, ui: &mut egui::Ui, s: &'static Strings) {
+        let Self {
+            group,
+            name,
+            password,
+            shown,
+            keyfile,
+            words,
+            focus,
+        } = self;
+        let take_focus = |ui: &egui::Ui, focus: &mut bool, field: &egui::Response| {
+            if std::mem::take(focus) {
+                field.request_focus();
+                // The name above the field shall be visible too.
+                ui.scroll_to_rect(field.rect.expand2(vec2(0.0, 48.0)), None);
+            }
+        };
+        let mut switch = None;
+        if let Some((use_words, phrase)) = words {
+            if *use_words {
+                let help = Some(s.words_help);
+                let link = Some(s.unlock_with_password);
+                let (field, back) =
+                    theme::linked_field(ui, s.words_name, help, link, |ui, label| {
+                        let font = egui::TextStyle::Monospace;
+                        theme::lines_field(ui, label, phrase, 3, font, s.words_hint)
+                    });
+                #[cfg(test)]
+                theme::record_form_metric("words", false, field.rect);
+                take_focus(ui, focus, &field);
+                *use_words = !back;
+                return;
+            }
+            switch = Some(use_words);
+        }
+        let link = switch.is_some().then_some(s.unlock_with_words);
+        let mut state = (password, keyfile);
+        let ((field, to_words), ()) = theme::columns(
+            ui,
+            &mut state,
+            |ui, (password, _)| {
+                let masked = !*shown;
+                theme::secret_field(ui, group, name, link, password, masked, Some((shown, s)))
+            },
+            |ui, (_, keyfile)| {
+                let help = Some(s.keyfile_help_unlock);
+                theme::keyfile_field(ui, group, s.opt_keyfile, help, keyfile, s);
+            },
+        );
+        take_focus(ui, focus, &field);
+        if let Some(use_words) = switch {
+            *use_words = to_words;
+        }
+    }
+}
+
+fn vault_dialog() -> rfd::FileDialog {
+    rfd::FileDialog::new()
+        .add_filter("RPM Vault", &["vault", "001"])
+        .add_filter("All Files", &["*"])
+}
+
+pub(crate) fn pick_vault() -> Option<PathBuf> {
+    vault_dialog().pick_file()
+}
+
+/// The vault that a page works on, with its actions on the right side. Returns whether another
+/// one is wanted.
+pub(crate) fn vault_card(
+    ui: &mut egui::Ui,
+    path: &str,
+    s: &'static Strings,
+    add_actions: impl FnOnce(&mut egui::Ui),
+) -> bool {
+    theme::section_card(ui, |ui| {
+        let row = vec2(ui.available_width(), theme::form_control_height(ui));
+        let layout = egui::Layout::right_to_left(egui::Align::Center);
+        ui.allocate_ui_with_layout(row, layout, |ui| {
+            let change = ui.add(theme::row_button(ui, s.btn_change_vault));
+            #[cfg(test)]
+            theme::record_form_metric("vault_card", true, change.rect);
+            add_actions(ui);
+            ui.with_layout(egui::Layout::left_to_right(egui::Align::Center), |ui| {
+                path_line(ui, Icon::Vault, std::path::Path::new(path));
+            });
+            change.clicked()
+        })
+        .inner
+    })
+}
+
+pub(crate) enum AddSources {
+    Files,
+    Folder,
+}
+
+/// Title with the buttons that fill the list, and the list below it.
+pub(crate) fn sources(
+    ui: &mut egui::Ui,
+    s: &'static Strings,
+    (id, title, help): (&'static str, &str, Option<&str>),
+    paths: &mut Vec<PathBuf>,
+) -> Option<AddSources> {
+    let mut add = None;
+    ui.horizontal(|ui| {
+        let title = theme::semibold(ui.ctx(), title, 14.0);
+        let _title = ui.label(title);
+        #[cfg(test)]
+        theme::record_form_metric("files_header", false, _title.rect);
+        if let Some(help) = help {
+            theme::help(ui, help);
+        }
+        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+            if paths.len() > 1 && ui.button(s.btn_clear_list).clicked() {
+                paths.clear();
+            }
+            if ui.button(s.btn_add_folder).clicked() {
+                add = Some(AddSources::Folder);
+            }
+            let files = ui.button(s.btn_add_files);
+            #[cfg(test)]
+            theme::record_form_metric("files_header", true, files.rect);
+            if files.clicked() {
+                add = Some(AddSources::Files);
+            }
+        });
+    });
+    if !paths.is_empty() {
+        ui.add_space(4.0);
+        // Half of the next row shows that there are more.
+        file_list(ui, id, 151.0, paths, s.btn_remove);
+    }
+    add
 }
 
 /// List of selected files: the name first, then its folder.
@@ -273,11 +439,15 @@ pub(crate) fn file_list(
 }
 
 fn file_name(ui: &mut egui::Ui, path: &std::path::Path) {
-    let full = path.to_string_lossy();
     let id = egui::Id::unique(("is_dir", path));
     // Ask the disk once. The answer decides only the icon.
     let is_dir = ui.data_mut(|d| *d.get_temp_mut_or_insert_with(id, || path.is_dir()));
-    let icon = if is_dir { Icon::Folder } else { Icon::File };
+    path_line(ui, if is_dir { Icon::Folder } else { Icon::File }, path);
+}
+
+/// One line for a path: an icon, the name and its folder.
+fn path_line(ui: &mut egui::Ui, icon: Icon, path: &std::path::Path) {
+    let full = path.to_string_lossy();
     ui.add(theme::IconMark::new(icon));
     let (Some(name), Some(folder)) = (path.file_name(), path.parent()) else {
         ui.add(egui::Label::new(full.as_ref()).truncate())

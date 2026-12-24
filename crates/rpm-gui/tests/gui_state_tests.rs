@@ -871,7 +871,6 @@ fn phase2_settings_and_password_gen_bilingual_strings_parity() {
         (tr.lbl_vault_a, en.lbl_vault_a),
         (tr.lbl_vault_b, en.lbl_vault_b),
         (tr.btn_compare_vaults, en.btn_compare_vaults),
-        (tr.diff_default_results, en.diff_default_results),
         (tr.err_diff_select_vaults, en.err_diff_select_vaults),
         (tr.err_diff_enter_creds, en.err_diff_enter_creds),
         (tr.status_comparing_vaults, en.status_comparing_vaults),
@@ -1381,8 +1380,8 @@ fn upfront_gui_constraint_hints_parity_and_preview_limit_render() {
         (tr.wipe_warning_note, en.wipe_warning_note),
         (tr.hidden_limits_note, en.hidden_limits_note),
         (tr.dec_stealth_drop_hint, en.dec_stealth_drop_hint),
-        (tr.dec_recovery_hidden_note, en.dec_recovery_hidden_note),
-        (tr.ins_actions_note, en.ins_actions_note),
+        (tr.words_help, en.words_help),
+        (tr.ins_check_help, en.ins_check_help),
         (tr.ins_preview_limits_note, en.ins_preview_limits_note),
         (tr.preview_too_large_tip, en.preview_too_large_tip),
         (tr.rek_limits_note, en.rek_limits_note),
@@ -1867,9 +1866,9 @@ fn reveal_command_spec_and_queue_operations_work_safely() {
 #[test]
 fn vault_explorer_tree_building_folder_selection_and_filters() {
     use rpm_gui::explorer::{
-        build_manifest_tree, category_badge, classify_file_category, file_basename,
-        folder_selection_state, set_folder_selection, FileCategory, FileCategoryFilter,
-        FolderSelectionState, ManifestViewMode, SizeFilter,
+        build_manifest_tree, classify_file_category, file_basename, folder_selection_state,
+        set_folder_selection, FileCategory, FileCategoryFilter, FolderSelectionState,
+        ManifestViewMode, SizeFilter,
     };
 
     let entries = vec![
@@ -1917,7 +1916,6 @@ fn vault_explorer_tree_building_folder_selection_and_filters() {
         FileCategory::Media
     );
     assert_eq!(classify_file_category("root.bin"), FileCategory::Other);
-    assert_eq!(category_badge(FileCategory::Text), "[TXT]");
     assert_eq!(file_basename("docs\\sub\\photo.PNG"), "photo.PNG");
 
     let mut st = fresh_state();
@@ -3107,22 +3105,18 @@ fn turkish_unicode_manifest_filter_profiles_language_placeholders_and_preflight_
     assert!(st_prof.delete_encrypt_profile("GÜNLÜK"));
     assert!(st_prof.config.encrypt_profiles.is_empty());
 
-    // 3. Language switch refreshes untouched TR/EN default placeholders while preserving real reports
+    // 3. A language switch keeps the reports on screen
     let mut st_lang = AppState::from_config(AppConfig::default(), None);
     assert_eq!(st_lang.config.language, AppLanguage::Tr);
-    assert_eq!(st_lang.inspect.results, i18n::TR.ins_default_results);
-    assert_eq!(st_lang.diff.results, i18n::TR.diff_default_results);
+    assert!(st_lang.inspect.results.is_empty() && st_lang.diff.results.is_empty());
 
     st_lang.toggle_language();
     assert_eq!(st_lang.config.language, AppLanguage::En);
-    assert_eq!(st_lang.inspect.results, i18n::EN.ins_default_results);
-    assert_eq!(st_lang.diff.results, i18n::EN.diff_default_results);
+    assert!(st_lang.inspect.results.is_empty());
 
-    // Real report text must NOT be overwritten when switching language back
     st_lang.inspect.results = "Real inspect report payload".into();
     st_lang.set_language(AppLanguage::Tr);
     assert_eq!(st_lang.inspect.results, "Real inspect report payload");
-    assert_eq!(st_lang.diff.results, i18n::TR.diff_default_results);
 
     // 4. clear_sensitive_session resets preflight_scanned_key so remaining sources re-scan cleanly
     let sample_file = dir.path().join("preflight_src.bin");
@@ -3604,10 +3598,8 @@ fn update_session_scrubs_credentials_and_private_paths() {
     assert!(!state.has_sensitive_session_data());
     let u = &mut state.update;
     assert!(u.respect_rpmignore);
-    assert!(u.password.capacity() >= rpm_gui::state::SECRET_STRING_CAPACITY);
+    assert!(u.new_password.capacity() >= rpm_gui::state::SECRET_STRING_CAPACITY);
     assert!(u.keep_recovery_phrase.capacity() >= rpm_gui::state::RECOVERY_STRING_CAPACITY);
-    u.password.push_str("unlock");
-    u.recovery_phrase.push_str("recovery");
     u.keep_recovery_phrase.push_str("keep");
     u.new_password.push_str("new");
     u.confirm_new_password.push_str("new");
@@ -3615,10 +3607,8 @@ fn update_session_scrubs_credentials_and_private_paths() {
     assert!(state.has_sensitive_session_data());
     state.clear_sensitive_session(SessionClearReason::ManualPanic);
     let u = &state.update;
-    assert!(
-        u.password.is_empty() && u.new_password.is_empty() && u.confirm_new_password.is_empty()
-    );
-    assert!(u.recovery_phrase.is_empty() && u.keep_recovery_phrase.is_empty());
+    assert!(u.new_password.is_empty() && u.confirm_new_password.is_empty());
+    assert!(u.keep_recovery_phrase.is_empty());
     assert!(!state.has_sensitive_session_data());
     state.update.remove_paths_text.push_str("private/path");
     assert!(state.has_sensitive_session_data());

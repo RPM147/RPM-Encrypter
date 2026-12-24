@@ -21,9 +21,9 @@ mod shell;
 
 pub struct RpmApp {
     pub state: AppState,
-    tx: mpsc::Sender<WorkerUpdate>,
+    pub(crate) tx: mpsc::Sender<WorkerUpdate>,
     rx: mpsc::Receiver<WorkerUpdate>,
-    cancel: Arc<AtomicBool>,
+    pub(crate) cancel: Arc<AtomicBool>,
     /// The window was closed while a worker still had files to clean up.
     closing: bool,
     theme_initialized: bool,
@@ -90,6 +90,16 @@ impl RpmApp {
         if had_pending {
             self.cancel.store(false, Ordering::Relaxed);
         }
+    }
+
+    /// Show the result of a check on the Inspect page. The vault can be another one than the
+    /// chosen one, because checks also run from the queue.
+    fn show_check_result(&mut self, vault: PathBuf, text: String) {
+        if self.state.inspect.vault_path.trim().is_empty() {
+            self.state.set_inspect_vault(&vault);
+        }
+        self.state.inspect.set_results(vault, text, true);
+        self.state.inspect.scroll_to_results = true;
     }
 
     fn is_active_job_cancelled(&self) -> bool {
@@ -241,24 +251,11 @@ impl RpmApp {
                                             == rpm_storage::path_dedup_key(&b)
                                     })
                         };
-                        if same_vault(Path::new(self.state.update.vault_path.trim())) {
-                            zeroize::Zeroize::zeroize(&mut self.state.update.vault_path);
-                            self.state.update.vault_path =
-                                last_action.reveal_path.display().to_string();
-                        }
-                        if self
-                            .state
-                            .inspect
-                            .manifest_vault
-                            .as_deref()
-                            .is_some_and(same_vault)
-                        {
-                            self.state.inspect.reset_manifest();
-                            zeroize::Zeroize::zeroize(&mut self.state.inspect.results);
-                            self.state.inspect.results =
-                                self.state.strings().ins_default_results.into();
-                            self.state.inspect.vault_path =
-                                last_action.reveal_path.display().to_string();
+                        let inspect = &mut self.state.inspect;
+                        if same_vault(&inspect.vault()) {
+                            inspect.reset_manifest();
+                            inspect.clear_results();
+                            inspect.vault_path = last_action.reveal_path.display().to_string();
                         }
                     }
                     self.state.last_action = Some(last_action);
@@ -343,8 +340,11 @@ impl RpmApp {
                         self.state.set_status(msg, false);
                         continue;
                     }
-                    self.state.inspect.results = text;
-                    self.state.inspect.set_manifest(vault_path, manifest);
+                    let inspect = &mut self.state.inspect;
+                    // The list of files says more, so the details stay closed.
+                    let show = manifest.is_empty();
+                    inspect.set_results(vault_path.clone(), text, show);
+                    inspect.set_manifest(vault_path, manifest);
                     self.state.set_status(status, false);
                     completed_transfer = true;
                 }
@@ -354,7 +354,7 @@ impl RpmApp {
                     // The listed health and journals describe the files before this change.
                     self.state.audit.report = None;
                     self.state.audit.status = None;
-                    self.state.inspect.results = text.clone();
+                    self.show_check_result(vault_path.clone(), text.clone());
                     self.state.last_action = Some(LastCompletedAction {
                         tab: Tab::Inspect,
                         summary: text.clone(),
@@ -368,6 +368,7 @@ impl RpmApp {
                     text,
                     ok,
                     sha256_only,
+                    vault_path,
                 } => {
                     let was_queued = self.state.active_queue_job.take().is_some();
                     self.state.active_queue_job_kind = None;
@@ -377,8 +378,7 @@ impl RpmApp {
                     }
                     self.state.finish_active_job();
                     self.cancel.store(false, Ordering::Relaxed);
-                    self.state.inspect.results = text;
-                    self.state.inspect.reset_manifest();
+                    self.show_check_result(vault_path, text);
                     if was_queued {
                         if !sha256_only && !ok {
                             self.state.queue_failed += 1;
@@ -1101,7 +1101,7 @@ impl RpmApp {
             Tab::Decrypt => tabs::decrypt::ui(ui, ctx, &mut self.state, &self.tx, &self.cancel),
             Tab::Inspect => tabs::inspect::ui(ui, ctx, &mut self.state, &self.tx, &self.cancel),
             Tab::Rekey => tabs::rekey::ui(ui, ctx, &mut self.state, &self.tx, &self.cancel),
-            Tab::Password => tabs::password::ui(ui, ctx, &mut self.state),
+            Tab::Password => tabs::tools::ui(ui, ctx, &mut self.state, &self.tx, &self.cancel),
             Tab::Settings => tabs::settings::ui_with_worker(
                 ui,
                 ctx,
@@ -1219,8 +1219,8 @@ pub(crate) mod preview_tests {
             .selected_paths
             .extend(["z.txt".into(), "a.txt".into()]);
         tabs::update::send_selected(&mut app.state);
-        assert!(app.state.update.open_requested);
-        assert_eq!(app.state.update.vault_path, "selected.vault");
+        assert!(app.state.update.open && app.state.update.scroll_to);
+        assert_eq!(app.state.inspect.vault(), Path::new("selected.vault"));
         assert_eq!(app.state.update.remove_paths_text, "a.txt\nz.txt");
         app.state.inspect.selected_paths.insert(" a.txt".into());
         tabs::update::send_selected(&mut app.state);
@@ -1246,7 +1246,7 @@ pub(crate) mod preview_tests {
         for loaded in [false, true] {
             let mut app = isolated_app();
             let first = PathBuf::from("backup.vault.001");
-            app.state.update.vault_path = "backup.vault.002".into();
+            app.state.inspect.vault_path = "backup.vault.002".into();
             if loaded {
                 app.state.inspect.manifest_vault = Some(first.clone());
             }
@@ -1275,11 +1275,8 @@ pub(crate) mod preview_tests {
             app.drain_updates(&ctx);
             assert!(!app.state.busy);
             assert_eq!(app.state.progress, 0.75);
-            assert_eq!(Path::new(&app.state.update.vault_path), first);
+            assert_eq!(Path::new(&app.state.inspect.vault_path), first);
             assert!(app.state.inspect.manifest_vault.is_none());
-            if loaded {
-                assert_eq!(Path::new(&app.state.inspect.vault_path), first);
-            }
             assert_eq!(app.state.last_action.as_ref().unwrap().reveal_path, first);
         }
     }
@@ -1319,19 +1316,19 @@ pub(crate) mod preview_tests {
             app.state.config.notify_on_complete = false;
             app.state.inspect.set_manifest(vault.clone(), meta.files);
             let fill = |app: &mut RpmApp| {
-                let u = &mut app.state.update;
-                u.vault_path = vault.display().to_string();
+                let (u, key) = (&mut app.state.update, &mut app.state.inspect);
+                key.vault_path = vault.display().to_string();
                 u.add_sources = vec![b.clone()];
                 u.remove_paths_text = "a".into();
                 if mode == "recovery" {
-                    u.use_recovery = true;
-                    u.recovery_phrase.push_str(&phrase);
+                    key.use_recovery = true;
+                    key.recovery_phrase.push_str(&phrase);
                     u.new_password.push_str("new");
                     u.confirm_new_password.push_str("new");
                     u.allow_weak_password = true;
                     u.wipe_added_sources = true;
                 } else {
-                    u.password.push_str("unlock");
+                    key.password.push_str("unlock");
                     if mode == "keep" {
                         u.keep_existing_recovery = true;
                         u.keep_recovery_phrase.push_str(&phrase);
@@ -1383,7 +1380,7 @@ pub(crate) mod preview_tests {
             };
             assert!(app.state.update.recovery_prompt.is_none());
             assert!(
-                app.state.update.password.is_empty()
+                app.state.inspect.secret_missing()
                     && app.state.update.keep_recovery_phrase.is_empty()
                     && app.state.update.new_password.is_empty()
             );
@@ -2072,7 +2069,7 @@ pub(crate) mod preview_tests {
         s.rekey.show_password = true;
         s.diff.show_password_a = true;
         s.diff.show_password_b = true;
-        s.update.show_password = true;
+        s.rekey.show_new_password = true;
         s.update.show_new_password = true;
         s.clear_sensitive_session(crate::state::SessionClearReason::ManualPanic);
         assert!(![
@@ -2083,7 +2080,7 @@ pub(crate) mod preview_tests {
             s.rekey.show_password,
             s.diff.show_password_a,
             s.diff.show_password_b,
-            s.update.show_password,
+            s.rekey.show_new_password,
             s.update.show_new_password,
         ]
         .contains(&true));
@@ -2161,6 +2158,7 @@ pub(crate) mod preview_tests {
                     text: "INTEGRITY OK".into(),
                     ok: true,
                     sha256_only: false,
+                    vault_path: "a.vault".into(),
                 },
                 WorkerUpdate::AuditDone(Default::default()),
                 WorkerUpdate::DiffDone {
@@ -2562,6 +2560,7 @@ pub(crate) mod preview_tests {
                 text: "LEAKED INTEGRITY".into(),
                 ok: true,
                 sha256_only: false,
+                vault_path: "a.vault".into(),
             },
             WorkerUpdate::EncryptDone {
                 status: "LEAKED ENC".into(),
@@ -3341,6 +3340,61 @@ pub(crate) mod preview_tests {
         out
     }
 
+    /// The password and the keyfile stand in two equal columns, or one below the other, and the
+    /// buttons of the vault card share one row.
+    fn vault_form_failures(
+        tab: Tab,
+        grouped: &std::collections::BTreeMap<&'static str, Vec<theme::FormWidgetMetric>>,
+        words: bool,
+        what: &str,
+    ) -> Vec<String> {
+        let mut out = Vec::new();
+        let near = |a: f32, b: f32| (a - b).abs() <= 0.5;
+        let get = |group: &str| grouped.get(group).map(Vec::as_slice).unwrap_or(&[]);
+        let (group, card) = match tab {
+            Tab::Decrypt => ("decrypt_creds", 0),
+            Tab::Inspect => ("inspect_top", 3),
+            Tab::Rekey => ("rekey_old", 1),
+            _ => return out,
+        };
+        if words && tab != Tab::Rekey {
+            if get("words").len() != 1 || !get(group).is_empty() {
+                out.push(format!("no field for the words ({what})"));
+            }
+        } else if let [password, eye, keyfile, button] = get(group) {
+            let (a, b, button) = (password.rect, keyfile.rect, button.rect);
+            if !near(a.width(), button.max.x - b.min.x)
+                || !near(a.height(), b.height())
+                || !(near(a.min.y, b.min.y) || near(a.min.x, b.min.x))
+            {
+                out.push(format!("{group} is uneven ({what}): {a:?} vs {b:?}"));
+            }
+            if !a.contains_rect(eye.rect) {
+                out.push(format!("{group}: the eye left its field ({what})"));
+            }
+            if button.min.x <= b.max.x
+                || !near(button.height(), b.height())
+                || !near(button.center().y, b.center().y)
+            {
+                out.push(format!("{group}: the keyfile button is off ({what})"));
+            }
+        } else {
+            out.push(format!("{group} is incomplete ({what})"));
+        }
+        let buttons = get("vault_card");
+        let same_row = |m: &theme::FormWidgetMetric| {
+            near(m.rect.center().y, buttons[0].rect.center().y)
+                && near(m.rect.height(), buttons[0].rect.height())
+        };
+        if buttons.len() != card || !buttons.iter().all(same_row) {
+            out.push(format!("the vault card is uneven ({what}): {buttons:?}"));
+        }
+        if get("page_main").len() != 1 {
+            out.push(format!("not one main button ({what})"));
+        }
+        out
+    }
+
     #[test]
     fn input_boxes_and_action_buttons_stay_symmetric_and_contained_across_tabs() {
         use std::collections::BTreeMap;
@@ -3420,8 +3474,11 @@ pub(crate) mod preview_tests {
             if show_pw {
                 app.state.inspect.view_mode = crate::explorer::ManifestViewMode::Flat;
             }
-            app.state.split_join.force_open_for_test = true;
+            app.state.split_join.open = true;
+            app.state.diff.open = true;
 
+            app.state.update.open = true;
+            app.state.decrypt.show_options = true;
             app.state.rekey.vault_path = long_path.display().to_string();
             app.state.rekey.current_keyfile = Some(long_path.clone());
             app.state.rekey.keep_same_keyfile = false;
@@ -3495,16 +3552,15 @@ pub(crate) mod preview_tests {
 
                 // Verify expected groups & widget counts per tab
                 let expected_counts: &[(&'static str, usize, usize)] = match tab {
-                    Tab::Decrypt => &[("decrypt_creds", 2, 2)],
-                    Tab::Inspect => &[
-                        ("inspect_top", 2, 2),
-                        ("inspect_extract", 1, 1),
+                    Tab::Decrypt => &[("decrypt_out", 1, 1)],
+                    Tab::Inspect => &[("inspect_extract", 1, 1), ("inspect_update", 1, 1)],
+                    Tab::Rekey => &[("rekey_new_kf", 1, 1)],
+                    Tab::Password => &[
                         ("diff_vault_a", 2, 2),
                         ("diff_vault_b", 2, 2),
                         ("inspect_split_join", 4, 4),
                     ],
-                    Tab::Rekey => &[("rekey_form", 4, 2)],
-                    Tab::Encrypt | Tab::Password | Tab::Settings => &[],
+                    Tab::Encrypt | Tab::Settings => &[],
                 };
 
                 for &(group, exp_inputs, exp_buttons) in expected_counts {
@@ -3592,9 +3648,10 @@ pub(crate) mod preview_tests {
                     }
                 }
 
-                // Side-by-side Vault Diff A and B must have identical input and button widths,
-                // and Inspect's top card and Selective Extract output row must share left/right edges.
-                if tab == Tab::Inspect {
+                let what = format!("{tab:?} {lang:?} @{viewport_w} scale={scale_pct}%");
+                failures.extend(vault_form_failures(tab, &grouped, false, &what));
+                // Side-by-side Vault Diff A and B must have identical input and button widths.
+                if tab == Tab::Password {
                     if let (Some(a), Some(b)) =
                         (grouped.get("diff_vault_a"), grouped.get("diff_vault_b"))
                     {
@@ -3602,22 +3659,9 @@ pub(crate) mod preview_tests {
                         let b_in = b.iter().find(|m| !m.is_button).unwrap().rect;
                         if (a_in.width() - b_in.width()).abs() > 0.5 {
                             failures.push(format!(
-                                "Inspect diff_vault_a width {:.1} != diff_vault_b width {:.1} ({lang:?} @{viewport_w} scale={scale_pct}%)",
+                                "diff_vault_a width {:.1} != diff_vault_b width {:.1} ({lang:?} @{viewport_w} scale={scale_pct}%)",
                                 a_in.width(),
                                 b_in.width()
-                            ));
-                        }
-                    }
-                    if let (Some(top), Some(ext)) =
-                        (grouped.get("inspect_top"), grouped.get("inspect_extract"))
-                    {
-                        let top_in = top.iter().find(|m| !m.is_button).unwrap().rect;
-                        let ext_in = ext.iter().find(|m| !m.is_button).unwrap().rect;
-                        if (top_in.min.x - ext_in.min.x).abs() > 0.5
-                            || (top_in.width() - ext_in.width()).abs() > 0.5
-                        {
-                            failures.push(format!(
-                                "Inspect top ({top_in:?}) vs extract ({ext_in:?}) misaligned ({lang:?} @{viewport_w} scale={scale_pct}%)"
                             ));
                         }
                     }
@@ -3824,10 +3868,11 @@ pub(crate) mod preview_tests {
             app.state.diff.use_recovery_b = !use_recovery;
             app.state.diff.vault_a_path = long_unbreakable_path.display().to_string();
             app.state.diff.vault_b_path = long_unbreakable_path.display().to_string();
-            app.state.split_join.force_open_for_test = true;
-            app.state.shamir.force_open_for_test = true;
+            app.state.split_join.open = true;
+            app.state.diff.open = true;
+            app.state.shamir.open = true;
             app.state.encrypt.show_options = true;
-            app.state.decrypt.filter_force_open_for_test = true;
+            app.state.decrypt.show_options = true;
             app.state.encrypt.exclude_patterns_text = "*.log,cache/".repeat(45);
             app.state.decrypt.only_filter_text = "docs/**/*.md".repeat(45);
             if folder_mode {
@@ -3854,7 +3899,7 @@ pub(crate) mod preview_tests {
                         ..Default::default()
                     },
                 });
-                app.state.audit.force_open_for_test = true;
+                app.state.audit.open = true;
                 app.state.audit.target_dir = long_unbreakable_path.display().to_string();
                 app.state.audit.report = Some(rpm_storage::AuditReport {
                     scanned_count: 200,
@@ -3882,13 +3927,17 @@ pub(crate) mod preview_tests {
                     .set_target_b_kind(crate::state::DiffTargetKind::LocalFolder);
                 app.state.diff.folder_b = long_unbreakable_path.display().to_string();
             }
-            app.state.update.force_open_for_test = true;
-            app.state.update.vault_path = long_unbreakable_path.display().to_string();
+            app.state.update.open = true;
             app.state.update.output_path = long_unbreakable_path.display().to_string();
             app.state.update.add_sources = vec![long_unbreakable_path.clone()];
             app.state.update.remove_paths_text = long_manifest_path.clone();
             app.state.update.last_summary = long_manifest_path.clone();
-            app.state.update.use_recovery = folder_mode;
+            app.state.update.keep_existing_recovery = folder_mode;
+            app.state.inspect.set_results(
+                long_unbreakable_path.clone(),
+                format!("REPORT\nName : {long_manifest_path}\n\n{long_manifest_path}"),
+                true,
+            );
             app.state.shamir.split_phrase =
                 rpm_core::entropy_to_mnemonic(&rpm_core::generate_recovery_entropy())
                     .unwrap()
@@ -3979,12 +4028,14 @@ pub(crate) mod preview_tests {
                     assert_eq!(grouped["settings_controls"].len(), 9);
                 }
                 if tab == Tab::Inspect {
-                    let group = &grouped["inspect_update"];
-                    let rows = if folder_mode { 4 } else { 3 };
-                    assert_eq!(group.iter().filter(|m| !m.is_button).count(), rows);
-                    assert_eq!(group.iter().filter(|m| m.is_button).count(), rows);
+                    assert_eq!(grouped["inspect_update"].len(), 2);
+                    assert_eq!(grouped["update_main"].len(), 1);
+                    let new_password = grouped.get("update_new").map_or(0, Vec::len);
+                    assert_eq!(new_password, if use_recovery { 3 } else { 0 });
                 }
-                if tab == Tab::Inspect && folder_mode {
+                let what = format!("{tab:?} {lang:?} @{viewport_w} scale={scale_pct}%");
+                failures.extend(vault_form_failures(tab, &grouped, use_recovery, &what));
+                if tab == Tab::Password && folder_mode {
                     assert_eq!(grouped["inspect_audit"].len(), 2);
                     assert_eq!(grouped["diff_vault_b"].len(), 2);
                     for (a, b) in grouped["diff_vault_a"].iter().zip(&grouped["diff_vault_b"]) {
@@ -4000,15 +4051,14 @@ pub(crate) mod preview_tests {
                     failures.extend(encrypt_form_failures(&grouped, true, &what));
                 }
                 for group in [
-                    "decrypt_creds",
-                    "inspect_top",
+                    "decrypt_out",
                     "inspect_extract",
                     "inspect_update",
                     "diff_vault_a",
                     "diff_vault_b",
                     "inspect_split_join",
                     "inspect_audit",
-                    "rekey_form",
+                    "rekey_new_kf",
                 ] {
                     if let Some(items) = grouped.get(group) {
                         let inputs: Vec<egui::Rect> = items
@@ -4074,19 +4124,13 @@ pub(crate) mod preview_tests {
                     })
                 });
                 out.textures_delta.clear();
-                let top_inputs: Vec<egui::Rect> = metrics
-                    .iter()
-                    .filter(|m| m.group == "inspect_top" && !m.is_button)
-                    .map(|m| m.rect)
-                    .collect();
-                if top_inputs.len() != 2
-                    || (top_inputs[0].min.x - top_inputs[1].min.x).abs() > 0.5
-                    || (top_inputs[0].width() - top_inputs[1].width()).abs() > 0.5
-                {
-                    failures.push(format!(
-                        "Inspect recovery->password toggle broke symmetry ({lang:?} @{viewport_w} scale={scale_pct}%): {top_inputs:?}"
-                    ));
+                let mut grouped: BTreeMap<&'static str, Vec<theme::FormWidgetMetric>> =
+                    BTreeMap::new();
+                for m in metrics {
+                    grouped.entry(m.group).or_default().push(m);
                 }
+                let what = format!("back to the password {lang:?} @{viewport_w} {scale_pct}%");
+                failures.extend(vault_form_failures(Tab::Inspect, &grouped, false, &what));
             }
         }
 

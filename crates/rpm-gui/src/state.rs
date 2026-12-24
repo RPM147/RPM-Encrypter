@@ -515,6 +515,7 @@ pub enum WorkerUpdate {
         sha256_only: bool,
         text: String,
         ok: bool,
+        vault_path: PathBuf,
     },
     AuditDone(rpm_storage::AuditReport),
     KdfBenchmarkDone {
@@ -700,8 +701,8 @@ pub struct ShamirToolFields {
     pub combine_result: Zeroizing<String>,
     pub status: Option<String>,
     pub status_error: bool,
-    #[cfg(test)]
-    pub(crate) force_open_for_test: bool,
+    /// The card of this tool is open.
+    pub open: bool,
 }
 impl Default for ShamirToolFields {
     fn default() -> Self {
@@ -716,8 +717,7 @@ impl Default for ShamirToolFields {
             combine_result: Zeroizing::new(String::new()),
             status: None,
             status_error: false,
-            #[cfg(test)]
-            force_open_for_test: false,
+            open: false,
         }
     }
 }
@@ -829,14 +829,10 @@ pub struct UpdateRecoveryPrompt {
     pub(crate) request: UpdateRetryRequest,
 }
 
+/// Changes to the vault that is open for inspection. It is unlocked with the fields of
+/// [`InspectFields`].
 pub struct UpdateFields {
-    pub vault_path: String,
     pub output_path: String,
-    pub use_recovery: bool,
-    pub password: String,
-    pub show_password: bool,
-    pub recovery_phrase: String,
-    pub keyfile: Option<PathBuf>,
     pub new_password: String,
     pub confirm_new_password: String,
     pub show_new_password: bool,
@@ -854,21 +850,16 @@ pub struct UpdateFields {
     pub wipe_added_sources: bool,
     pub last_summary: String,
     pub recovery_prompt: Option<UpdateRecoveryPrompt>,
-    pub(crate) open_requested: bool,
-    #[cfg(test)]
-    pub(crate) force_open_for_test: bool,
+    /// The card is open.
+    pub open: bool,
+    /// Bring the card into view once.
+    pub(crate) scroll_to: bool,
 }
 
 impl Default for UpdateFields {
     fn default() -> Self {
         Self {
-            vault_path: String::new(),
             output_path: String::new(),
-            use_recovery: false,
-            password: new_secret_string(),
-            show_password: false,
-            recovery_phrase: new_recovery_string(),
-            keyfile: None,
             new_password: new_secret_string(),
             confirm_new_password: new_secret_string(),
             show_new_password: false,
@@ -886,21 +877,17 @@ impl Default for UpdateFields {
             wipe_added_sources: false,
             last_summary: String::new(),
             recovery_prompt: None,
-            open_requested: false,
-            #[cfg(test)]
-            force_open_for_test: false,
+            open: false,
+            scroll_to: false,
         }
     }
 }
 
 impl UpdateFields {
     pub(crate) fn scrub_credentials(&mut self) {
-        scrub_secret_string(&mut self.password);
         scrub_secret_string(&mut self.new_password);
         scrub_secret_string(&mut self.confirm_new_password);
-        scrub_recovery_string(&mut self.recovery_phrase);
         scrub_recovery_string(&mut self.keep_recovery_phrase);
-        self.show_password = false;
         self.show_new_password = false;
         self.allow_weak_password = false;
         self.pw_strength_cache.clear();
@@ -911,18 +898,14 @@ impl UpdateFields {
         self.recovery_prompt.is_some()
             || self.pw_strength_cache.cached.is_some()
             || !self.add_sources.is_empty()
-            || self.keyfile.is_some()
             || [
-                &self.password,
                 &self.new_password,
                 &self.confirm_new_password,
-                &self.recovery_phrase,
                 &self.keep_recovery_phrase,
                 &self.remove_paths_text,
                 &self.last_summary,
                 &self.dest_prefix,
                 &self.exclude_patterns_text,
-                &self.vault_path,
                 &self.output_path,
             ]
             .iter()
@@ -937,7 +920,6 @@ impl Drop for UpdateFields {
         self.last_summary.zeroize();
         self.dest_prefix.zeroize();
         self.exclude_patterns_text.zeroize();
-        self.vault_path.zeroize();
         self.output_path.zeroize();
     }
 }
@@ -1145,8 +1127,8 @@ impl Drop for EncryptFields {
 
 pub struct DecryptFields {
     pub only_filter_text: String,
-    #[cfg(test)]
-    pub(crate) filter_force_open_for_test: bool,
+    /// The options of the form are open.
+    pub show_options: bool,
     pub vaults: Vec<PathBuf>,
     pub keyfile: Option<PathBuf>,
     pub use_recovery: bool,
@@ -1187,7 +1169,12 @@ pub struct InspectFields {
     pub password: String,
     pub show_password: bool,
     pub recovery_phrase: String,
+    /// Details or the result of a check, and the vault they are about.
     pub results: String,
+    pub results_vault: Option<PathBuf>,
+    pub show_results: bool,
+    /// Bring the result into view once.
+    pub(crate) scroll_to_results: bool,
     pub manifest: Vec<FileManifestEntry>,
     pub manifest_vault: Option<PathBuf>,
     pub selected_paths: HashSet<String>,
@@ -1202,12 +1189,6 @@ pub struct InspectFields {
 
 impl Default for InspectFields {
     fn default() -> Self {
-        Self::new(i18n::strings(AppLanguage::default()))
-    }
-}
-
-impl InspectFields {
-    fn new(s: &Strings) -> Self {
         Self {
             explorer: Default::default(),
             preview: None,
@@ -1219,7 +1200,10 @@ impl InspectFields {
             password: new_secret_string(),
             show_password: false,
             recovery_phrase: new_recovery_string(),
-            results: s.ins_default_results.into(),
+            results: String::new(),
+            results_vault: None,
+            show_results: false,
+            scroll_to_results: false,
             manifest: Vec::new(),
             manifest_vault: None,
             selected_paths: HashSet::new(),
@@ -1231,6 +1215,37 @@ impl InspectFields {
             tree_id_epoch: 0,
             extract_output_dir: String::new(),
         }
+    }
+}
+
+impl InspectFields {
+    /// The vault whose files are listed, or else the chosen one.
+    pub fn vault(&self) -> PathBuf {
+        self.manifest_vault
+            .clone()
+            .unwrap_or_else(|| PathBuf::from(self.vault_path.trim()))
+    }
+
+    pub fn secret_missing(&self) -> bool {
+        if self.use_recovery {
+            self.recovery_phrase.trim().is_empty()
+        } else {
+            self.password.is_empty()
+        }
+    }
+
+    pub fn set_results(&mut self, vault: PathBuf, text: String, show: bool) {
+        self.clear_results();
+        self.results = text;
+        self.results_vault = Some(vault);
+        self.show_results = show;
+    }
+
+    pub fn clear_results(&mut self) {
+        self.results.zeroize();
+        self.results_vault = None;
+        self.show_results = false;
+        self.scroll_to_results = false;
     }
 
     pub fn clear_preview(&mut self) {
@@ -1350,6 +1365,7 @@ impl InspectFields {
 impl Drop for InspectFields {
     fn drop(&mut self) {
         self.reset_manifest();
+        self.clear_results();
         self.password.zeroize();
         self.recovery_phrase.zeroize();
     }
@@ -1362,8 +1378,8 @@ pub struct AuditFields {
     pub report: Option<rpm_storage::AuditReport>,
     pub status: Option<String>,
     pub status_is_error: bool,
-    #[cfg(test)]
-    pub(crate) force_open_for_test: bool,
+    /// The card of this tool is open.
+    pub open: bool,
 }
 impl Default for AuditFields {
     fn default() -> Self {
@@ -1374,8 +1390,7 @@ impl Default for AuditFields {
             report: None,
             status: None,
             status_is_error: false,
-            #[cfg(test)]
-            force_open_for_test: false,
+            open: false,
         }
     }
 }
@@ -1441,6 +1456,8 @@ pub struct DiffFields {
     pub show_password_b: bool,
     pub recovery_phrase_b: String,
     pub results: String,
+    /// The card of this tool is open.
+    pub open: bool,
 }
 
 impl DiffFields {
@@ -1481,6 +1498,7 @@ pub struct RekeyFields {
     pub new_password: String,
     pub confirm_password: String,
     pub show_password: bool,
+    pub show_new_password: bool,
     pub allow_weak_new_password: bool,
     pub new_pw_strength_cache: PasswordStrengthCache,
 }
@@ -1608,8 +1626,8 @@ pub struct SplitJoinFields {
     pub join_output_path: String,
     /// The exact path whose replacement was confirmed in the save dialog.
     pub join_overwrite: Option<PathBuf>,
-    #[cfg(test)]
-    pub(crate) force_open_for_test: bool,
+    /// The card of this tool is open.
+    pub open: bool,
 }
 
 impl Default for SplitJoinFields {
@@ -1622,8 +1640,7 @@ impl Default for SplitJoinFields {
             join_part_path: String::new(),
             join_output_path: String::new(),
             join_overwrite: None,
-            #[cfg(test)]
-            force_open_for_test: false,
+            open: false,
         }
     }
 }
@@ -1645,6 +1662,8 @@ pub struct AppState {
     pub config_unreadable: bool,
     pub shell_status: ShellIntegrationStatus,
     pub show_shell_install_modal: bool,
+    /// Put the cursor into the password field of the page once.
+    pub(crate) focus_secret: bool,
     pub expensive_kdf_prompt: Option<ExpensiveKdfPrompt>,
     pub clipboard_deadline: Option<Instant>,
     /// Attempts left when another program keeps the clipboard locked.
@@ -1750,6 +1769,7 @@ impl AppState {
                 command_preview: String::new(),
             },
             show_shell_install_modal: false,
+            focus_secret: false,
             expensive_kdf_prompt: None,
             clipboard_deadline: None,
             clipboard_retries: 0,
@@ -1811,8 +1831,7 @@ impl AppState {
             },
             decrypt: DecryptFields {
                 only_filter_text: String::new(),
-                #[cfg(test)]
-                filter_force_open_for_test: false,
+                show_options: false,
                 vaults: Vec::new(),
                 keyfile: None,
                 use_recovery: false,
@@ -1821,7 +1840,7 @@ impl AppState {
                 recovery_phrase: new_recovery_string(),
                 output_dir: String::new(),
             },
-            inspect: InspectFields::new(s),
+            inspect: InspectFields::default(),
             update: UpdateFields::default(),
             audit: AuditFields::default(),
             diff: DiffFields {
@@ -1842,7 +1861,8 @@ impl AppState {
                 password_b: new_secret_string(),
                 show_password_b: false,
                 recovery_phrase_b: new_recovery_string(),
-                results: s.diff_default_results.into(),
+                results: String::new(),
+                open: false,
             },
             shamir: ShamirToolFields::default(),
             split_join: SplitJoinFields::default(),
@@ -1855,6 +1875,7 @@ impl AppState {
                 new_password: new_secret_string(),
                 confirm_password: new_secret_string(),
                 show_password: false,
+                show_new_password: false,
                 allow_weak_new_password: false,
                 new_pw_strength_cache: PasswordStrengthCache::default(),
             },
@@ -2163,6 +2184,7 @@ impl AppState {
 
     pub fn clear_rekey_secrets(&mut self) {
         self.rekey.show_password = false;
+        self.rekey.show_new_password = false;
         scrub_secret_string(&mut self.rekey.current_password);
         scrub_secret_string(&mut self.rekey.new_password);
         scrub_secret_string(&mut self.rekey.confirm_password);
@@ -2177,13 +2199,6 @@ impl AppState {
     }
 
     pub fn has_sensitive_session_data(&self) -> bool {
-        let inspect_non_default = !self.inspect.results.is_empty()
-            && self.inspect.results != i18n::TR.ins_default_results
-            && self.inspect.results != i18n::EN.ins_default_results;
-        let diff_non_default = !self.diff.results.is_empty()
-            && self.diff.results != i18n::TR.diff_default_results
-            && self.diff.results != i18n::EN.diff_default_results;
-
         !self.encrypt.password.is_empty()
             || !self.encrypt.confirm_password.is_empty()
             || !self.encrypt.hidden_password.is_empty()
@@ -2201,7 +2216,7 @@ impl AppState {
             || self.inspect.preview_pending.is_some()
             || !self.inspect.manifest.is_empty()
             || self.inspect.manifest_vault.is_some()
-            || inspect_non_default
+            || !self.inspect.results.is_empty()
             || !self.diff.password_a.is_empty()
             || !self.diff.recovery_phrase_a.is_empty()
             || !self.diff.password_b.is_empty()
@@ -2212,7 +2227,7 @@ impl AppState {
             || !self.diff.folder_b.is_empty()
             || self.diff.last_diff.is_some()
             || self.pwgen.last_keyfile_path.is_some()
-            || diff_non_default
+            || !self.diff.results.is_empty()
             || !self.rekey.current_password.is_empty()
             || !self.rekey.new_password.is_empty()
             || !self.rekey.confirm_password.is_empty()
@@ -2261,10 +2276,8 @@ impl AppState {
         self.clear_preview_and_busy();
         self.show_shell_install_modal = false;
         self.expensive_kdf_prompt = None;
-        let s = self.strings();
         self.inspect.reset_manifest();
-        self.inspect.results = s.ins_default_results.into();
-        self.diff.results = s.diff_default_results.into();
+        self.inspect.clear_results();
         self.logs.clear();
         self.job_queue.clear();
         self.queue_paused = false;
@@ -2272,6 +2285,7 @@ impl AppState {
         self.queue_failed = 0;
         self.last_action = None;
         self.last_activity = Instant::now();
+        let s = self.strings();
         let msg = match reason {
             SessionClearReason::ManualPanic => s.status_session_cleared_panic,
             SessionClearReason::IdleTimeout => s.status_session_cleared_idle,
@@ -2622,10 +2636,28 @@ impl AppState {
         had_any
     }
 
+    /// Take another vault for inspection. Nothing that belongs to the last one stays, above all
+    /// not its list of files to delete.
+    pub fn set_inspect_vault(&mut self, vault: &Path) {
+        self.clear_preview_and_busy();
+        self.inspect.reset_manifest();
+        let path = vault.display().to_string();
+        if self.inspect.vault_path == path {
+            return;
+        }
+        self.inspect.vault_path = path;
+        self.inspect.clear_results();
+        // An update that waits for its confirmation has its own copy of everything.
+        let prompt = self.update.recovery_prompt.take();
+        self.update = UpdateFields::default();
+        self.update.recovery_prompt = prompt;
+    }
+
     pub fn select_tab(&mut self, tab: Tab) {
         if tab != Tab::Inspect {
             self.clear_preview_and_busy();
         }
+        self.focus_secret = false;
         self.active_tab = tab;
     }
 
@@ -2779,9 +2811,7 @@ impl AppState {
             Tab::Inspect => {
                 if let Some(first) = paths.into_iter().next() {
                     self.select_tab(Tab::Inspect);
-                    self.inspect.vault_path = first.display().to_string();
-                    self.clear_preview_and_busy();
-                    self.inspect.reset_manifest();
+                    self.set_inspect_vault(&first);
                 }
             }
             Tab::Rekey => {
@@ -2867,16 +2897,6 @@ impl AppState {
     pub fn set_language(&mut self, lang: AppLanguage) {
         self.config.language = lang;
         let s = i18n::strings(lang);
-        if self.inspect.results == i18n::TR.ins_default_results
-            || self.inspect.results == i18n::EN.ins_default_results
-        {
-            self.inspect.results = s.ins_default_results.into();
-        }
-        if self.diff.results == i18n::TR.diff_default_results
-            || self.diff.results == i18n::EN.diff_default_results
-        {
-            self.diff.results = s.diff_default_results.into();
-        }
         self.set_status(s.status_ready, false);
     }
 

@@ -1,14 +1,14 @@
-//! Streaming update controls and pre-publication recovery confirmation.
+//! Add files to the vault of the Inspect page or delete some of its files. The password fields of
+//! that page unlock it.
 use std::path::{Path, PathBuf};
 use std::sync::{atomic::AtomicBool, mpsc, Arc};
 
 use eframe::egui;
-use rpm_storage::{PathFilterConfig, RecoverySheetInfo};
+use rpm_storage::{config::AppLanguage, PathFilterConfig, RecoverySheetInfo};
 use zeroize::{Zeroize, Zeroizing};
 
 use super::{encrypt, shamir};
 use crate::i18n::Strings;
-use crate::icons::Icon;
 use crate::state::{
     AppState, RecoveryPrompt, UpdateFields, UpdateRecoveryPrompt, UpdateRetryRequest, WorkerUpdate,
 };
@@ -47,16 +47,6 @@ pub(crate) fn send_selected(state: &mut AppState) {
         return;
     }
     paths.sort_unstable();
-    let vault = state
-        .inspect
-        .manifest_vault
-        .as_ref()
-        .map(|p| p.display().to_string())
-        .unwrap_or_else(|| state.inspect.vault_path.clone());
-    if state.update.vault_path != vault {
-        state.update = UpdateFields::default();
-        state.update.vault_path = vault;
-    }
     state.update.remove_paths_text.zeroize();
     for path in paths {
         if !state.update.remove_paths_text.is_empty() {
@@ -67,99 +57,167 @@ pub(crate) fn send_selected(state: &mut AppState) {
             .remove_paths_text
             .push_str(&literal_selector(path));
     }
-    state.update.open_requested = true;
+    state.update.open = true;
+    state.update.scroll_to = true;
     state.set_status(s.upd_sent, false);
 }
 
-fn password_row(
-    ui: &mut egui::Ui,
-    form: &theme::FormLayout,
-    s: &Strings,
-    label: &str,
-    text: &mut String,
-    show: &mut bool,
-) -> bool {
-    form.row(ui, label, |ui| {
-        let changed =
-            theme::form_secret_edit(ui, GROUP, text, form.field_w, form.row_h, !*show).changed();
-        theme::reveal_button(ui, GROUP, show, s, form.row_h);
-        changed
-    })
+fn removal_lines(u: &UpdateFields) -> impl Iterator<Item = &str> {
+    u.remove_paths_text
+        .lines()
+        .map(str::trim)
+        .filter(|p| !p.is_empty())
 }
 
-fn path_row(
-    ui: &mut egui::Ui,
-    form: &theme::FormLayout,
-    s: &Strings,
-    path: &mut String,
-    output: bool,
-) {
-    form.row(ui, if output { s.upd_output } else { s.lbl_vault }, |ui| {
-        let resp = theme::form_text_edit(ui, GROUP, path, form.field_w, form.row_h, false);
-        theme::clear_text_edit_undoer(ui.ctx(), resp.id);
-        if theme::form_action_button(ui, GROUP, Icon::Folder, s.btn_browse, form.row_h).clicked() {
-            let dialog = rfd::FileDialog::new();
-            let picked = if output {
-                dialog.save_file()
-            } else {
-                dialog
-                    .add_filter("RPM Vault", &["vault", "001"])
-                    .add_filter("All Files", &["*"])
-                    .pick_file()
-            };
-            if let Some(p) = picked {
-                path.zeroize();
-                *path = p.display().to_string();
-            }
-        }
-    });
+/// What the update does: "2 to add  ·  1 to delete".
+fn summary(u: &UpdateFields, lang: AppLanguage) -> String {
+    let (add, remove) = (u.add_sources.len(), removal_lines(u).count());
+    let mut parts = Vec::new();
+    if add > 0 {
+        parts.push(match lang {
+            AppLanguage::Tr => format!("{add} eklenecek"),
+            AppLanguage::En => format!("{add} to add"),
+        });
+    }
+    if remove > 0 {
+        parts.push(match lang {
+            AppLanguage::Tr => format!("{remove} silinecek"),
+            AppLanguage::En => format!("{remove} to delete"),
+        });
+    }
+    parts.join("  ·  ")
 }
 
-fn additions(ui: &mut egui::Ui, u: &mut UpdateFields, s: &Strings) {
-    ui.horizontal_wrapped(|ui| {
-        if ui.button(s.btn_add_files).clicked() {
+fn additions(ui: &mut egui::Ui, u: &mut UpdateFields, s: &'static Strings) {
+    let head = ("upd_sources", s.upd_add, None);
+    match super::sources(ui, s, head, &mut u.add_sources) {
+        Some(super::AddSources::Files) => {
             if let Some(files) = rfd::FileDialog::new().pick_files() {
                 u.add_sources.extend(files);
             }
         }
-        if ui.button(s.btn_add_folder).clicked() {
-            if let Some(dir) = rfd::FileDialog::new().pick_folder() {
-                u.add_sources.push(dir);
+        Some(super::AddSources::Folder) => {
+            if let Some(folder) = rfd::FileDialog::new().pick_folder() {
+                u.add_sources.push(folder);
             }
         }
-        if ui.button(s.btn_clear_list).clicked() {
-            u.add_sources.clear();
-            u.wipe_added_sources = false;
-            u.replace_existing = false;
-        }
-    });
+        None => {}
+    }
     if u.add_sources.is_empty() {
+        u.wipe_added_sources = false;
+        u.replace_existing = false;
         return;
     }
-    egui::ScrollArea::vertical()
-        .id_salt("update_sources")
-        .max_height(92.0)
-        .show(ui, |ui| {
-            for path in &u.add_sources {
-                let name = path.display().to_string();
-                ui.add(egui::Label::new(&name).truncate())
-                    .on_hover_text(name);
-            }
-        });
-    ui.label(s.upd_prefix);
-    let resp = ui.add(egui::TextEdit::singleline(&mut u.dest_prefix).desired_width(f32::INFINITY));
-    theme::clear_text_edit_undoer(ui.ctx(), resp.id);
-    theme::check(ui, &mut u.replace_existing, s.upd_replace);
-    ui.collapsing(s.enc_exclude, |ui| {
-        theme::check(ui, &mut u.respect_rpmignore, s.enc_respect_ignore);
-        theme::check(ui, &mut u.use_dev_exclude_preset, s.enc_dev_junk);
-        ui.weak(s.enc_glob_hint);
-        shamir::secret_box(ui, "upd_exclude", &mut u.exclude_patterns_text, 2);
-    });
-    theme::check(ui, &mut u.wipe_added_sources, s.chk_secure_wipe);
-    if u.wipe_added_sources {
-        ui.colored_label(theme::semantic_warn(ui.visuals()), s.wipe_warning_note);
+    theme::columns(
+        ui,
+        u,
+        |ui, u| {
+            theme::named_field(ui, s.upd_prefix, None, |ui, label| {
+                let row_h = theme::form_control_height(ui);
+                let width = ui.available_width().floor();
+                let edit = theme::styled_singleline_edit(&mut u.dest_prefix, width, row_h);
+                let field = ui.add(edit.hint_text(s.upd_prefix_hint));
+                let field = field.labelled_by(label);
+                theme::clear_text_edit_undoer(ui.ctx(), field.id);
+            });
+            theme::named_field(ui, s.opt_exclude, None, |ui, label| {
+                let font = egui::TextStyle::Body;
+                let text = &mut u.exclude_patterns_text;
+                theme::lines_field(ui, label, text, 2, font, s.enc_glob_hint)
+            });
+        },
+        |ui, u| {
+            ui.spacing_mut().item_spacing.y = 2.0;
+            theme::switch_row(ui, &mut u.replace_existing, s.upd_replace, None);
+            theme::switch_row(ui, &mut u.wipe_added_sources, s.chk_secure_wipe, None);
+            theme::switch_row(ui, &mut u.respect_rpmignore, s.enc_respect_ignore, None);
+            let junk = rpm_storage::DEV_OS_EXCLUDE_PRESET.join(", ");
+            let help = Some(junk.as_str());
+            theme::switch_row(ui, &mut u.use_dev_exclude_preset, s.enc_dev_junk, help);
+        },
+    );
+    ui.separator();
+}
+
+/// The keys of the updated vault. They depend on how the old one is unlocked.
+fn new_keys(
+    ui: &mut egui::Ui,
+    u: &mut UpdateFields,
+    with_words: bool,
+    s: &'static Strings,
+    lang: AppLanguage,
+) {
+    if with_words {
+        let password = super::NewPassword {
+            group: "update_new",
+            name: s.lbl_new_pw,
+            password: &mut u.new_password,
+            confirm: &mut u.confirm_new_password,
+            shown: &mut u.show_new_password,
+            cache: &mut u.pw_strength_cache,
+        };
+        let (changed, score) = password.show(ui, s, lang);
+        if changed {
+            u.allow_weak_password = false;
+        }
+        if super::is_weak(score) {
+            super::weak_password_row(ui, &mut u.allow_weak_password, s);
+        }
+        ui.weak(s.upd_reset);
+        return;
     }
+    if theme::switch_row(ui, &mut u.keep_existing_recovery, s.upd_keep, None).changed() {
+        u.keep_recovery_phrase.zeroize();
+    }
+    if u.keep_existing_recovery {
+        theme::named_field(ui, s.words_name, None, |ui, label| {
+            let font = egui::TextStyle::Monospace;
+            let words = &mut u.keep_recovery_phrase;
+            theme::lines_field(ui, label, words, 3, font, s.words_hint)
+        });
+    } else {
+        ui.weak(s.upd_fresh);
+    }
+}
+
+/// Returns whether to start.
+fn form(ui: &mut egui::Ui, state: &mut AppState, s: &'static Strings) -> bool {
+    let lang = state.config.language;
+    let with_words = state.inspect.use_recovery;
+    let u = &mut state.update;
+    additions(ui, u, s);
+    let title = theme::section_title(ui, s.upd_remove);
+    let font = egui::TextStyle::Body;
+    let text = &mut u.remove_paths_text;
+    theme::lines_field(ui, title.id, text, 3, font, s.upd_remove_hint);
+    let label = theme::PathLabel {
+        name: s.upd_output,
+        help: Some(s.upd_note),
+        hint: s.upd_output_hint,
+    };
+    theme::path_field(ui, GROUP, label, &mut u.output_path, s, || {
+        rfd::FileDialog::new()
+            .add_filter("RPM Vault", &["vault"])
+            .add_filter("All Files", &["*"])
+            .save_file()
+    });
+    ui.separator();
+    new_keys(ui, u, with_words, s, lang);
+    ui.separator();
+    if u.wipe_added_sources {
+        let warn = theme::semantic_warn(ui.visuals());
+        theme::notes(ui, &[(warn, s.wipe_warning_note.to_owned())]);
+    }
+    let start = theme::action_row(ui, summary(u, lang), |ui| {
+        let main = ui.add(theme::primary_button(s.upd_start, ui.visuals()));
+        #[cfg(test)]
+        theme::record_form_metric("update_main", true, main.rect);
+        main.clicked()
+    });
+    if !u.last_summary.is_empty() {
+        ui.add(egui::Label::new(&u.last_summary).wrap());
+    }
+    start
 }
 
 pub(super) fn ui(
@@ -170,117 +228,19 @@ pub(super) fn ui(
     cancel: &Arc<AtomicBool>,
 ) {
     let s = state.strings();
-    let lang = state.config.language;
+    let set = summary(&state.update, state.config.language);
     let mut start = false;
-    let u = &mut state.update;
-    theme::section_card(ui, |ui| {
-        let open = std::mem::take(&mut u.open_requested);
-        #[cfg(test)]
-        let open = open || u.force_open_for_test;
-        let header = egui::CollapsingHeader::new(s.upd_heading)
-            .id_salt(GROUP)
-            .default_open(false)
-            .open(open.then_some(true));
-        let response = header.show(ui, |ui| {
-            ui.weak(s.upd_note);
-            ui.add_enabled_ui(
-                !state.busy && u.recovery_prompt.is_none() && state.expensive_kdf_prompt.is_none(),
-                |ui| {
-                    let form = theme::FormLayout::with_action_button(
-                        ui,
-                        ui.available_width(),
-                        &[
-                            s.lbl_vault,
-                            s.lbl_password,
-                            s.lbl_new_pw,
-                            s.lbl_confirm_new,
-                            s.upd_output,
-                        ],
-                        120.,
-                        theme::FORM_MAX_FIELD_WIDTH,
-                    );
-                    path_row(ui, &form, s, &mut u.vault_path, false);
-                    path_row(ui, &form, s, &mut u.output_path, true);
-                    if theme::check(ui, &mut u.use_recovery, s.chk_unlock_rec).changed() {
-                        u.scrub_credentials();
-                    }
-                    if u.use_recovery {
-                        ui.weak(s.lbl_rec_phrase);
-                        shamir::secret_box(ui, "upd_recovery", &mut u.recovery_phrase, 3);
-                        ui.weak(s.upd_reset);
-                        if password_row(
-                            ui,
-                            &form,
-                            s,
-                            s.lbl_new_pw,
-                            &mut u.new_password,
-                            &mut u.show_new_password,
-                        ) {
-                            u.allow_weak_password = false;
-                        }
-                        let score = u.pw_strength_cache.score(&u.new_password);
-                        let (label, frac) = crate::state::strength_from_score(score, lang);
-                        form.row_with_height(ui, s.lbl_strength, 18., |ui| {
-                            theme::strength_meter(ui, frac, label)
-                        });
-                        password_row(
-                            ui,
-                            &form,
-                            s,
-                            s.lbl_confirm_new,
-                            &mut u.confirm_new_password,
-                            &mut u.show_new_password,
-                        );
-                        if score.is_some_and(|score| score < zxcvbn::Score::Two) {
-                            ui.colored_label(theme::semantic_warn(ui.visuals()), s.warn_weak_pw);
-                            theme::check(ui, &mut u.allow_weak_password, s.chk_allow_weak_pw);
-                        }
-                    } else {
-                        password_row(
-                            ui,
-                            &form,
-                            s,
-                            s.lbl_password,
-                            &mut u.password,
-                            &mut u.show_password,
-                        );
-                        theme::keyfile_row(
-                            ui,
-                            s.lbl_keyfile_opt,
-                            false,
-                            s.btn_select_keyfile,
-                            s.btn_clear,
-                            &mut u.keyfile,
-                        );
-                        if theme::check(ui, &mut u.keep_existing_recovery, s.upd_keep).changed() {
-                            u.keep_recovery_phrase.zeroize();
-                        }
-                        if u.keep_existing_recovery {
-                            ui.weak(s.lbl_rec_phrase);
-                            shamir::secret_box(ui, "upd_keep", &mut u.keep_recovery_phrase, 3);
-                        } else {
-                            ui.weak(s.upd_fresh);
-                        }
-                    }
-                    ui.separator();
-                    additions(ui, u, s);
-                    ui.label(s.upd_remove);
-                    shamir::secret_box(ui, "upd_remove", &mut u.remove_paths_text, 3);
-                    start = ui
-                        .add(theme::primary_button(s.upd_start, ui.visuals()))
-                        .clicked();
-                },
-            );
-            if !u.last_summary.is_empty() {
-                ui.add(egui::Label::new(&u.last_summary).wrap());
-            }
-        });
-        if open {
-            response
-                .header_response
-                .scroll_to_me(Some(egui::Align::Min));
-        }
+    let mut open = state.update.open;
+    let header = theme::expander(ui, GROUP, &mut open, s.upd_heading, &set, |ui| {
+        let ready = !state.busy
+            && state.update.recovery_prompt.is_none()
+            && state.expensive_kdf_prompt.is_none();
+        ui.add_enabled_ui(ready, |ui| start = form(ui, state, s));
     });
+    state.update.open = open;
+    if std::mem::take(&mut state.update.scroll_to) {
+        header.scroll_to_me(Some(egui::Align::Min));
+    }
     if start {
         match prepare(state) {
             Ok(Some(request)) => launch(ctx, state, tx, cancel, request),
@@ -294,8 +254,8 @@ pub(super) fn ui(
 /// until the matching prompt has been confirmed.
 pub(crate) fn prepare(state: &mut AppState) -> Result<Option<UpdateRetryRequest>, String> {
     let s = state.strings();
-    let u = &mut state.update;
-    let vault = PathBuf::from(u.vault_path.trim());
+    let vault = state.inspect.vault();
+    let (u, key) = (&mut state.update, &mut state.inspect);
     if !vault.is_file() {
         return Err(crate::i18n::missing_vault(&vault, state.config.language));
     }
@@ -305,14 +265,7 @@ pub(crate) fn prepare(state: &mut AppState) -> Result<Option<UpdateRetryRequest>
     } else {
         vault
     };
-    let removals = Zeroizing::new(
-        u.remove_paths_text
-            .lines()
-            .map(str::trim)
-            .filter(|p| !p.is_empty())
-            .map(str::to_owned)
-            .collect::<Vec<_>>(),
-    );
+    let removals = Zeroizing::new(removal_lines(u).map(str::to_owned).collect::<Vec<_>>());
     let prefix = if u.add_sources.is_empty() {
         String::new()
     } else {
@@ -328,26 +281,30 @@ pub(crate) fn prepare(state: &mut AppState) -> Result<Option<UpdateRetryRequest>
         (!prefix.is_empty()).then_some(prefix.as_str()),
     )
     .map_err(|e| e.to_string())?;
-    let keyfile = if u.use_recovery {
+    let keyfile = if key.use_recovery {
         None
     } else {
-        u.keyfile.clone()
+        key.keyfile.clone()
     };
     let wipe = !u.add_sources.is_empty() && u.wipe_added_sources;
-    if let Some(key) = &keyfile {
-        rpm_storage::workflow::check_rekey_keyfile(&vault, key).map_err(|e| e.to_string())?;
+    if let Some(keyfile) = &keyfile {
+        rpm_storage::workflow::check_rekey_keyfile(&vault, keyfile).map_err(|e| e.to_string())?;
         if wipe
             && u.add_sources
                 .iter()
-                .any(|src| rpm_storage::path_is_within_dir(key, src))
+                .any(|src| rpm_storage::path_is_within_dir(keyfile, src))
         {
             return Err(s.err_wipe_protected_target.into());
         }
     }
-    let fresh = !u.use_recovery && !u.keep_existing_recovery;
-    let recovery = if u.use_recovery {
-        if u.new_password.is_empty() || u.recovery_phrase.trim().is_empty() {
-            return Err(s.err_enter_pw_or_rec.into());
+    let fresh = !key.use_recovery && !u.keep_existing_recovery;
+    if key.secret_missing() {
+        state.focus_secret = true;
+        return Err(s.err_enter_pw_or_rec.into());
+    }
+    let recovery = if key.use_recovery {
+        if u.new_password.is_empty() {
+            return Err(s.upd_enter_new_pw.into());
         }
         if u.new_password != u.confirm_new_password {
             return Err(s.err_new_pw_mismatch.into());
@@ -355,21 +312,17 @@ pub(crate) fn prepare(state: &mut AppState) -> Result<Option<UpdateRetryRequest>
         if u.pw_strength_cache.is_weak(&u.new_password) && !u.allow_weak_password {
             return Err(s.err_weak_pw_confirm.into());
         }
-        rpm_core::parse_recovery_secret(&u.recovery_phrase).map_err(|e| e.to_string())?
+        rpm_core::parse_recovery_secret(&key.recovery_phrase).map_err(|e| e.to_string())?
+    } else if fresh {
+        rpm_core::generate_recovery_entropy()
     } else {
-        if u.password.is_empty() {
-            return Err(s.err_enter_pw.into());
-        }
-        if fresh {
-            rpm_core::generate_recovery_entropy()
-        } else {
-            rpm_core::parse_recovery_secret(&u.keep_recovery_phrase).map_err(|e| e.to_string())?
-        }
+        rpm_core::parse_recovery_secret(&u.keep_recovery_phrase).map_err(|e| e.to_string())?
     };
-    let password = Zeroizing::new(std::mem::take(if u.use_recovery {
+    let use_recovery = key.use_recovery;
+    let password = Zeroizing::new(std::mem::take(if use_recovery {
         &mut u.new_password
     } else {
-        &mut u.password
+        &mut key.password
     }));
     u.scrub_credentials();
     let request = UpdateRetryRequest {
@@ -378,7 +331,7 @@ pub(crate) fn prepare(state: &mut AppState) -> Result<Option<UpdateRetryRequest>
         password,
         keyfile,
         recovery,
-        use_recovery: u.use_recovery,
+        use_recovery,
         fresh,
         additions: u.add_sources.clone(),
         prefix,
@@ -399,11 +352,12 @@ pub(crate) fn prepare(state: &mut AppState) -> Result<Option<UpdateRetryRequest>
         wipe,
         passes: state.config.wipe_passes,
     };
+    state.clear_inspect_secrets();
     if !fresh {
         return Ok(Some(request));
     }
     let phrase = rpm_core::entropy_to_mnemonic(&request.recovery).map_err(|e| e.to_string())?;
-    u.recovery_prompt = Some(UpdateRecoveryPrompt {
+    state.update.recovery_prompt = Some(UpdateRecoveryPrompt {
         prompt: RecoveryPrompt {
             phrase: phrase.to_string(),
             entropy: request.recovery.clone(),
@@ -563,7 +517,7 @@ fn missing_vault_errors_show_the_selected_path_in_both_languages() {
     ] {
         let mut state = AppState::from_config(Default::default(), None);
         state.config.language = language;
-        state.update.vault_path = path.to_string_lossy().into_owned();
+        state.inspect.vault_path = path.to_string_lossy().into_owned();
         let Err(err) = prepare(&mut state) else {
             panic!("missing vault accepted")
         };

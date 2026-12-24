@@ -588,9 +588,7 @@ impl RpmApp {
     fn verify_vault(&mut self, ctx: &egui::Context, vault: PathBuf) {
         let s = self.state.strings();
         self.state.select_tab(Tab::Inspect);
-        self.state.inspect.vault_path = vault.display().to_string();
-        self.state.clear_preview_and_busy();
-        self.state.inspect.reset_manifest();
+        self.state.set_inspect_vault(&vault);
         let (scope, job_cancel) = self
             .state
             .begin_busy_job(s.status_checking_integrity, &self.cancel);

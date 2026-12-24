@@ -5,10 +5,10 @@ use std::sync::atomic::AtomicBool;
 use std::sync::{mpsc, Arc};
 
 use eframe::egui;
+use rpm_storage::config::AppLanguage;
 use zeroize::{Zeroize, Zeroizing};
 
 use crate::i18n::Strings;
-use crate::icons::Icon;
 use crate::queue::QueuedJobKind;
 use crate::state::{AppState, Tab, WorkerUpdate};
 use crate::{theme, worker};
@@ -32,6 +32,7 @@ pub(crate) fn take_validated_decrypt_request(
     }
     let only = Zeroizing::new(state.decrypt.only_selectors());
     if !only.is_empty() && state.decrypt.vaults.len() > 1 {
+        state.decrypt.show_options = true;
         state.set_status(s.err_only_multi, true);
         return None;
     }
@@ -41,6 +42,7 @@ pub(crate) fn take_validated_decrypt_request(
         state.decrypt.password.is_empty()
     };
     if empty_secret {
+        state.focus_secret = true;
         state.set_status(s.err_enter_pw_or_rec, true);
         return None;
     }
@@ -51,6 +53,7 @@ pub(crate) fn take_validated_decrypt_request(
         } else {
             let p = PathBuf::from(trimmed);
             if !p.is_dir() {
+                state.decrypt.show_options = true;
                 state.set_status(s.err_invalid_out_dir, true);
                 return None;
             }
@@ -100,13 +103,141 @@ pub(crate) fn enqueue_decrypt(state: &mut AppState) {
 }
 
 fn pick_vaults(state: &mut AppState) {
-    if let Some(files) = rfd::FileDialog::new()
-        .add_filter("RPM Vault", &["vault", "001"])
-        .add_filter("All Files", &["*"])
-        .pick_files()
-    {
+    if let Some(files) = super::vault_dialog().pick_files() {
         state.add_dropped_paths(files, Some(Tab::Decrypt));
     }
+}
+
+/// How many vaults, and where their files go: "2 vaults → their own folders".
+fn summary(state: &AppState) -> String {
+    let d = &state.decrypt;
+    let count = d.vaults.len();
+    let folder = d.output_dir.trim();
+    match (state.config.language, folder.is_empty()) {
+        (AppLanguage::Tr, true) if count == 1 => "1 kasa  →  kendi klasörü".to_owned(),
+        (AppLanguage::Tr, true) => format!("{count} kasa  →  kendi klasörleri"),
+        (AppLanguage::Tr, false) => format!("{count} kasa  →  {folder}"),
+        (AppLanguage::En, own) => {
+            let vaults = if count == 1 { "vault" } else { "vaults" };
+            let target = match (own, count) {
+                (false, _) => folder,
+                (true, 1) => "its own folder",
+                (true, _) => "their own folders",
+            };
+            format!("{count} {vaults}  →  {target}")
+        }
+    }
+}
+
+/// What is set in the closed options.
+fn options_summary(state: &AppState, s: &'static Strings) -> String {
+    let d = &state.decrypt;
+    let mut parts = Vec::new();
+    if !d.output_dir.trim().is_empty() {
+        parts.push(format!("{}: {}", s.opt_save_to, d.output_dir.trim()));
+    }
+    let only = d.only_selector_lines().count();
+    if only > 0 {
+        parts.push(format!("{}: {only}", s.dec_only));
+    }
+    parts.join("  ·  ")
+}
+
+fn vaults(ui: &mut egui::Ui, state: &mut AppState, s: &'static Strings) {
+    let mut add = false;
+    ui.horizontal(|ui| {
+        theme::section_title(ui, s.dec_vaults);
+        theme::help(ui, s.dec_stealth_drop_hint);
+        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+            if state.decrypt.vaults.len() > 1 && ui.button(s.btn_clear).clicked() {
+                state.decrypt.vaults.clear();
+            }
+            add = ui.button(s.btn_add_vaults).clicked();
+        });
+    });
+    ui.add_space(4.0);
+    super::file_list(
+        ui,
+        "dec_sources",
+        151.0,
+        &mut state.decrypt.vaults,
+        s.btn_remove,
+    );
+    if add {
+        pick_vaults(state);
+    }
+}
+
+/// Returns whether to start now or to add the job to the queue.
+fn form(ui: &mut egui::Ui, state: &mut AppState, s: &'static Strings) -> Option<bool> {
+    const GAP: f32 = 12.0;
+    theme::section_card(ui, |ui| vaults(ui, state, s));
+
+    ui.add_space(GAP);
+    let d = &mut state.decrypt;
+    theme::section_card(ui, |ui| {
+        let unlock = super::Unlock {
+            group: "decrypt_creds",
+            name: s.lbl_password,
+            password: &mut d.password,
+            shown: &mut d.show_password,
+            keyfile: &mut d.keyfile,
+            words: Some((&mut d.use_recovery, &mut d.recovery_phrase)),
+            focus: &mut state.focus_secret,
+        };
+        unlock.show(ui, s);
+    });
+
+    ui.add_space(GAP);
+    let set = options_summary(state, s);
+    let d = &mut state.decrypt;
+    let mut open = d.show_options;
+    theme::expander(ui, "dec_options", &mut open, s.opt_title, &set, |ui| {
+        theme::columns(
+            ui,
+            d,
+            |ui, d| {
+                let folder = &mut d.output_dir;
+                theme::folder_field(
+                    ui,
+                    "decrypt_out",
+                    s.opt_save_to,
+                    s.hint_own_folder,
+                    folder,
+                    s,
+                );
+            },
+            |ui, d| {
+                theme::named_field(ui, s.dec_only, None, |ui, label| {
+                    let font = egui::TextStyle::Body;
+                    let text = &mut d.only_filter_text;
+                    theme::lines_field(ui, label, text, 2, font, s.dec_glob_hint)
+                });
+            },
+        );
+    });
+    d.show_options = open;
+
+    ui.add_space(GAP);
+    theme::section_card(ui, |ui| {
+        let d = &state.decrypt;
+        if d.vaults.len() > 1 && !d.only_filter_text.trim().is_empty() {
+            let err = theme::semantic_err(ui.visuals());
+            theme::notes(ui, &[(err, s.err_only_multi.to_owned())]);
+        }
+        theme::action_row(ui, summary(state), |ui| {
+            let main = theme::primary_button(s.btn_decrypt_now, ui.visuals());
+            let main = ui.add_enabled(!state.busy, main);
+            #[cfg(test)]
+            theme::record_form_metric("page_main", true, main.rect);
+            let queue = ui.add(theme::secondary_button(s.btn_add_to_queue));
+            match (main.clicked(), queue.clicked()) {
+                (true, _) => Some(false),
+                (_, true) => Some(true),
+                _ => None,
+            }
+        })
+    })
 }
 
 pub fn ui(
@@ -117,7 +248,6 @@ pub fn ui(
     cancel: &Arc<AtomicBool>,
 ) {
     let s = state.strings();
-
     if state.decrypt.vaults.is_empty() {
         let just_done = state
             .last_action
@@ -135,149 +265,9 @@ pub fn ui(
         }
         return;
     }
-
-    theme::section_card(ui, |ui| {
-        ui.horizontal(|ui| {
-            theme::section_title(ui, s.dec_vaults);
-            theme::help(ui, s.dec_stealth_drop_hint);
-            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                if ui.button(s.btn_clear).clicked() {
-                    state.decrypt.vaults.clear();
-                }
-                if ui.button(s.btn_add_files).clicked() {
-                    pick_vaults(state);
-                }
-            });
-        });
-        ui.add_space(6.0);
-        super::file_list(
-            ui,
-            "dec_sources",
-            130.0,
-            &mut state.decrypt.vaults,
-            s.btn_remove,
-        );
-    });
-
-    ui.add_space(12.0);
-    theme::section_card(ui, |ui| {
-        theme::check(ui, &mut state.decrypt.use_recovery, s.chk_use_recovery);
-        ui.add_space(6.0);
-
-        if state.decrypt.use_recovery {
-            ui.weak(s.lbl_rec_phrase);
-            let rec_resp = ui.add(
-                egui::TextEdit::multiline(&mut state.decrypt.recovery_phrase)
-                    .desired_width(f32::INFINITY)
-                    .desired_rows(3)
-                    .font(egui::TextStyle::Monospace),
-            );
-            theme::clear_text_edit_undoer(ui.ctx(), rec_resp.id);
-            ui.weak(s.dec_recovery_hidden_note);
-            ui.add_space(6.0);
-        }
-
-        let form = theme::FormLayout::with_action_button(
-            ui,
-            ui.available_width(),
-            &[s.lbl_password, s.lbl_output_folder],
-            120.0,
-            theme::FORM_MAX_FIELD_WIDTH,
-        );
-
-        if !state.decrypt.use_recovery {
-            form.row(ui, s.lbl_password, |ui| {
-                theme::form_secret_edit(
-                    ui,
-                    "decrypt_creds",
-                    &mut state.decrypt.password,
-                    form.field_w,
-                    form.row_h,
-                    !state.decrypt.show_password,
-                );
-                theme::reveal_button(
-                    ui,
-                    "decrypt_creds",
-                    &mut state.decrypt.show_password,
-                    s,
-                    form.row_h,
-                );
-            });
-        }
-
-        form.row(ui, s.lbl_output_folder, |ui| {
-            theme::form_folder_edit(
-                ui,
-                "decrypt_creds",
-                &mut state.decrypt.output_dir,
-                s.hint_own_folder,
-                form.field_w,
-                form.row_h,
-            );
-            if theme::form_action_button(
-                ui,
-                "decrypt_creds",
-                Icon::Folder,
-                s.btn_browse,
-                form.row_h,
-            )
-            .clicked()
-            {
-                if let Some(dir) = rfd::FileDialog::new().pick_folder() {
-                    state.decrypt.output_dir = dir.display().to_string();
-                }
-            }
-        });
-
-        if !state.decrypt.use_recovery {
-            ui.add_space(4.0);
-            theme::keyfile_row(
-                ui,
-                s.lbl_keyfile_if_bound,
-                false,
-                s.btn_select_keyfile,
-                s.btn_clear,
-                &mut state.decrypt.keyfile,
-            );
-        }
-    });
-
-    if state.decrypt.vaults.len() <= 1 {
-        let count = state.decrypt.only_selector_lines().count();
-        let label = if count == 0 {
-            s.dec_filter.to_owned()
-        } else {
-            format!("{} ({count})", s.dec_filter)
-        };
-        let header = egui::CollapsingHeader::new(label)
-            .id_salt("dec_only_filter")
-            .default_open(false);
-        #[cfg(test)]
-        let header = header.open(state.decrypt.filter_force_open_for_test.then_some(true));
-        header.show(ui, |ui| {
-            let resp = ui.add(
-                egui::TextEdit::multiline(&mut state.decrypt.only_filter_text)
-                    .desired_rows(2)
-                    .desired_width(f32::INFINITY)
-                    .hint_text(s.dec_glob_hint),
-            );
-            theme::clear_text_edit_undoer(ui.ctx(), resp.id);
-        });
-    } else if !state.decrypt.only_filter_text.trim().is_empty() {
-        ui.colored_label(ui.visuals().error_fg_color, s.err_only_multi);
-        if ui.button(s.btn_clear).clicked() {
-            state.decrypt.only_filter_text.zeroize();
-        }
-    }
-    ui.add_space(12.0);
-    ui.horizontal_wrapped(|ui| {
-        if ui
-            .add_enabled(
-                !state.busy,
-                theme::primary_button(s.btn_decrypt_now, ui.visuals()),
-            )
-            .clicked()
-        {
+    match form(ui, state, s) {
+        Some(true) => enqueue_decrypt(state),
+        Some(false) => {
             if let Some(req) = take_validated_decrypt_request(state, s) {
                 let (scope, job_cancel) = state.begin_transfer_job(s.status_dec_running, cancel);
                 worker::spawn_decrypt_scoped(
@@ -296,19 +286,52 @@ pub fn ui(
                 );
             }
         }
-        if ui
-            .add(theme::secondary_button(s.btn_add_to_queue))
-            .clicked()
-        {
-            enqueue_decrypt(state);
-        }
-    });
+        None => {}
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use rpm_storage::config::AppConfig;
+
+    #[test]
+    fn a_wrong_option_opens_the_options_and_keeps_the_password() {
+        for multi in [false, true] {
+            let mut st = AppState::from_config(AppConfig::default(), None);
+            let s = st.strings();
+            st.decrypt.vaults = vec!["a.vault".into()];
+            st.decrypt.password = "pw".into();
+            if multi {
+                st.decrypt.vaults.push("b.vault".into());
+                st.decrypt.only_filter_text = "*.pdf".into();
+            } else {
+                st.decrypt.output_dir = "no/such/folder".into();
+            }
+            assert!(take_validated_decrypt_request(&mut st, s).is_none());
+            assert!(st.is_error && st.decrypt.show_options);
+            assert_eq!(st.decrypt.password, "pw");
+            assert!(!options_summary(&st, s).is_empty());
+        }
+        let mut st = AppState::from_config(AppConfig::default(), None);
+        st.decrypt.vaults = vec!["a.vault".into()];
+        let s = st.strings();
+        assert!(take_validated_decrypt_request(&mut st, s).is_none());
+        assert!(st.focus_secret && !st.decrypt.show_options);
+    }
+
+    #[test]
+    fn the_summary_says_where_the_files_go() {
+        let mut st = AppState::from_config(AppConfig::default(), None);
+        st.decrypt.vaults = vec!["a.vault".into()];
+        assert_eq!(summary(&st), "1 kasa  →  kendi klasörü");
+        st.config.language = AppLanguage::En;
+        assert_eq!(summary(&st), "1 vault  →  its own folder");
+        st.decrypt.vaults.push("b.vault".into());
+        assert_eq!(summary(&st), "2 vaults  →  their own folders");
+        st.decrypt.output_dir = " out ".into();
+        assert_eq!(summary(&st), "2 vaults  →  out");
+    }
 
     #[test]
     fn decrypt_validation_accepts_whitespace_password_and_strips_keyfile_for_recovery() {

@@ -1,37 +1,30 @@
-//! Vault Inspect, Integrity Check, and Selective File Extraction tab UI.
+//! What is inside a vault: check it without a password, list its files, preview, extract and
+//! change them.
 
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::AtomicBool;
 use std::sync::{mpsc, Arc};
 
-use eframe::egui;
+use eframe::egui::{self, accesskit::Role, vec2, Sense, WidgetInfo};
 use rpm_core::FileManifestEntry;
 use rpm_storage::config::AppLanguage;
-use rpm_storage::{ReportFormat, DEFAULT_PREVIEW_MAX_BYTES};
+use rpm_storage::DEFAULT_PREVIEW_MAX_BYTES;
 use zeroize::{Zeroize, Zeroizing};
 
 use crate::explorer::{
-    category_badge, file_basename, FileCategory, FileCategoryFilter, ManifestViewMode, SizeFilter,
+    file_basename, FileCategory, FileCategoryFilter, ManifestViewMode, SizeFilter,
 };
 use crate::i18n::Strings;
-use crate::icons::Icon;
+use crate::icons::{self, Icon, IconButton};
 use crate::progress::format_bytes;
 use crate::queue::QueuedJobKind;
-use crate::state::{AppState, DiffTargetKind, SplitSizeError, SplitSizePreset, WorkerUpdate};
+use crate::state::{AppState, InspectFields, WorkerUpdate};
 use crate::worker::VaultDiffTarget;
 use crate::{theme, worker};
 
-fn format_size(bytes: u64) -> String {
-    if bytes >= 1024 * 1024 {
-        format!("{:.2} MiB", (bytes as f64) / (1024.0 * 1024.0))
-    } else if bytes >= 1024 {
-        format!("{:.1} KiB", (bytes as f64) / 1024.0)
-    } else {
-        format!("{bytes} B")
-    }
-}
+type Channel<'a> = (&'a mpsc::Sender<WorkerUpdate>, &'a Arc<AtomicBool>);
 
-fn badge_color(cat: FileCategory, visuals: &egui::Visuals) -> egui::Color32 {
+fn category_color(cat: FileCategory, visuals: &egui::Visuals) -> egui::Color32 {
     let dark = visuals.dark_mode;
     match cat {
         FileCategory::Text => {
@@ -66,406 +59,609 @@ fn badge_color(cat: FileCategory, visuals: &egui::Visuals) -> egui::Color32 {
     }
 }
 
-#[allow(clippy::too_many_arguments)]
-fn render_manifest_file_row(
-    ui: &mut egui::Ui,
-    entry: &FileManifestEntry,
-    display_name: &str,
-    cat: FileCategory,
-    selected_paths: &mut std::collections::HashSet<String>,
-    busy: bool,
-    requested: &mut Option<String>,
-    s: &'static Strings,
-) {
-    let mut checked = selected_paths.contains(&entry.path);
-    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-        ui.weak(format!("({})", format_size(entry.size)));
-        ui.with_layout(egui::Layout::left_to_right(egui::Align::Center), |ui| {
-            if theme::check(ui, &mut checked, "").changed() {
-                if checked {
-                    selected_paths.insert(entry.path.clone());
-                } else if let Some(mut path) = selected_paths.take(&entry.path) {
-                    path.zeroize();
-                }
-            }
-            let too_large = entry.size > DEFAULT_PREVIEW_MAX_BYTES as u64;
-            let preview_btn = ui.add_enabled(
-                !busy && !too_large,
-                egui::Button::new(s.btn_preview).small(),
-            );
-            let preview_btn = if too_large {
-                preview_btn.on_disabled_hover_text(s.preview_too_large_tip)
-            } else {
-                preview_btn
-            };
-            if preview_btn.clicked() {
-                *requested = Some(entry.path.clone());
-            }
-
-            ui.colored_label(
-                badge_color(cat, ui.visuals()),
-                egui::RichText::new(category_badge(cat)).monospace().small(),
-            );
-            let tip = entry.path.as_str();
-            ui.add(egui::Label::new(display_name).truncate())
-                .on_hover_text(tip);
-        });
-    });
+/// Actions that need no password. They run on the chosen vault.
+#[derive(Clone, Copy)]
+enum VaultAction {
+    Check,
+    Repair,
 }
 
-#[allow(clippy::too_many_arguments)]
-fn diff_vault_side_ui(
-    ui: &mut egui::Ui,
-    id_salt: &'static str,
-    folder: bool,
-    vault_label: &str,
-    vault_path: &mut String,
-    keyfile: &mut Option<PathBuf>,
-    use_recovery: &mut bool,
-    password: &mut String,
-    show_password: &mut bool,
-    recovery_phrase: &mut String,
-    s: &'static Strings,
-) {
-    ui.push_id(id_salt, |ui| {
-        theme::dropzone_frame(ui.visuals()).show(ui, |ui| {
-            let inner = ui.available_width().floor().max(0.0);
-            ui.set_min_width(inner);
-            ui.set_max_width(inner);
-
-            let row_h = theme::form_control_height(ui);
-            let field_w = theme::form_field_width(
-                inner,
-                0.0,
-                theme::FORM_MAX_FIELD_WIDTH,
-                ui.spacing().item_spacing.x,
-            );
-
-            ui.strong(vault_label);
-            ui.add_space(4.0);
-            ui.horizontal(|ui| {
-                if folder {
-                    ui.push_id("folder", |ui| {
-                        folder_input(ui, id_salt, vault_path, field_w, row_h, s)
-                    });
-                } else {
-                    theme::form_text_edit(ui, id_salt, vault_path, field_w, row_h, false);
-                    if theme::form_action_button(ui, id_salt, Icon::Folder, s.btn_browse, row_h)
-                        .clicked()
-                    {
-                        if let Some(p) = rfd::FileDialog::new()
-                            .add_filter("RPM Vault", &["vault", "001"])
-                            .add_filter("All Files", &["*"])
-                            .pick_file()
-                        {
-                            *vault_path = p.display().to_string();
-                        }
-                    }
-                }
-            });
-            if folder {
-                return;
-            }
-
-            ui.add_space(4.0);
-            theme::check(ui, use_recovery, s.chk_unlock_rec);
-            if *use_recovery {
-                ui.weak(s.lbl_rec_phrase);
-                let rec_resp = ui.add(
-                    egui::TextEdit::multiline(recovery_phrase)
-                        .desired_width(f32::INFINITY)
-                        .desired_rows(2)
-                        .font(egui::TextStyle::Monospace),
-                );
-                theme::clear_text_edit_undoer(ui.ctx(), rec_resp.id);
-            } else {
-                ui.add_space(2.0);
-                ui.weak(s.lbl_password);
-                ui.horizontal(|ui| {
-                    theme::form_secret_edit(ui, id_salt, password, field_w, row_h, !*show_password);
-                    theme::reveal_button(ui, id_salt, show_password, s, row_h);
-                });
-
-                ui.add_space(4.0);
-                theme::keyfile_row(
-                    ui,
-                    s.lbl_keyfile_opt,
-                    true,
-                    s.btn_select_keyfile,
-                    s.btn_clear,
-                    keyfile,
-                );
-            }
-        });
-    });
-}
-
-fn folder_input(
-    ui: &mut egui::Ui,
-    group: &'static str,
-    path: &mut String,
-    w: f32,
-    h: f32,
-    s: &Strings,
-) {
-    let response = theme::form_text_edit(ui, group, path, w, h, false);
-    theme::clear_text_edit_undoer(ui.ctx(), response.id);
-    if theme::form_action_button(ui, group, Icon::Folder, s.btn_browse, h)
-        .on_hover_text(s.browse_folder)
-        .clicked()
-    {
-        if let Some(dir) = rfd::FileDialog::new().pick_folder() {
-            path.zeroize();
-            *path = dir.display().to_string();
-        }
-    }
-}
-
-fn report_export_bar(
-    ui: &mut egui::Ui,
-    state: &AppState,
-    name: &str,
-) -> Option<(PathBuf, ReportFormat)> {
-    let s = state.strings();
-    ui.weak(s.report_hint);
-    ui.horizontal_wrapped(|ui| {
-        for format in [ReportFormat::Json, ReportFormat::Csv, ReportFormat::Html] {
-            let ext = format.extension();
-            let label = ext.to_ascii_uppercase();
-            let button = egui::Button::new(match state.config.language {
-                AppLanguage::Tr => format!("{label} {}", s.export_report),
-                AppLanguage::En => format!("{} {label}", s.export_report),
-            });
-            if ui.add_enabled(!state.busy, button).clicked() {
-                return rfd::FileDialog::new()
-                    .add_filter(&label, &[ext])
-                    .set_file_name(format!("{name}.{ext}"))
-                    .save_file()
-                    .map(|path| (path, format));
-            }
-        }
-        None
-    })
-    .inner
-}
-
-fn report_status(state: &mut AppState, result: Result<(), rpm_storage::StorageError>) {
-    let s = state.strings();
-    match result {
-        Ok(()) => state.set_status(s.report_saved, false),
-        Err(e) => state.set_status(format!("{}: {e}", s.report_failed), true),
-    }
-}
-
-fn audit_card(
-    ui: &mut egui::Ui,
+fn run_action(
     ctx: &egui::Context,
     state: &mut AppState,
-    tx: &mpsc::Sender<WorkerUpdate>,
-    cancel: &Arc<AtomicBool>,
+    (tx, cancel): Channel<'_>,
+    action: VaultAction,
+    queue: bool,
 ) {
     let s = state.strings();
-    theme::section_card(ui, |ui| {
-        let header = egui::CollapsingHeader::new(s.audit_heading)
-            .id_salt("inspect_audit")
-            .default_open(false);
-        #[cfg(test)]
-        let header = if state.audit.force_open_for_test {
-            header.open(Some(true))
-        } else {
-            header
-        };
-        header.show(ui, |ui| {
-            ui.weak(s.audit_note);
-            ui.add_enabled_ui(!state.busy, |ui| {
-                let form = theme::FormLayout::with_action_button(
-                    ui,
-                    ui.available_width(),
-                    &[s.audit_dir],
-                    120.0,
-                    theme::FORM_MAX_FIELD_WIDTH,
-                );
-                form.row(ui, s.audit_dir, |ui| {
-                    folder_input(
-                        ui,
-                        "inspect_audit",
-                        &mut state.audit.target_dir,
-                        form.field_w,
-                        form.row_h,
-                        s,
-                    )
-                });
-                ui.horizontal_wrapped(|ui| {
-                    theme::check(ui, &mut state.audit.recursive, s.audit_recursive);
-                    theme::check(ui, &mut state.audit.include_all_files, s.audit_all);
-                });
-                ui.horizontal_wrapped(|ui| {
-                    let scan = ui
-                        .add(theme::primary_button(s.audit_scan, ui.visuals()))
-                        .clicked();
-                    let repair = ui.add(theme::secondary_button(s.audit_repair)).clicked();
-                    if scan || repair {
-                        let dir = PathBuf::from(state.audit.target_dir.trim());
-                        state.audit.report = None;
-                        state.audit.status = None;
-                        state.audit.status_is_error = false;
-                        if !rpm_storage::is_real_directory(&dir) {
-                            state.audit.status = Some(s.audit_invalid.into());
-                            state.audit.status_is_error = true;
-                            return;
-                        }
-                        let opts = rpm_storage::AuditOptions {
-                            recursive: state.audit.recursive,
-                            include_all_files: state.audit.include_all_files,
-                            auto_repair: repair,
-                            threads: state.config.pipeline_threads.into(),
-                        };
-                        let (scope, job_cancel) = state.begin_transfer_job(s.audit_running, cancel);
-                        worker::spawn_audit_scoped(
-                            tx.clone(),
-                            ctx.clone(),
-                            Some(scope),
-                            vec![dir],
-                            opts,
-                            state.config.language,
-                            job_cancel,
-                        );
+    let path = PathBuf::from(state.inspect.vault_path.trim());
+    if !path.is_file() {
+        let msg = crate::i18n::missing_vault(&path, state.config.language);
+        state.set_status(msg, true);
+        return;
+    }
+    if queue {
+        let _ = state.try_enqueue_job(match action {
+            VaultAction::Check => QueuedJobKind::IntegrityCheck { path },
+            VaultAction::Repair => QueuedJobKind::Repair { path },
+        });
+        return;
+    }
+    let status = match action {
+        VaultAction::Check => s.status_checking_integrity,
+        VaultAction::Repair => s.repair_running,
+    };
+    let (scope, job_cancel) = state.begin_busy_job(status, cancel);
+    let (ctx, tx) = (ctx.clone(), tx.clone());
+    let threads = usize::from(state.config.pipeline_threads);
+    let lang = state.config.language;
+    match action {
+        VaultAction::Check => worker::spawn_integrity_check_scoped(
+            ctx,
+            tx,
+            job_cancel,
+            Some(scope),
+            path,
+            threads,
+            lang,
+        ),
+        VaultAction::Repair => {
+            worker::spawn_repair_scoped(ctx, tx, path, job_cancel, Some(scope), threads, lang)
+        }
+    }
+}
+
+/// Take what opens the vault. It is gone from the form afterwards.
+fn take_unlock(state: &mut AppState, path: PathBuf) -> Option<VaultDiffTarget> {
+    let s = state.strings();
+    if state.inspect.secret_missing() {
+        state.focus_secret = true;
+        state.set_status(s.err_enter_pw_or_rec, true);
+        return None;
+    }
+    let use_recovery = state.inspect.use_recovery;
+    let secret = Zeroizing::new(std::mem::take(if use_recovery {
+        &mut state.inspect.recovery_phrase
+    } else {
+        &mut state.inspect.password
+    }));
+    state.clear_inspect_secrets();
+    Some(VaultDiffTarget {
+        path,
+        use_recovery,
+        secret,
+        keyfile: (!use_recovery)
+            .then(|| state.inspect.keyfile.clone())
+            .flatten(),
+    })
+}
+
+fn open_vault(ctx: &egui::Context, state: &mut AppState, (tx, cancel): Channel<'_>) {
+    let s = state.strings();
+    let path = PathBuf::from(state.inspect.vault_path.trim());
+    if !path.is_file() {
+        let msg = crate::i18n::missing_vault(&path, state.config.language);
+        state.set_status(msg, true);
+        return;
+    }
+    let Some(target) = take_unlock(state, path) else {
+        return;
+    };
+    let (scope, job_cancel) = state.begin_busy_job(s.status_inspecting, cancel);
+    worker::spawn_inspect_scoped(
+        ctx.clone(),
+        tx.clone(),
+        job_cancel,
+        Some(scope),
+        target.path,
+        target.use_recovery,
+        target.secret,
+        target.keyfile,
+        usize::from(state.config.pipeline_threads),
+        state.config.language,
+    );
+}
+
+fn preview(ctx: &egui::Context, state: &mut AppState, (tx, cancel): Channel<'_>, path: String) {
+    let s = state.strings();
+    state.inspect.clear_preview();
+    let Some(target) = take_unlock(state, state.inspect.vault()) else {
+        return;
+    };
+    let (gen, scope, preview_cancel) = state.begin_preview_job(s.preview_loading, cancel);
+    worker::spawn_preview_scoped(
+        ctx.clone(),
+        tx.clone(),
+        preview_cancel,
+        Some(scope),
+        gen,
+        target,
+        path,
+        usize::from(state.config.pipeline_threads),
+        state.config.language,
+    );
+}
+
+fn extract(ctx: &egui::Context, state: &mut AppState, (tx, cancel): Channel<'_>) {
+    let s = state.strings();
+    let vault = state.inspect.vault();
+    if !vault.is_file() {
+        let msg = crate::i18n::missing_vault(&vault, state.config.language);
+        state.set_status(msg, true);
+        return;
+    }
+    let folder = state.inspect.extract_output_dir.trim();
+    let folder = (!folder.is_empty()).then(|| PathBuf::from(folder));
+    if folder.as_ref().is_some_and(|folder| !folder.is_dir()) {
+        state.set_status(s.err_invalid_out_dir, true);
+        return;
+    }
+    let Some(target) = take_unlock(state, vault) else {
+        return;
+    };
+    let mut chosen: Vec<String> = state.inspect.selected_paths.iter().cloned().collect();
+    chosen.sort();
+    let (scope, job_cancel) = state.begin_transfer_job(s.status_extracting_selected, cancel);
+    worker::spawn_selective_extract_scoped(
+        ctx.clone(),
+        tx.clone(),
+        job_cancel,
+        Some(scope),
+        target.path,
+        target.use_recovery,
+        target.secret,
+        target.keyfile,
+        chosen,
+        folder,
+        usize::from(state.config.pipeline_threads),
+        state.config.language,
+    );
+}
+
+/// Check and the menu with the rarer actions, on the card of the vault.
+fn vault_actions(
+    ui: &mut egui::Ui,
+    busy: bool,
+    s: &'static Strings,
+) -> Option<(VaultAction, bool)> {
+    let mut chosen = None;
+    let size = theme::form_control_height(ui);
+    let more = IconButton::new(Icon::More, s.btn_more).size(size);
+    let more = ui.add(more.framed());
+    #[cfg(test)]
+    theme::record_form_metric("vault_card", true, more.rect);
+    egui::Popup::menu(&more)
+        .align(egui::RectAlign::BOTTOM_END)
+        .gap(6.0)
+        .width(250.0)
+        .show(|ui| {
+            for (text, action, queue) in [
+                (s.btn_queue_check, VaultAction::Check, true),
+                (s.btn_repair, VaultAction::Repair, false),
+                (s.btn_queue_repair, VaultAction::Repair, true),
+            ] {
+                let enabled = queue || !busy;
+                ui.add_enabled_ui(enabled, |ui| {
+                    if theme::menu_item(ui, false, text, None).0 {
+                        chosen = Some((action, queue));
+                        ui.close();
                     }
                 });
+            }
+        });
+    let check = theme::row_button(ui, s.btn_integrity_check);
+    let check = ui.add_enabled(!busy, check);
+    #[cfg(test)]
+    theme::record_form_metric("vault_card", true, check.rect);
+    if check.on_hover_text(s.ins_check_help).clicked() {
+        chosen = Some((VaultAction::Check, false));
+    }
+    chosen
+}
+
+/// The lines "name : value" of a report as a table. Other lines stay as they are.
+fn facts(ui: &mut egui::Ui, text: &str) {
+    const MAX_NAME: usize = 24;
+    let parse = |line: &str| -> Option<(String, String)> {
+        let (name, value) = line.split_once(':')?;
+        let (name, value) = (name.trim(), value.strip_prefix(' ')?.trim());
+        let short = !name.is_empty() && name.chars().count() <= MAX_NAME;
+        (short && !value.is_empty()).then(|| (name.to_owned(), value.to_owned()))
+    };
+    let name_w = (ui.available_width() * 0.4).min(170.0);
+    ui.spacing_mut().item_spacing.y = 5.0;
+    for line in text.lines() {
+        if line.trim().is_empty() {
+            ui.add_space(4.0);
+        } else if let Some((name, value)) = parse(line) {
+            ui.horizontal_top(|ui| {
+                let layout = egui::Layout::left_to_right(egui::Align::Min);
+                ui.allocate_ui_with_layout(vec2(name_w, 0.0), layout, |ui| {
+                    ui.set_width(name_w);
+                    ui.add(egui::Label::new(egui::RichText::new(name).weak()).wrap());
+                });
+                ui.add(egui::Label::new(value).wrap());
             });
-            if let Some(status) = &state.audit.status {
-                if state.audit.status_is_error {
-                    ui.colored_label(ui.visuals().error_fg_color, status);
-                } else {
-                    ui.label(status);
+        } else {
+            ui.add(egui::Label::new(egui::RichText::new(line).weak()).wrap());
+        }
+    }
+}
+
+fn details(ui: &mut egui::Ui, inspect: &mut InspectFields, s: &'static Strings) {
+    // A check from the queue can be about another vault.
+    let other = inspect
+        .results_vault
+        .as_deref()
+        .filter(|vault| *vault != Path::new(inspect.vault_path.trim()));
+    let title = match other.and_then(Path::file_name) {
+        Some(name) => format!("{}: {}", s.ins_details, name.to_string_lossy()),
+        None => s.ins_details.to_owned(),
+    };
+    let mut open = inspect.show_results;
+    let header = theme::expander(ui, "ins_details", &mut open, &title, "", |ui| {
+        facts(ui, &inspect.results);
+    });
+    inspect.show_results = open;
+    if std::mem::take(&mut inspect.scroll_to_results) {
+        header.scroll_to_me(Some(egui::Align::Min));
+    }
+}
+
+/// Search, filters and the kind of view.
+fn filters(ui: &mut egui::Ui, inspect: &mut InspectFields, s: &'static Strings) {
+    ui.horizontal_wrapped(|ui| {
+        let row_h = theme::form_control_height(ui);
+        let width = (ui.available_width() - 390.0).clamp(150.0, 420.0);
+        let width = width.min(ui.available_width());
+        let edit = theme::styled_singleline_edit(&mut inspect.filter_query, width, row_h);
+        let _search = ui.add(edit.hint_text(s.ins_filter_hint));
+        #[cfg(test)]
+        theme::record_form_metric("inline_inputs", false, _search.rect);
+        // Without a filter the list shows its name.
+        let kind = match inspect.category_filter {
+            FileCategoryFilter::All => s.lbl_filter_type,
+            other => other.localized_label(s),
+        };
+        egui::ComboBox::from_id_salt("ins_category_filter")
+            .icon(theme::combo_arrow)
+            .selected_text(kind)
+            .show_ui(ui, |ui| {
+                for cat in FileCategoryFilter::ALL {
+                    let label = cat.localized_label(s);
+                    ui.selectable_value(&mut inspect.category_filter, cat, label);
                 }
-            }
-            let mut recover = None;
-            if let Some(report) = &state.audit.report {
-                recover = audit_results(ui, report, state.busy, state.config.language);
-                if let Some((path, format)) = report_export_bar(ui, state, "audit") {
-                    let result = rpm_storage::write_audit_report(
-                        &path,
-                        report,
-                        format,
-                        state.config.language,
-                    );
-                    report_status(state, result);
+            });
+        let size = match inspect.size_filter {
+            SizeFilter::All => s.lbl_filter_size,
+            other => other.localized_label(s),
+        };
+        egui::ComboBox::from_id_salt("ins_size_filter")
+            .icon(theme::combo_arrow)
+            .selected_text(size)
+            .show_ui(ui, |ui| {
+                for size in SizeFilter::ALL {
+                    let label = size.localized_label(s);
+                    ui.selectable_value(&mut inspect.size_filter, size, label);
                 }
-            }
-            if let Some(journal) = recover {
-                let (scope, job_cancel) =
-                    state.begin_transfer_job(s.status_split_recovering, cancel);
-                worker::spawn_split_recover_scoped(
-                    ctx.clone(),
-                    tx.clone(),
-                    job_cancel,
-                    scope,
-                    journal,
-                    state.config.language,
-                );
-            }
+            });
+        if inspect.has_active_filters() && theme::small_link(ui, s.btn_reset_filters) {
+            inspect.reset_filters();
+        }
+    });
+}
+
+/// "2 of 5 files selected (4 MiB)" and what the filters hide.
+fn selection_summary(inspect: &InspectFields, lang: AppLanguage) -> String {
+    let total = inspect.manifest.len();
+    let shown = inspect.explorer.indices.len();
+    let selected = inspect.selected_paths.len();
+    let bytes = format_bytes(inspect.explorer.selected_bytes);
+    let mut text = match (lang, selected) {
+        (AppLanguage::Tr, 0) => format!("{total} dosya"),
+        (AppLanguage::En, 0) if total == 1 => "1 file".to_owned(),
+        (AppLanguage::En, 0) => format!("{total} files"),
+        (AppLanguage::Tr, _) => format!("{selected}/{total} dosya seçili ({bytes})"),
+        (AppLanguage::En, _) => format!("{selected}/{total} files selected ({bytes})"),
+    };
+    if shown != total {
+        text.push_str(&match lang {
+            AppLanguage::Tr => format!("  ·  {shown} dosya gösteriliyor"),
+            AppLanguage::En => format!("  ·  {shown} shown"),
+        });
+    }
+    text
+}
+
+const ROW: f32 = 32.0;
+const FOLD: f32 = 20.0;
+
+/// Arrow that opens and closes a folder of the list.
+fn fold_button(ui: &mut egui::Ui, open: bool, name: &str) -> bool {
+    let (rect, response) = ui.allocate_exact_size(vec2(FOLD, ROW), Sense::click());
+    response.widget_info(|| {
+        WidgetInfo::selected(Role::DisclosureTriangle, ui.is_enabled(), open, name)
+    });
+    let p = theme::palette(ui.visuals());
+    let color = if response.hovered() { p.text } else { p.muted };
+    let arrow = egui::Rect::from_center_size(rect.center(), egui::Vec2::splat(16.0));
+    let turn = if open { 1.0 } else { 0.0 };
+    icons::paint_chevron(ui.painter(), arrow, turn, color);
+    theme::focus_ring(ui, &response, rect.shrink2(vec2(0.0, 5.0)), 5);
+    response.clicked()
+}
+
+/// Rest of a row: the icon and the name on the left, `end` on the right.
+fn row_text(
+    ui: &mut egui::Ui,
+    mark: theme::IconMark,
+    (name, tip): (&str, &str),
+    end: impl FnOnce(&mut egui::Ui),
+) {
+    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+        end(ui);
+        ui.with_layout(egui::Layout::left_to_right(egui::Align::Center), |ui| {
+            ui.add(mark);
+            ui.add(egui::Label::new(name).truncate()).on_hover_text(tip);
         });
     });
 }
 
-/// Returns the journal whose recovery button was clicked.
-fn audit_results(
+fn file_row(
     ui: &mut egui::Ui,
-    r: &rpm_storage::AuditReport,
+    inspect: &mut InspectFields,
+    i: usize,
     busy: bool,
-    lang: AppLanguage,
-) -> Option<PathBuf> {
-    let mut recover = None;
-    use rpm_storage::AuditStatus::*;
-    ui.label(crate::i18n::audit_summary(r, lang));
-    let h = ui.text_style_height(&egui::TextStyle::Body).max(22.0);
+    s: &'static Strings,
+) -> Option<String> {
+    let InspectFields {
+        manifest,
+        selected_paths,
+        explorer,
+        view_mode,
+        ..
+    } = inspect;
+    let entry: &FileManifestEntry = &manifest[i];
+    let name = if *view_mode == ManifestViewMode::Flat {
+        entry.path.as_str()
+    } else {
+        file_basename(&entry.path)
+    };
+    let mut checked = selected_paths.contains(&entry.path);
+    if theme::check(ui, &mut checked, "").changed() {
+        if checked {
+            selected_paths.insert(entry.path.clone());
+        } else if let Some(mut path) = selected_paths.take(&entry.path) {
+            path.zeroize();
+        }
+        explorer.selection_dirty = true;
+    }
+    let mut requested = None;
+    let color = category_color(explorer.category(i), ui.visuals());
+    let mark = theme::IconMark::new(Icon::File).color(color);
+    row_text(ui, mark, (name, &entry.path), |ui| {
+        let too_large = entry.size > DEFAULT_PREVIEW_MAX_BYTES as u64;
+        let button = IconButton::new(Icon::Eye, s.btn_preview).size(28.0);
+        let button = ui.add_enabled(!busy && !too_large, button.icon_size(17.0));
+        let clicked = button.clicked();
+        if too_large {
+            button.on_disabled_hover_text(s.preview_too_large_tip);
+        }
+        if clicked {
+            requested = Some(entry.path.clone());
+        }
+        ui.weak(format_bytes(entry.size));
+    });
+    requested
+}
+
+fn folder_row(ui: &mut egui::Ui, inspect: &mut InspectFields, i: usize) {
+    let (path, count, selected, bytes, open) = inspect.explorer.folder(i, &inspect.manifest);
+    let name = file_basename(path);
+    let toggle = fold_button(ui, open, name);
+    let mut all = selected == count;
+    let partly = selected > 0 && selected < count;
+    let check = ui.add(theme::Check::new(&mut all, "").indeterminate(partly));
+    row_text(ui, theme::IconMark::new(Icon::Folder), (name, path), |ui| {
+        ui.add_space(28.0 + ui.spacing().item_spacing.x);
+        ui.weak(format!("{count}  ·  {}", format_bytes(bytes)));
+    });
+    if toggle {
+        inspect.explorer.toggle(i);
+    }
+    if check.changed() {
+        let InspectFields {
+            explorer,
+            manifest,
+            selected_paths,
+            ..
+        } = inspect;
+        explorer.select(i, manifest, selected_paths, all);
+    }
+}
+
+/// Line above the rows: the box for all files, what is selected, and all folders at once.
+fn list_head(ui: &mut egui::Ui, inspect: &mut InspectFields, s: &'static Strings, summary: &str) {
+    let explorer = &inspect.explorer;
+    let shown = explorer.indices.len();
+    let mut all = shown > 0 && explorer.shown_selected() == shown;
+    let partly = !all && !inspect.selected_paths.is_empty();
+    let row = vec2(ui.available_width(), ROW);
+    let layout = egui::Layout::right_to_left(egui::Align::Center);
+    ui.allocate_ui_with_layout(row, layout, |ui| {
+        let tree = inspect.view_mode == ManifestViewMode::Tree;
+        if tree && !inspect.has_active_filters() {
+            let open = inspect.tree_default_open;
+            let text = if open {
+                s.btn_collapse_all
+            } else {
+                s.btn_expand_all
+            };
+            if theme::small_link(ui, text) {
+                if open {
+                    inspect.collapse_all_tree();
+                } else {
+                    inspect.expand_all_tree();
+                }
+            }
+        }
+        ui.with_layout(egui::Layout::left_to_right(egui::Align::Center), |ui| {
+            let check = theme::Check::new(&mut all, s.btn_select_all).indeterminate(partly);
+            if ui.add_enabled(shown > 0 || partly, check).changed() {
+                if all {
+                    inspect.select_all_filtered();
+                } else {
+                    inspect.clear_selection();
+                }
+            }
+            ui.add_space(6.0);
+            ui.add(egui::Label::new(egui::RichText::new(summary).weak()).truncate());
+        });
+    });
+}
+
+/// Returns the file to preview.
+fn file_rows(
+    ui: &mut egui::Ui,
+    inspect: &mut InspectFields,
+    busy: bool,
+    s: &'static Strings,
+) -> Option<String> {
+    const LIST: f32 = ROW * 9.5;
+    inspect.refresh_explorer();
+    if inspect.explorer.rows.is_empty() {
+        ui.weak(s.ins_no_matching_files);
+        return None;
+    }
+    let mut requested = None;
+    let tree = inspect.view_mode == ManifestViewMode::Tree;
+    let rows = inspect.explorer.rows.len();
     egui::ScrollArea::vertical()
-        .id_salt("audit_results")
-        .max_height(240.0)
+        .id_salt("inspect_manifest_list")
         .auto_shrink([false, true])
-        .show_rows(ui, h, r.entries.len(), |ui, rows| {
-            for i in rows {
-                let e = &r.entries[i];
-                ui.push_id(i, |ui| {
-                    ui.allocate_ui_with_layout(
-                        egui::vec2(ui.available_width(), h),
-                        egui::Layout::left_to_right(egui::Align::Center),
-                        |ui| {
-                            let color = match e.status {
-                                HealthyStandard | HealthyReedSolomon | Repaired => {
-                                    theme::semantic_ok(ui.visuals())
-                                }
-                                DegradedRepairable | OpaqueOrStealth | LeftoverEncrypted => {
-                                    ui.visuals().warn_fg_color
-                                }
-                                _ => ui.visuals().error_fg_color,
-                            };
-                            let badge = crate::i18n::audit_badge(e.status, lang);
-                            let w = (ui.available_width() * 0.42).min(135.0);
-                            ui.add_sized(
-                                [w, h],
-                                egui::Label::new(egui::RichText::new(badge).strong().color(color))
-                                    .truncate(),
-                            )
-                            .on_hover_text(crate::i18n::audit_detail(e, lang));
-                            if e.status == InterruptedSplitJournal
-                                && ui
-                                    .add_enabled(
-                                        !busy,
-                                        egui::Button::new(
-                                            crate::i18n::strings(lang).btn_split_recover,
-                                        ),
-                                    )
-                                    .clicked()
-                            {
-                                recover = Some(e.path.clone());
-                            }
-                            let name = e.path.file_name().unwrap_or_default().to_string_lossy();
-                            let detail = if e.rs_repaired_bytes > 0 {
-                                format!("RS {} B", e.rs_repaired_bytes)
-                            } else {
-                                format_size(e.file_size)
-                            };
-                            ui.add(egui::Label::new(format!("{detail} · {name}")).truncate())
-                                .on_hover_text(format!(
-                                    "{}\n{}\n{}",
-                                    e.path.display(),
-                                    crate::i18n::audit_detail(e, lang),
-                                    e.sha256.as_deref().unwrap_or_default()
-                                ));
-                        },
-                    );
+        .max_height(LIST)
+        // Otherwise the list shrinks to two rows where the window ends.
+        .min_scrolled_height(LIST)
+        .show_rows(ui, ROW, rows, |ui, range| {
+            let width = ui.available_width();
+            for pos in range {
+                // A click on a folder can shorten the list.
+                let Some(row) = inspect.explorer.rows.get(pos).copied() else {
+                    break;
+                };
+                ui.push_id((row.folder, row.index), |ui| {
+                    let layout = egui::Layout::left_to_right(egui::Align::Center);
+                    ui.allocate_ui_with_layout(vec2(width, ROW), layout, |ui| {
+                        ui.set_height(ROW);
+                        ui.spacing_mut().item_spacing.x = 8.0;
+                        ui.add_space((row.depth as f32 * 18.0).min(width * 0.25));
+                        if row.folder {
+                            folder_row(ui, inspect, row.index);
+                            return;
+                        }
+                        if tree {
+                            ui.add_space(FOLD + ui.spacing().item_spacing.x);
+                        }
+                        if let Some(path) = file_row(ui, inspect, row.index, busy, s) {
+                            requested = Some(path);
+                        }
+                    });
                 });
             }
         });
-    recover
+    requested
 }
 
-/// Overwriting needs a confirmation for this exact path. It is used up by one run, and
-/// typing another path does not carry it over.
-fn join_target(
-    fields: &mut crate::state::SplitJoinFields,
-) -> Result<(Option<PathBuf>, bool), PathBuf> {
-    let confirmed = fields.join_overwrite.take();
-    let text = fields.join_output_path.trim();
-    if text.is_empty() {
-        return Ok((None, false));
-    }
-    let path = PathBuf::from(text);
-    let overwrite = confirmed.as_ref() == Some(&path);
-    if path.is_file() && !overwrite {
-        return Err(path);
-    }
-    Ok((Some(path), overwrite))
+enum FileAction {
+    Preview(String),
+    Extract,
+    Delete,
 }
 
-pub(crate) fn is_secret_missing(secret: &str, use_recovery: bool) -> bool {
-    if use_recovery {
-        secret.trim().is_empty()
-    } else {
-        secret.is_empty()
+fn files_card(ui: &mut egui::Ui, state: &mut AppState, s: &'static Strings) -> Option<FileAction> {
+    let mut action = None;
+    let busy = state.busy;
+    let inspect = &mut state.inspect;
+    ui.horizontal(|ui| {
+        theme::section_title(ui, s.ins_selective_heading);
+        theme::help(ui, s.ins_preview_limits_note);
+        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+            // The first one stands on the right.
+            for (mode, text) in [
+                (ManifestViewMode::Flat, s.view_flat),
+                (ManifestViewMode::Tree, s.view_tree),
+            ] {
+                ui.selectable_value(&mut inspect.view_mode, mode, text);
+            }
+        });
+    });
+    ui.add_space(4.0);
+    filters(ui, inspect, s);
+    inspect.refresh_explorer();
+    let summary = selection_summary(inspect, state.config.language);
+    ui.add_space(4.0);
+    theme::dropzone_frame(ui.visuals()).show(ui, |ui| {
+        let inner = ui.available_width().floor().max(0.0);
+        ui.set_width(inner);
+        ui.spacing_mut().item_spacing.y = 0.0;
+        list_head(ui, inspect, s, &summary);
+        ui.separator();
+        if let Some(path) = file_rows(ui, inspect, busy, s) {
+            action = Some(FileAction::Preview(path));
+        }
+    });
+    ui.add_space(6.0);
+    let ready = !busy && !inspect.selected_paths.is_empty();
+    let folder = &mut inspect.extract_output_dir;
+    extract_row(ui, folder, ready, s).or(action)
+}
+
+/// Where the selected files go, and the buttons for them. In a wide window they share one row, so
+/// the main button stays near the list.
+fn extract_row(
+    ui: &mut egui::Ui,
+    folder: &mut String,
+    ready: bool,
+    s: &'static Strings,
+) -> Option<FileAction> {
+    const WIDE: f32 = 640.0;
+    const BUTTON: f32 = 40.0;
+    const NAME: f32 = 22.0;
+    let buttons = |ui: &mut egui::Ui| {
+        let main = theme::primary_button(s.btn_extract_selected, ui.visuals());
+        let main = ui.add_enabled(ready, main);
+        #[cfg(test)]
+        theme::record_form_metric("page_main", true, main.rect);
+        let delete = ui.add_enabled(ready, theme::secondary_button(s.upd_send));
+        if main.clicked() {
+            Some(FileAction::Extract)
+        } else {
+            delete.clicked().then_some(FileAction::Delete)
+        }
+    };
+    let mut field = |ui: &mut egui::Ui| {
+        let hint = s.hint_own_folder;
+        theme::folder_field(ui, "inspect_extract", s.opt_save_to, hint, folder, s);
+    };
+    if ui.available_width() < WIDE {
+        field(ui);
+        ui.add_space(4.0);
+        return theme::action_row(ui, "", buttons);
     }
+    // The buttons stand at the bottom, level with the field below its name.
+    let height = NAME + (theme::form_control_height(ui) + BUTTON) * 0.5;
+    let row = vec2(ui.available_width(), height);
+    let layout = egui::Layout::right_to_left(egui::Align::Max);
+    ui.allocate_ui_with_layout(row, layout, |ui| {
+        // A bottom-aligned layout would also push the texts inside the buttons down.
+        let row = vec2(ui.available_width(), BUTTON);
+        let layout = egui::Layout::right_to_left(egui::Align::Center);
+        let action = ui.allocate_ui_with_layout(row, layout, buttons).inner;
+        ui.add_space(8.0);
+        ui.with_layout(egui::Layout::top_down(egui::Align::Min), field);
+        action
+    })
+    .inner
 }
 
 pub fn ui(
@@ -475,1120 +671,81 @@ pub fn ui(
     tx: &mpsc::Sender<WorkerUpdate>,
     cancel: &Arc<AtomicBool>,
 ) {
+    const GAP: f32 = 12.0;
     let s = state.strings();
-
-    let inspect_labels = [s.lbl_vault, s.lbl_password, s.lbl_output_folder];
-
-    theme::section_card(ui, |ui| {
-        let form = theme::FormLayout::with_action_button(
-            ui,
-            ui.available_width(),
-            &inspect_labels,
-            120.0,
-            theme::FORM_MAX_FIELD_WIDTH,
-        );
-
-        let mut vault_changed = false;
-        form.row(ui, s.lbl_vault, |ui| {
-            if theme::form_text_edit(
-                ui,
-                "inspect_top",
-                &mut state.inspect.vault_path,
-                form.field_w,
-                form.row_h,
-                false,
-            )
-            .changed()
-            {
-                vault_changed = true;
-            }
-            if theme::form_action_button(ui, "inspect_top", Icon::Folder, s.btn_browse, form.row_h)
-                .clicked()
-            {
-                if let Some(p) = rfd::FileDialog::new()
-                    .add_filter("RPM Vault", &["vault", "001"])
-                    .add_filter("All Files", &["*"])
-                    .pick_file()
-                {
-                    state.inspect.vault_path = p.display().to_string();
-                    vault_changed = true;
-                }
-            }
-        });
-        if vault_changed {
-            let current = PathBuf::from(state.inspect.vault_path.trim());
-            if state.inspect.manifest_vault.as_ref() != Some(&current) {
-                let had_pending = state.inspect.preview_pending.is_some();
-                state.clear_preview_and_busy();
-                if had_pending {
-                    cancel.store(false, std::sync::atomic::Ordering::Relaxed);
-                }
-                state.inspect.reset_manifest();
+    if state.inspect.vault_path.trim().is_empty() {
+        let buttons = [s.btn_choose_vault];
+        if super::empty_state(ui, s.hero_decrypt, false, false, &buttons).is_some() {
+            if let Some(vault) = super::pick_vault() {
+                state.set_inspect_vault(&vault);
             }
         }
-
-        ui.add_space(4.0);
-        theme::check(ui, &mut state.inspect.use_recovery, s.chk_unlock_rec);
-        ui.add_space(4.0);
-        if state.inspect.use_recovery {
-            ui.weak(s.lbl_rec_phrase);
-            let rec_resp = ui.add(
-                egui::TextEdit::multiline(&mut state.inspect.recovery_phrase)
-                    .desired_width(f32::INFINITY)
-                    .desired_rows(3)
-                    .font(egui::TextStyle::Monospace),
-            );
-            theme::clear_text_edit_undoer(ui.ctx(), rec_resp.id);
-        } else {
-            form.row(ui, s.lbl_password, |ui| {
-                theme::form_secret_edit(
-                    ui,
-                    "inspect_top",
-                    &mut state.inspect.password,
-                    form.field_w,
-                    form.row_h,
-                    !state.inspect.show_password,
-                );
-                theme::reveal_button(
-                    ui,
-                    "inspect_top",
-                    &mut state.inspect.show_password,
-                    s,
-                    form.row_h,
-                );
-            });
-
-            ui.add_space(4.0);
-            theme::keyfile_row(
-                ui,
-                s.lbl_keyfile_opt,
-                false,
-                s.btn_select_keyfile,
-                s.btn_clear,
-                &mut state.inspect.keyfile,
-            );
-        }
-
-        ui.add_space(8.0);
-        ui.horizontal_wrapped(|ui| {
-            if ui
-                .add_enabled(
-                    !state.busy,
-                    theme::primary_button(s.btn_inspect_meta, ui.visuals()),
-                )
-                .clicked()
-            {
-                let p = PathBuf::from(state.inspect.vault_path.trim());
-                if !p.is_file() {
-                    state.set_status(s.err_select_vault, true);
-                } else {
-                    let use_recovery = state.inspect.use_recovery;
-                    let empty_secret = if use_recovery {
-                        is_secret_missing(&state.inspect.recovery_phrase, true)
-                    } else {
-                        is_secret_missing(&state.inspect.password, false)
-                    };
-                    if empty_secret {
-                        state.set_status(s.err_enter_pw_or_rec, true);
-                    } else {
-                        let sec = if use_recovery {
-                            std::mem::take(&mut state.inspect.recovery_phrase)
-                        } else {
-                            std::mem::take(&mut state.inspect.password)
-                        };
-                        state.clear_inspect_secrets();
-                        let keyfile = (!use_recovery)
-                            .then(|| state.inspect.keyfile.clone())
-                            .flatten();
-                        let (scope, job_cancel) = state.begin_busy_job(s.status_inspecting, cancel);
-                        worker::spawn_inspect_scoped(
-                            ctx.clone(),
-                            tx.clone(),
-                            job_cancel,
-                            Some(scope),
-                            p,
-                            use_recovery,
-                            Zeroizing::new(sec),
-                            keyfile,
-                            usize::from(state.config.pipeline_threads),
-                            state.config.language,
-                        );
-                    }
-                }
-            }
-            if ui
-                .add_enabled(!state.busy, theme::secondary_button(s.btn_integrity_check))
-                .clicked()
-            {
-                let p = PathBuf::from(state.inspect.vault_path.trim());
-                if !p.is_file() {
-                    state.set_status(s.err_select_vault, true);
-                } else {
-                    let (scope, job_cancel) =
-                        state.begin_busy_job(s.status_checking_integrity, cancel);
-                    worker::spawn_integrity_check_scoped(
-                        ctx.clone(),
-                        tx.clone(),
-                        job_cancel,
-                        Some(scope),
-                        p,
-                        usize::from(state.config.pipeline_threads),
-                        state.config.language,
-                    );
-                }
-            }
-            if ui.add(theme::secondary_button(s.btn_queue_short)).clicked() {
-                let path = PathBuf::from(state.inspect.vault_path.trim());
-                if path.is_file() {
-                    let _ = state.try_enqueue_job(QueuedJobKind::IntegrityCheck { path });
-                } else {
-                    state.set_status(s.err_select_vault, true);
-                }
-            }
-            if ui
-                .add_enabled(!state.busy, theme::secondary_button(s.btn_repair))
-                .clicked()
-            {
-                let path = PathBuf::from(state.inspect.vault_path.trim());
-                if path.is_file() {
-                    let (scope, job_cancel) = state.begin_busy_job(s.repair_running, cancel);
-                    worker::spawn_repair_scoped(
-                        ctx.clone(),
-                        tx.clone(),
-                        path,
-                        job_cancel,
-                        Some(scope),
-                        usize::from(state.config.pipeline_threads),
-                        state.config.language,
-                    );
-                } else {
-                    state.set_status(
-                        crate::i18n::missing_vault(&path, state.config.language),
-                        true,
-                    );
-                }
-            }
-            if ui.add(theme::secondary_button(s.btn_queue_short)).clicked() {
-                let path = PathBuf::from(state.inspect.vault_path.trim());
-                if path.is_file() {
-                    let _ = state.try_enqueue_job(QueuedJobKind::Repair { path });
-                } else {
-                    state.set_status(
-                        crate::i18n::missing_vault(&path, state.config.language),
-                        true,
-                    );
-                }
-            }
-        });
-        ui.add_space(4.0);
-        ui.weak(s.ins_actions_note);
-    });
-
-    ui.add_space(12.0);
-    theme::section_card(ui, |ui| {
-        egui::ScrollArea::vertical()
-            .id_salt("inspect_results")
-            .auto_shrink([false, true])
-            .max_height(210.0)
-            .show(ui, |ui| {
-                let mut view = state.inspect.results.as_str();
-                ui.add(
-                    egui::TextEdit::multiline(&mut view)
-                        .desired_width(f32::INFINITY)
-                        .desired_rows(11)
-                        .font(egui::TextStyle::Monospace),
-                );
-            });
-    });
-
-    if !state.inspect.manifest.is_empty() {
-        ui.add_space(12.0);
-        theme::section_card(ui, |ui| {
-            theme::section_title(ui, s.ins_selective_heading);
-            ui.weak(s.ins_preview_limits_note);
-            ui.add_space(4.0);
-            let filter_row_h = theme::form_control_height(ui);
-            ui.horizontal_wrapped(|ui| {
-                let filter_w = ui.available_width().clamp(80.0, 210.0);
-                let filter_resp = ui.add(
-                    theme::styled_singleline_edit(
-                        &mut state.inspect.filter_query,
-                        filter_w,
-                        filter_row_h,
-                    )
-                    .hint_text(s.ins_filter_hint),
-                );
-                #[cfg(test)]
-                theme::record_form_metric("inline_inputs", false, filter_resp.rect);
-                let _ = filter_resp;
-                ui.label(s.lbl_filter_type);
-                egui::ComboBox::from_id_salt("ins_category_filter")
-                    .icon(theme::combo_arrow)
-                    .selected_text(state.inspect.category_filter.localized_label(s))
-                    .show_ui(ui, |ui| {
-                        for cat in FileCategoryFilter::ALL {
-                            ui.selectable_value(
-                                &mut state.inspect.category_filter,
-                                cat,
-                                cat.localized_label(s),
-                            );
-                        }
-                    });
-                ui.label(s.lbl_filter_size);
-                egui::ComboBox::from_id_salt("ins_size_filter")
-                    .icon(theme::combo_arrow)
-                    .selected_text(state.inspect.size_filter.localized_label(s))
-                    .show_ui(ui, |ui| {
-                        for sz in SizeFilter::ALL {
-                            ui.selectable_value(
-                                &mut state.inspect.size_filter,
-                                sz,
-                                sz.localized_label(s),
-                            );
-                        }
-                    });
-                ui.selectable_value(
-                    &mut state.inspect.view_mode,
-                    ManifestViewMode::Tree,
-                    s.view_tree,
-                );
-                ui.selectable_value(
-                    &mut state.inspect.view_mode,
-                    ManifestViewMode::Flat,
-                    s.view_flat,
-                );
-            });
-
-            state.inspect.refresh_explorer();
-            let shown_count = state.inspect.explorer.indices.len();
-            let total_count = state.inspect.manifest.len();
-            let selected_count = state.inspect.selected_paths.len();
-            let selected_bytes = state.inspect.explorer.selected_bytes;
-            let has_filters = state.inspect.has_active_filters();
-
-            ui.horizontal_wrapped(|ui| {
-                if ui.button(s.btn_select_all).clicked() {
-                    state.inspect.select_all_filtered();
-                }
-                if ui.button(s.btn_clear_selection).clicked() {
-                    state.inspect.clear_selection();
-                }
-                if state.inspect.view_mode == ManifestViewMode::Tree && !has_filters {
-                    if ui.small_button(s.btn_expand_all).clicked() {
-                        state.inspect.expand_all_tree();
-                    }
-                    if ui.small_button(s.btn_collapse_all).clicked() {
-                        state.inspect.collapse_all_tree();
-                    }
-                }
-                if has_filters && ui.small_button(s.btn_reset_filters).clicked() {
-                    state.inspect.reset_filters();
-                }
-                let summary = match state.config.language {
-                    AppLanguage::Tr => format!(
-                        "Seçili: {selected_count}/{total_count} ({}) · Gösterilen: {shown_count}/{total_count}",
-                        format_bytes(selected_bytes)
-                    ),
-                    AppLanguage::En => format!(
-                        "Selected: {selected_count}/{total_count} ({}) · Showing: {shown_count}/{total_count}",
-                        format_bytes(selected_bytes)
-                    ),
-                };
-                ui.weak(summary);
-            });
-
-            let mut requested = None;
-            theme::dropzone_frame(ui.visuals()).show(ui, |ui| {
-                let inner = ui.available_width().floor().max(0.0);
-                ui.set_min_width(inner);
-                ui.set_max_width(inner);
-                let inspect = &mut state.inspect;
-                inspect.refresh_explorer();
-                if inspect.explorer.rows.is_empty() {
-                    ui.weak(s.ins_no_matching_files);
-                    return;
-                }
-                let h = ui
-                    .spacing()
-                    .interact_size
-                    .y
-                    .max(ui.text_style_height(&egui::TextStyle::Body));
-                egui::ScrollArea::vertical()
-                    .id_salt("inspect_manifest_list")
-                    .auto_shrink([false, true])
-                    .max_height(260.0)
-                    .show_rows(ui, h, inspect.explorer.rows.len(), |ui, range| {
-                        let width = ui.available_width();
-                        for pos in range {
-                            let row = inspect.explorer.rows[pos];
-                            ui.push_id((row.folder, row.index), |ui| {
-                                let i = row.index;
-                                ui.allocate_ui_with_layout(
-                                    egui::vec2(width, h),
-                                    egui::Layout::left_to_right(egui::Align::Center),
-                                    |ui| {
-                                        ui.set_height(h);
-                                        ui.add_space((row.depth as f32 * 12.).min(width * 0.25));
-                                        if row.folder {
-                                            let (path, count, selected, bytes, open) =
-                                                inspect.explorer.folder(i, &inspect.manifest);
-                                            if ui
-                                                .small_button(if open { "▼" } else { "▶" })
-                                                .clicked()
-                                            {
-                                                inspect.explorer.toggle(i);
-                                            }
-                                            let mut all = selected == count;
-                                            if ui
-                                                .add(theme::Check::new(&mut all, "").indeterminate(
-                                                    selected > 0 && selected < count,
-                                                ))
-                                                .changed()
-                                            {
-                                                inspect.explorer.select(
-                                                    i,
-                                                    &inspect.manifest,
-                                                    &mut inspect.selected_paths,
-                                                    all,
-                                                );
-                                            }
-                                            ui.with_layout(
-                                                egui::Layout::right_to_left(egui::Align::Center),
-                                                |ui| {
-                                                    ui.weak(format!(
-                                                        "({}, {})",
-                                                        count,
-                                                        format_bytes(bytes)
-                                                    ));
-                                                    ui.with_layout(
-                                                        egui::Layout::left_to_right(
-                                                            egui::Align::Center,
-                                                        ),
-                                                        |ui| {
-                                                            ui.add(
-                                                                egui::Label::new(
-                                                                    egui::RichText::new(
-                                                                        file_basename(path),
-                                                                    )
-                                                                    .strong(),
-                                                                )
-                                                                .truncate(),
-                                                            )
-                                                            .on_hover_text(path);
-                                                        },
-                                                    );
-                                                },
-                                            );
-                                        } else {
-                                            let e = &inspect.manifest[i];
-                                            let name =
-                                                if inspect.view_mode == ManifestViewMode::Flat {
-                                                    &e.path
-                                                } else {
-                                                    file_basename(&e.path)
-                                                };
-                                            let before = inspect.selected_paths.len();
-                                            render_manifest_file_row(
-                                                ui,
-                                                e,
-                                                name,
-                                                inspect.explorer.category(i),
-                                                &mut inspect.selected_paths,
-                                                state.busy,
-                                                &mut requested,
-                                                s,
-                                            );
-                                            inspect.explorer.selection_dirty |=
-                                                before != inspect.selected_paths.len();
-                                        }
-                                    },
-                                );
-                            });
-                        }
-                    });
-            });
-
-            ui.add_space(6.0);
-            if let Some(path) = requested {
-                state.inspect.clear_preview();
-                let use_recovery = state.inspect.use_recovery;
-                let empty_secret = if use_recovery {
-                    is_secret_missing(&state.inspect.recovery_phrase, true)
-                } else {
-                    is_secret_missing(&state.inspect.password, false)
-                };
-                if empty_secret {
-                    state.set_status(s.err_enter_pw_or_rec, true);
-                } else {
-                    let secret = Zeroizing::new(std::mem::take(if use_recovery {
-                        &mut state.inspect.recovery_phrase
-                    } else {
-                        &mut state.inspect.password
-                    }));
-                    state.clear_inspect_secrets();
-                    let vault_path = state
-                        .inspect
-                        .manifest_vault
-                        .clone()
-                        .unwrap_or_else(|| PathBuf::from(state.inspect.vault_path.trim()));
-                    let target = VaultDiffTarget {
-                        path: vault_path,
-                        use_recovery,
-                        secret,
-                        keyfile: (!use_recovery)
-                            .then(|| state.inspect.keyfile.clone())
-                            .flatten(),
-                    };
-                    let (gen, scope, preview_cancel) =
-                        state.begin_preview_job(s.preview_loading, cancel);
-                    worker::spawn_preview_scoped(
-                        ctx.clone(),
-                        tx.clone(),
-                        preview_cancel,
-                        Some(scope),
-                        gen,
-                        target,
-                        path,
-                        usize::from(state.config.pipeline_threads),
-                        state.config.language,
-                    );
-                }
-            }
-            let extract_form = theme::FormLayout::with_action_button(
-                ui,
-                ui.available_width(),
-                &inspect_labels,
-                120.0,
-                theme::FORM_MAX_FIELD_WIDTH,
-            );
-            extract_form.row(ui, s.lbl_output_folder, |ui| {
-                theme::form_folder_edit(
-                    ui,
-                    "inspect_extract",
-                    &mut state.inspect.extract_output_dir,
-                    s.hint_own_folder,
-                    extract_form.field_w,
-                    extract_form.row_h,
-                );
-                if theme::form_action_button(
-                    ui,
-                    "inspect_extract",
-                    Icon::Folder,
-                    s.btn_browse,
-                    extract_form.row_h,
-                )
-                .clicked()
-                {
-                    if let Some(dir) = rfd::FileDialog::new().pick_folder() {
-                        state.inspect.extract_output_dir = dir.display().to_string();
-                    }
-                }
-            });
-
-            ui.weak(s.ins_reenter_creds_hint);
-            ui.add_space(4.0);
-
-            let can_extract = !state.busy && !state.inspect.selected_paths.is_empty();
-            let extract = ui
-                .horizontal_wrapped(|ui| {
-                    let clicked = ui
-                        .add_enabled(
-                            can_extract,
-                            theme::primary_button(s.btn_extract_selected, ui.visuals()),
-                        )
-                        .clicked();
-                    if ui
-                        .add_enabled(can_extract, egui::Button::new(s.upd_send))
-                        .clicked()
-                    {
-                        super::update::send_selected(state);
-                    }
-                    clicked
-                })
-                .inner;
-            if extract {
-                let vault = state
-                    .inspect
-                    .manifest_vault
-                    .clone()
-                    .unwrap_or_else(|| PathBuf::from(state.inspect.vault_path.trim()));
-                if !vault.is_file() {
-                    state.set_status(s.err_select_vault, true);
-                } else if state.inspect.selected_paths.is_empty() {
-                    state.set_status(s.err_select_manifest_files, true);
-                } else {
-                    let use_recovery = state.inspect.use_recovery;
-                    let empty_secret = if use_recovery {
-                        is_secret_missing(&state.inspect.recovery_phrase, true)
-                    } else {
-                        is_secret_missing(&state.inspect.password, false)
-                    };
-                    if empty_secret {
-                        state.set_status(s.err_enter_pw_or_rec, true);
-                    } else {
-                        let out_opt = {
-                            let trimmed = state.inspect.extract_output_dir.trim();
-                            if trimmed.is_empty() {
-                                Ok(None)
-                            } else {
-                                let p = PathBuf::from(trimmed);
-                                if !p.is_dir() {
-                                    Err(s.err_invalid_out_dir)
-                                } else {
-                                    Ok(Some(p))
-                                }
-                            }
-                        };
-                        match out_opt {
-                            Err(msg) => state.set_status(msg, true),
-                            Ok(out_opt) => {
-                                let sec = if use_recovery {
-                                    std::mem::take(&mut state.inspect.recovery_phrase)
-                                } else {
-                                    std::mem::take(&mut state.inspect.password)
-                                };
-                                state.clear_inspect_secrets();
-                                let keyfile = (!use_recovery)
-                                    .then(|| state.inspect.keyfile.clone())
-                                    .flatten();
-                                let mut chosen: Vec<String> =
-                                    state.inspect.selected_paths.iter().cloned().collect();
-                                chosen.sort();
-                                let (scope, job_cancel) =
-                                    state.begin_transfer_job(s.status_extracting_selected, cancel);
-                                worker::spawn_selective_extract_scoped(
-                                    ctx.clone(),
-                                    tx.clone(),
-                                    job_cancel,
-                                    Some(scope),
-                                    vault,
-                                    use_recovery,
-                                    Zeroizing::new(sec),
-                                    keyfile,
-                                    chosen,
-                                    out_opt,
-                                    usize::from(state.config.pipeline_threads),
-                                    state.config.language,
-                                );
-                            }
-                        }
-                    }
-                }
-            }
-        });
+        return;
     }
 
-    ui.add_space(12.0);
-    super::update::ui(ui, ctx, state, tx, cancel);
-    ui.add_space(12.0);
-    theme::section_card(ui, |ui| {
-        theme::section_title(ui, s.diff_heading);
-        ui.weak(s.diff_subtitle);
-        ui.add_space(6.0);
-
-        ui.add_enabled_ui(!state.busy, |ui| {
-            let mut kind = state.diff.target_b_kind;
-            theme::controls_row(ui, |ui| {
-                ui.label(s.diff_target_b);
-                ui.selectable_value(&mut kind, DiffTargetKind::Vault, s.diff_vault);
-                ui.selectable_value(&mut kind, DiffTargetKind::LocalFolder, s.diff_folder);
-            });
-            if kind != state.diff.target_b_kind {
-                state.diff.set_target_b_kind(kind);
-            }
-            theme::check(ui, &mut state.diff.ignore_mtime, s.ignore_mtime);
-            if kind == DiffTargetKind::LocalFolder {
-                theme::check(ui, &mut state.diff.respect_rpmignore, s.enc_respect_ignore);
-            }
-        });
-        let folder = state.diff.target_b_kind == DiffTargetKind::LocalFolder;
-        let diff_w = ui.available_width().floor();
-        if diff_w >= 760.0 {
-            let gap = 16.0_f32;
-            let col_w = ((diff_w - gap) * 0.5).floor();
-            let orig_spacing_x = ui.spacing().item_spacing.x;
-            ui.horizontal_top(|ui| {
-                ui.spacing_mut().item_spacing.x = gap;
-                ui.allocate_ui_with_layout(
-                    egui::vec2(col_w, 0.0),
-                    egui::Layout::top_down(egui::Align::Min),
-                    |ui| {
-                        ui.spacing_mut().item_spacing.x = orig_spacing_x;
-                        ui.set_width(col_w);
-                        ui.set_max_width(col_w);
-                        diff_vault_side_ui(
-                            ui,
-                            "diff_vault_a",
-                            false,
-                            s.lbl_vault_a,
-                            &mut state.diff.vault_a_path,
-                            &mut state.diff.keyfile_a,
-                            &mut state.diff.use_recovery_a,
-                            &mut state.diff.password_a,
-                            &mut state.diff.show_password_a,
-                            &mut state.diff.recovery_phrase_a,
-                            s,
-                        );
-                    },
-                );
-                ui.allocate_ui_with_layout(
-                    egui::vec2(col_w, 0.0),
-                    egui::Layout::top_down(egui::Align::Min),
-                    |ui| {
-                        ui.spacing_mut().item_spacing.x = orig_spacing_x;
-                        ui.set_width(col_w);
-                        ui.set_max_width(col_w);
-                        diff_vault_side_ui(
-                            ui,
-                            "diff_vault_b",
-                            folder,
-                            if folder { s.folder_b } else { s.lbl_vault_b },
-                            if folder {
-                                &mut state.diff.folder_b
-                            } else {
-                                &mut state.diff.vault_b_path
-                            },
-                            &mut state.diff.keyfile_b,
-                            &mut state.diff.use_recovery_b,
-                            &mut state.diff.password_b,
-                            &mut state.diff.show_password_b,
-                            &mut state.diff.recovery_phrase_b,
-                            s,
-                        );
-                    },
-                );
-            });
-        } else {
-            diff_vault_side_ui(
-                ui,
-                "diff_vault_a",
-                false,
-                s.lbl_vault_a,
-                &mut state.diff.vault_a_path,
-                &mut state.diff.keyfile_a,
-                &mut state.diff.use_recovery_a,
-                &mut state.diff.password_a,
-                &mut state.diff.show_password_a,
-                &mut state.diff.recovery_phrase_a,
-                s,
-            );
-            ui.add_space(6.0);
-            ui.separator();
-            ui.add_space(6.0);
-            diff_vault_side_ui(
-                ui,
-                "diff_vault_b",
-                folder,
-                if folder { s.folder_b } else { s.lbl_vault_b },
-                if folder {
-                    &mut state.diff.folder_b
-                } else {
-                    &mut state.diff.vault_b_path
-                },
-                &mut state.diff.keyfile_b,
-                &mut state.diff.use_recovery_b,
-                &mut state.diff.password_b,
-                &mut state.diff.show_password_b,
-                &mut state.diff.recovery_phrase_b,
-                s,
-            );
-        }
-
-        ui.add_space(8.0);
-        if ui
-            .add_enabled(
-                !state.busy,
-                theme::primary_button(s.btn_compare_vaults, ui.visuals()),
-            )
-            .clicked()
-        {
-            let path_a = PathBuf::from(state.diff.vault_a_path.trim());
-            let path_b = PathBuf::from(if folder {
-                state.diff.folder_b.trim()
-            } else {
-                state.diff.vault_b_path.trim()
-            });
-            let valid_b = if folder {
-                rpm_storage::is_real_directory(&path_b)
-            } else {
-                path_b.is_file()
-            };
-            if !path_a.is_file() || !valid_b {
-                state.set_status(
-                    if folder && !valid_b {
-                        s.audit_invalid
-                    } else {
-                        s.err_diff_select_vaults
-                    },
-                    true,
-                );
-            } else {
-                let use_recovery_a = state.diff.use_recovery_a;
-                let use_recovery_b = state.diff.use_recovery_b;
-                let missing_a = if use_recovery_a {
-                    is_secret_missing(&state.diff.recovery_phrase_a, true)
-                } else {
-                    is_secret_missing(&state.diff.password_a, false)
-                };
-                let missing_b = if use_recovery_b {
-                    is_secret_missing(&state.diff.recovery_phrase_b, true)
-                } else {
-                    is_secret_missing(&state.diff.password_b, false)
-                };
-
-                if missing_a || (!folder && missing_b) {
-                    state.set_status(s.err_diff_enter_creds, true);
-                } else {
-                    let sec_a = Zeroizing::new(if use_recovery_a {
-                        std::mem::take(&mut state.diff.recovery_phrase_a)
-                    } else {
-                        std::mem::take(&mut state.diff.password_a)
-                    });
-                    let sec_b = Zeroizing::new(if use_recovery_b {
-                        std::mem::take(&mut state.diff.recovery_phrase_b)
-                    } else {
-                        std::mem::take(&mut state.diff.password_b)
-                    });
-                    state.clear_diff_secrets();
-
-                    let target_a = VaultDiffTarget {
-                        path: path_a,
-                        use_recovery: use_recovery_a,
-                        secret: sec_a,
-                        keyfile: (!use_recovery_a)
-                            .then(|| state.diff.keyfile_a.clone())
-                            .flatten(),
-                    };
-                    let target_b = if folder {
-                        worker::DiffTargetB::LocalFolder {
-                            path: path_b,
-                            respect_rpmignore: state.diff.respect_rpmignore,
-                        }
-                    } else {
-                        worker::DiffTargetB::Vault(VaultDiffTarget {
-                            path: path_b,
-                            use_recovery: use_recovery_b,
-                            secret: sec_b,
-                            keyfile: (!use_recovery_b)
-                                .then(|| state.diff.keyfile_b.clone())
-                                .flatten(),
-                        })
-                    };
-
-                    state.diff.clear();
-                    let (scope, job_cancel) =
-                        state.begin_busy_job(s.status_comparing_vaults, cancel);
-                    worker::spawn_vault_diff_scoped_with_options(
-                        ctx.clone(),
-                        tx.clone(),
-                        job_cancel,
-                        Some(scope),
-                        target_a,
-                        target_b,
-                        state.diff.ignore_mtime,
-                        usize::from(state.config.pipeline_threads),
-                        Default::default(),
-                        state.config.language,
-                    );
-                }
-            }
-        }
-
-        ui.add_space(8.0);
-        if let Some(data) = &state.diff.last_diff {
-            if let Some((path, format)) = report_export_bar(ui, state, "diff") {
-                let context = rpm_storage::DiffExportContext {
-                    label_a: data.label_a.clone(),
-                    label_b: data.label_b.clone(),
-                    ignore_mtime: data.ignore_mtime,
-                    generated_at_utc: std::time::SystemTime::now()
-                        .duration_since(std::time::UNIX_EPOCH)
-                        .ok()
-                        .map(|t| rpm_storage::packager::format_unix_rfc3339(t.as_secs())),
-                    language: state.config.language,
-                };
-                let result = rpm_storage::write_diff_report(&path, &data.diff, &context, format);
-                report_status(state, result);
-            }
-        }
-        egui::ScrollArea::vertical()
-            .id_salt("inspect_diff_results")
-            .auto_shrink([false, true])
-            .max_height(210.0)
-            .show(ui, |ui| {
-                let mut view = state.diff.results.as_str();
-                ui.add(
-                    egui::TextEdit::multiline(&mut view)
-                        .desired_width(f32::INFINITY)
-                        .desired_rows(10)
-                        .font(egui::TextStyle::Monospace),
-                );
-            });
+    let mut action = None;
+    let change = super::vault_card(ui, &state.inspect.vault_path, s, |ui| {
+        action = vault_actions(ui, state.busy, s);
     });
+    if let Some((action, queue)) = action {
+        run_action(ctx, state, (tx, cancel), action, queue);
+    }
+    if change {
+        if let Some(vault) = super::pick_vault() {
+            state.set_inspect_vault(&vault);
+        }
+    }
 
-    ui.add_space(12.0);
-    audit_card(ui, ctx, state, tx, cancel);
-    ui.add_space(12.0);
-    super::shamir::section(ui, state);
-    ui.add_space(12.0);
-    theme::section_card(ui, |ui| {
-        let split_header = egui::CollapsingHeader::new(s.split_tool_heading)
-            .id_salt("inspect_split_join_tool")
-            .default_open(false);
-        #[cfg(test)]
-        let split_header = if state.split_join.force_open_for_test {
-            split_header.open(Some(true))
-        } else {
-            split_header
+    ui.add_space(GAP);
+    let listed = !state.inspect.manifest.is_empty();
+    let open = theme::section_card(ui, |ui| {
+        let i = &mut state.inspect;
+        let unlock = super::Unlock {
+            group: "inspect_top",
+            name: s.lbl_password,
+            password: &mut i.password,
+            shown: &mut i.show_password,
+            keyfile: &mut i.keyfile,
+            words: Some((&mut i.use_recovery, &mut i.recovery_phrase)),
+            focus: &mut state.focus_secret,
         };
-        split_header.show(ui, |ui| {
-            ui.weak(s.split_tool_subtitle);
-            ui.add_space(6.0);
-
-            let sj_form = theme::FormLayout::with_action_button(
-                ui,
-                ui.available_width(),
-                &[
-                    s.lbl_split_source,
-                    s.lbl_split_part_size,
-                    s.lbl_output_folder,
-                    s.lbl_join_part,
-                    s.lbl_join_output,
-                ],
-                150.0,
-                theme::FORM_MAX_FIELD_WIDTH,
-            );
-
-            sj_form.row(ui, s.lbl_split_source, |ui| {
-                theme::form_text_edit(
-                    ui,
-                    "inspect_split_join",
-                    &mut state.split_join.split_source_path,
-                    sj_form.field_w,
-                    sj_form.row_h,
-                    false,
-                );
-                if theme::form_action_button(
-                    ui,
-                    "inspect_split_join",
-                    Icon::Folder,
-                    s.btn_browse,
-                    sj_form.row_h,
-                )
-                .clicked()
-                {
-                    if let Some(p) = rfd::FileDialog::new()
-                        .add_filter("RPM Vault", &["vault"])
-                        .add_filter("All Files", &["*"])
-                        .pick_file()
-                    {
-                        state.split_join.split_source_path = p.display().to_string();
-                    }
-                }
-            });
-
-            sj_form.row(ui, s.lbl_split_part_size, |ui| {
-                ui.horizontal_wrapped(|ui| {
-                    egui::ComboBox::from_id_salt("tool_split_preset")
-                        .icon(theme::combo_arrow)
-                        .selected_text(state.split_join.split_preset.localized_label(s))
-                        .show_ui(ui, |ui| {
-                            for preset in SplitSizePreset::STANDALONE_ALL {
-                                ui.selectable_value(
-                                    &mut state.split_join.split_preset,
-                                    preset,
-                                    preset.localized_label(s),
-                                );
-                            }
-                        });
-                    if state.split_join.split_preset == SplitSizePreset::Custom {
-                        let resp = ui.add(theme::styled_singleline_edit(
-                            &mut state.split_join.split_custom_mb,
-                            80.0,
-                            sj_form.row_h,
-                        ));
-                        #[cfg(test)]
-                        theme::record_form_metric("inline_inputs", false, resp.rect);
-                        let _ = resp;
-                        ui.label("MiB");
-                    }
-                });
-            });
-
-            sj_form.row(ui, s.lbl_output_folder, |ui| {
-                theme::form_text_edit(
-                    ui,
-                    "inspect_split_join",
-                    &mut state.split_join.split_output_dir,
-                    sj_form.field_w,
-                    sj_form.row_h,
-                    false,
-                );
-                if theme::form_action_button(
-                    ui,
-                    "inspect_split_join",
-                    Icon::Folder,
-                    s.btn_browse,
-                    sj_form.row_h,
-                )
-                .clicked()
-                {
-                    if let Some(dir) = rfd::FileDialog::new().pick_folder() {
-                        state.split_join.split_output_dir = dir.display().to_string();
-                    }
-                }
-            });
-            ui.add_space(4.0);
-            if ui
-                .add_enabled(!state.busy, egui::Button::new(s.btn_split_now))
-                .clicked()
-            {
-                let src = PathBuf::from(state.split_join.split_source_path.trim());
-                if !src.is_file() {
-                    state.set_status(s.err_split_select_vault, true);
-                } else {
-                    let part_res = state
-                        .split_join
-                        .split_preset
-                        .resolve_bytes(&state.split_join.split_custom_mb);
-                    let out_dir_res = {
-                        let trimmed = state.split_join.split_output_dir.trim();
-                        if trimmed.is_empty() {
-                            Ok(None)
-                        } else {
-                            let d = PathBuf::from(trimmed);
-                            if d.is_dir() {
-                                Ok(Some(d))
-                            } else {
-                                Err(s.err_invalid_out_dir)
-                            }
-                        }
-                    };
-                    match (part_res, out_dir_res) {
-                        (Ok(Some(part_bytes)), Ok(out_dir)) => {
-                            let (scope, job_cancel) =
-                                state.begin_transfer_job(s.status_splitting, cancel);
-                            worker::spawn_split_vault_scoped(
-                                ctx.clone(),
-                                tx.clone(),
-                                job_cancel,
-                                Some(scope),
-                                src,
-                                out_dir,
-                                part_bytes,
-                                state.config.language,
-                            );
-                        }
-                        (Ok(None) | Err(SplitSizeError::InvalidCustomValue), _) => {
-                            state.set_status(s.err_split_invalid_mb, true);
-                        }
-                        (Err(SplitSizeError::OutOfRange), _) => {
-                            state.set_status(s.err_split_out_of_range, true);
-                        }
-                        (Err(SplitSizeError::TooManyParts), _) => {
-                            state.set_status(s.err_split_too_many_parts, true);
-                        }
-                        (_, Err(msg)) => {
-                            state.set_status(msg, true);
-                        }
-                    }
-                }
+        unlock.show(ui, s);
+        ui.add_space(8.0);
+        // The password is forgotten after every use.
+        let again = listed && state.inspect.secret_missing();
+        let text = if again { s.ins_reenter_creds_hint } else { "" };
+        theme::action_row(ui, egui::RichText::new(text).weak(), |ui| {
+            if listed {
+                let button = theme::secondary_button(s.btn_inspect_meta);
+                return ui.add_enabled(!state.busy, button).clicked();
             }
-
-            ui.add_space(8.0);
-            ui.separator();
-            ui.add_space(8.0);
-
-            sj_form.row(ui, s.lbl_join_part, |ui| {
-                theme::form_text_edit(
-                    ui,
-                    "inspect_split_join",
-                    &mut state.split_join.join_part_path,
-                    sj_form.field_w,
-                    sj_form.row_h,
-                    false,
-                );
-                if theme::form_action_button(
-                    ui,
-                    "inspect_split_join",
-                    Icon::Folder,
-                    s.btn_browse,
-                    sj_form.row_h,
-                )
-                .clicked()
-                {
-                    if let Some(p) = rfd::FileDialog::new()
-                        .add_filter("Split Vault Part (.001)", &["001"])
-                        .add_filter("All Files", &["*"])
-                        .pick_file()
-                    {
-                        state.split_join.join_part_path = p.display().to_string();
-                    }
-                }
-            });
-
-            sj_form.row(ui, s.lbl_join_output, |ui| {
-                theme::form_text_edit(
-                    ui,
-                    "inspect_split_join",
-                    &mut state.split_join.join_output_path,
-                    sj_form.field_w,
-                    sj_form.row_h,
-                    false,
-                );
-                if theme::form_action_button(
-                    ui,
-                    "inspect_split_join",
-                    Icon::Folder,
-                    s.btn_browse,
-                    sj_form.row_h,
-                )
-                .clicked()
-                {
-                    if let Some(p) = rfd::FileDialog::new()
-                        .add_filter("RPM Vault", &["vault"])
-                        .add_filter("All Files", &["*"])
-                        .save_file()
-                    {
-                        state.split_join.join_output_path = p.display().to_string();
-                        state.split_join.join_overwrite = Some(p);
-                    }
-                }
-            });
-            ui.add_space(4.0);
-            if ui
-                .add_enabled(!state.busy, egui::Button::new(s.btn_join_now))
-                .clicked()
-            {
-                let part = PathBuf::from(state.split_join.join_part_path.trim());
-                if !part.is_file() {
-                    state.set_status(s.err_join_select_part, true);
-                } else {
-                    let (out_opt, overwrite) = match join_target(&mut state.split_join) {
-                        Ok(target) => target,
-                        Err(path) => {
-                            state.set_status(
-                                format!("{} {}", s.err_join_exists, path.display()),
-                                true,
-                            );
-                            return;
-                        }
-                    };
-                    let (scope, job_cancel) = state.begin_transfer_job(s.status_joining, cancel);
-                    worker::spawn_join_vault_scoped(
-                        ctx.clone(),
-                        tx.clone(),
-                        job_cancel,
-                        Some(scope),
-                        part,
-                        out_opt,
-                        overwrite,
-                        state.config.language,
-                    );
-                }
-            }
-        });
+            let main = theme::primary_button(s.btn_inspect_meta, ui.visuals());
+            let main = ui.add_enabled(!state.busy, main);
+            #[cfg(test)]
+            theme::record_form_metric("page_main", true, main.rect);
+            main.clicked()
+        })
     });
+    if open {
+        open_vault(ctx, state, (tx, cancel));
+    }
+
+    if !state.inspect.manifest.is_empty() {
+        ui.add_space(GAP);
+        match theme::section_card(ui, |ui| files_card(ui, state, s)) {
+            Some(FileAction::Preview(path)) => preview(ctx, state, (tx, cancel), path),
+            Some(FileAction::Extract) => extract(ctx, state, (tx, cancel)),
+            Some(FileAction::Delete) => super::update::send_selected(state),
+            None => {}
+        }
+    }
+    if !state.inspect.results.is_empty() {
+        ui.add_space(GAP);
+        details(ui, &mut state.inspect, s);
+    }
+    ui.add_space(GAP);
+    super::update::ui(ui, ctx, state, tx, cancel);
+
     if let Some(preview) = &mut state.inspect.preview {
         if preview.show(ctx, s) {
             state.inspect.clear_preview();
@@ -1598,42 +755,328 @@ pub fn ui(
 
 #[cfg(test)]
 mod tests {
-    use super::{is_secret_missing, join_target};
+    use super::*;
+    use crate::app::preview_tests::{isolated_app, run_frame};
+    use crate::app::RpmApp;
 
-    #[test]
-    fn join_overwrites_only_the_exact_path_confirmed_in_the_save_dialog() {
-        let dir = tempfile::tempdir().unwrap();
-        let old = dir.path().join("old.vault");
-        let other = dir.path().join("other.vault");
-        std::fs::write(&old, b"old").unwrap();
-        std::fs::write(&other, b"other").unwrap();
-        let mut fields = crate::state::SplitJoinFields::default();
-        assert_eq!(join_target(&mut fields), Ok((None, false)));
+    fn entry(path: &str) -> FileManifestEntry {
+        FileManifestEntry {
+            path: path.into(),
+            size: 5,
+            modified_unix: 0,
+        }
+    }
 
-        fields.join_output_path = old.display().to_string();
-        assert_eq!(join_target(&mut fields), Err(old.clone()));
-
-        fields.join_overwrite = Some(old.clone());
-        assert_eq!(join_target(&mut fields), Ok((Some(old.clone()), true)));
-        // One confirmation covers one run.
-        assert_eq!(join_target(&mut fields), Err(old.clone()));
-
-        fields.join_overwrite = Some(old);
-        fields.join_output_path = other.display().to_string();
-        assert_eq!(join_target(&mut fields), Err(other));
-
-        let fresh = dir.path().join("fresh.vault");
-        fields.join_output_path = fresh.display().to_string();
-        assert_eq!(join_target(&mut fields), Ok((Some(fresh), false)));
+    fn opened(app: &mut RpmApp, vault: &str, files: usize) {
+        app.state.select_tab(crate::state::Tab::Inspect);
+        app.state.set_inspect_vault(Path::new(vault));
+        let files = (0..files).map(|i| entry(&format!("{i:03}.txt"))).collect();
+        app.state.inspect.set_manifest(vault.into(), files);
     }
 
     #[test]
-    fn secret_missing_check_allows_whitespace_password_but_rejects_whitespace_recovery() {
-        assert!(is_secret_missing("", false));
-        assert!(!is_secret_missing("   ", false));
-        assert!(!is_secret_missing("pw", false));
-        assert!(is_secret_missing("", true));
-        assert!(is_secret_missing("   \t\n ", true));
-        assert!(!is_secret_missing("abandon", true));
+    fn another_vault_takes_nothing_over_from_the_last_one() {
+        let mut app = isolated_app();
+        let state = &mut app.state;
+        state.set_inspect_vault(Path::new("a.vault"));
+        state
+            .inspect
+            .set_results("a.vault".into(), "SHA-256: 00".into(), true);
+        state.update.remove_paths_text = "all/**".into();
+        state.update.output_path = "a-new.vault".into();
+        state.update.add_sources = vec!["new.txt".into()];
+
+        // The same vault again keeps what the user prepared.
+        state.set_inspect_vault(Path::new("a.vault"));
+        assert_eq!(state.update.remove_paths_text, "all/**");
+        assert!(!state.inspect.results.is_empty());
+
+        // This is how a vault arrives from the desktop.
+        state.add_dropped_paths(vec!["b.vault".into()], Some(crate::state::Tab::Inspect));
+        assert_eq!(state.inspect.vault(), Path::new("b.vault"));
+        assert!(state.update.remove_paths_text.is_empty());
+        assert!(state.update.output_path.is_empty() && state.update.add_sources.is_empty());
+        assert!(state.inspect.results.is_empty() && state.inspect.results_vault.is_none());
+    }
+
+    #[test]
+    fn a_missing_password_puts_the_cursor_into_its_field_and_keeps_the_form() {
+        let dir = tempfile::tempdir().unwrap();
+        let vault = dir.path().join("a.vault");
+        std::fs::write(&vault, b"x").unwrap();
+        let ctx = egui::Context::default();
+        crate::fonts::configure_fonts(&ctx);
+        let mut app = isolated_app();
+        opened(&mut app, &vault.display().to_string(), 3);
+        run_frame(&ctx, &mut app, vec![]);
+        assert!(ctx.memory(|m| m.focused()).is_none());
+
+        let (tx, cancel) = (app.tx.clone(), Arc::clone(&app.cancel));
+        app.state.inspect.selected_paths.insert("000.txt".into());
+        extract(&ctx, &mut app.state, (&tx, &cancel));
+        assert!(app.state.is_error && !app.state.busy);
+        assert_eq!(app.state.inspect.selected_paths.len(), 1);
+        run_frame(&ctx, &mut app, vec![]);
+        run_frame(&ctx, &mut app, vec![egui::Event::Text("pw".into())]);
+        assert_eq!(app.state.inspect.password, "pw");
+
+        // The update takes the same password. When it cannot start, the password stays.
+        app.state.update.remove_paths_text = "000.txt".into();
+        let password = std::mem::take(&mut app.state.inspect.password);
+        let missing = crate::tabs::update::prepare(&mut app.state).err();
+        assert_eq!(
+            missing.as_deref(),
+            Some(app.state.strings().err_enter_pw_or_rec)
+        );
+        assert!(app.state.focus_secret && app.state.update.recovery_prompt.is_none());
+        app.state.inspect.password = password;
+        app.state.update.keep_existing_recovery = true;
+        app.state.update.keep_recovery_phrase = "wrong words".into();
+        assert!(crate::tabs::update::prepare(&mut app.state).is_err());
+        assert_eq!(app.state.inspect.password, "pw");
+    }
+
+    #[test]
+    fn a_check_from_the_queue_names_its_vault_and_keeps_the_open_list() {
+        let ctx = egui::Context::default();
+        let done = |app: &mut RpmApp, vault: &str| {
+            app.tx
+                .send(WorkerUpdate::IntegrityDone {
+                    text: "SHA-256: 00".into(),
+                    ok: true,
+                    sha256_only: false,
+                    vault_path: vault.into(),
+                })
+                .unwrap();
+            app.drain_updates(&ctx);
+        };
+        let mut app = isolated_app();
+        opened(&mut app, "open.vault", 3);
+        done(&mut app, "queued.vault");
+        let inspect = &app.state.inspect;
+        assert_eq!(inspect.vault(), Path::new("open.vault"));
+        assert_eq!(inspect.manifest.len(), 3);
+        assert_eq!(
+            inspect.results_vault.as_deref(),
+            Some(Path::new("queued.vault"))
+        );
+        let shown = shown_text(&mut app);
+        assert!(shown.contains("queued.vault"), "{shown}");
+
+        // Without a chosen vault the page would only show the dial.
+        let mut app = isolated_app();
+        done(&mut app, "queued.vault");
+        assert_eq!(app.state.inspect.vault(), Path::new("queued.vault"));
+        app.state.select_tab(crate::state::Tab::Inspect);
+        assert!(shown_text(&mut app).contains("SHA-256"));
+    }
+
+    #[test]
+    fn the_files_of_a_vault_that_is_no_longer_chosen_are_not_shown() {
+        let ctx = egui::Context::default();
+        let mut app = isolated_app();
+        for (chosen, files) in [("b.vault", 0), ("a.vault", 1)] {
+            app.state.set_inspect_vault(Path::new(chosen));
+            app.tx
+                .send(WorkerUpdate::InspectDone {
+                    text: "Name : a".into(),
+                    status: "opened".into(),
+                    manifest: vec![entry("secret.txt")],
+                    vault_path: "a.vault".into(),
+                })
+                .unwrap();
+            app.drain_updates(&ctx);
+            assert_eq!(app.state.inspect.manifest.len(), files, "{chosen}");
+            assert_eq!(app.state.inspect.results.is_empty(), files == 0);
+            assert_eq!(app.state.inspect.vault(), Path::new(chosen));
+        }
+    }
+
+    #[test]
+    fn the_main_button_needs_no_scrolling() {
+        use crate::state::Tab;
+        for lang in [AppLanguage::Tr, AppLanguage::En] {
+            for tab in [Tab::Decrypt, Tab::Inspect, Tab::Rekey] {
+                let ctx = egui::Context::default();
+                crate::fonts::configure_fonts(&ctx);
+                let mut app = isolated_app();
+                app.state.set_language(lang);
+                app.state.decrypt.vaults = vec!["a.vault".into()];
+                app.state.inspect.vault_path = "a.vault".into();
+                app.state.rekey.vault_path = "a.vault".into();
+                app.state.select_tab(tab);
+                let mut metrics = Vec::new();
+                for _ in 0..4 {
+                    let input = egui::RawInput {
+                        screen_rect: Some(egui::Rect::from_min_size(
+                            egui::Pos2::ZERO,
+                            vec2(1080.0, 740.0),
+                        )),
+                        ..Default::default()
+                    };
+                    metrics = theme::capture_form_metrics(|| {
+                        let mut out = ctx.run_ui(input, |ui| app.render_ui(ui));
+                        out.textures_delta.clear();
+                    })
+                    .1;
+                }
+                let main: Vec<_> = metrics.iter().filter(|m| m.group == "page_main").collect();
+                assert_eq!(main.len(), 1, "{tab:?} {lang:?}");
+                assert!(
+                    main[0].rect.bottom() < 720.0,
+                    "{tab:?} {lang:?}: {:?}",
+                    main[0]
+                );
+            }
+        }
+    }
+
+    fn shown_text(app: &mut RpmApp) -> String {
+        fn collect(shape: &egui::Shape, out: &mut String) {
+            match shape {
+                egui::Shape::Text(text) => {
+                    out.push_str(text.galley.text());
+                    out.push('\n');
+                }
+                egui::Shape::Vec(shapes) => shapes.iter().for_each(|s| collect(s, out)),
+                _ => {}
+            }
+        }
+        let ctx = egui::Context::default();
+        crate::fonts::configure_fonts(&ctx);
+        let mut text = String::new();
+        for _ in 0..4 {
+            let input = egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(
+                    egui::Pos2::ZERO,
+                    vec2(1080.0, 1400.0),
+                )),
+                ..Default::default()
+            };
+            let mut out = ctx.run_ui(input, |ui| app.render_ui(ui));
+            out.textures_delta.clear();
+            text.clear();
+            out.shapes.iter().for_each(|s| collect(&s.shape, &mut text));
+        }
+        text
+    }
+
+    #[test]
+    fn a_missing_password_scrolls_to_its_field() {
+        let dir = tempfile::tempdir().unwrap();
+        let vault = dir.path().join("a.vault");
+        std::fs::write(&vault, b"x").unwrap();
+        let ctx = egui::Context::default();
+        crate::fonts::configure_fonts(&ctx);
+        let mut app = isolated_app();
+        opened(&mut app, &vault.display().to_string(), 30);
+        let mut time = 0.0;
+        let mut frame = |app: &mut RpmApp, scroll: f32| {
+            time += 0.05;
+            let at = egui::pos2(500.0, 200.0);
+            let input = egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(
+                    egui::Pos2::ZERO,
+                    vec2(1080.0, 640.0),
+                )),
+                time: Some(time),
+                events: vec![
+                    egui::Event::PointerMoved(at),
+                    egui::Event::MouseWheel {
+                        unit: egui::MouseWheelUnit::Point,
+                        delta: vec2(0.0, scroll),
+                        phase: egui::TouchPhase::Move,
+                        source: egui::MouseWheelSource::Wheel,
+                        modifiers: Default::default(),
+                    },
+                ],
+                ..Default::default()
+            };
+            theme::capture_form_metrics(|| {
+                let mut out = ctx.run_ui(input, |ui| app.render_ui(ui));
+                out.textures_delta.clear();
+            })
+            .1
+            .into_iter()
+            .find(|m| m.group == "inspect_top")
+            .map(|m| m.rect.center().y)
+            .unwrap()
+        };
+        for _ in 0..5 {
+            frame(&mut app, 0.0);
+        }
+        let mut y = 0.0;
+        for _ in 0..40 {
+            y = frame(&mut app, -100.0);
+        }
+        assert!(y < 0.0, "{y}");
+        for _ in 0..20 {
+            frame(&mut app, 0.0);
+        }
+        let (tx, cancel) = (app.tx.clone(), Arc::clone(&app.cancel));
+        app.state.inspect.selected_paths.insert("000.txt".into());
+        extract(&ctx, &mut app.state, (&tx, &cancel));
+        let mut ys = Vec::new();
+        for _ in 0..30 {
+            ys.push(frame(&mut app, 0.0));
+        }
+        assert!((0.0..600.0).contains(ys.last().unwrap()), "{ys:?}");
+    }
+
+    #[test]
+    fn the_list_keeps_its_height_where_the_window_ends() {
+        let ctx = egui::Context::default();
+        crate::fonts::configure_fonts(&ctx);
+        let mut inspect = InspectFields::default();
+        inspect.set_manifest(
+            "a.vault".into(),
+            (0..50).map(|i| entry(&format!("{i:03}.txt"))).collect(),
+        );
+        for height in [200.0, 900.0] {
+            let mut used = 0.0;
+            let input = egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(
+                    egui::Pos2::ZERO,
+                    vec2(900.0, height),
+                )),
+                ..Default::default()
+            };
+            let mut out = ctx.run_ui(input, |ui| {
+                egui::ScrollArea::vertical().show(ui, |ui| {
+                    let top = ui.cursor().top();
+                    file_rows(ui, &mut inspect, false, &crate::i18n::EN);
+                    used = ui.cursor().top() - top;
+                });
+            });
+            out.textures_delta.clear();
+            assert!(used > ROW * 9.0, "{used} in a window of {height}");
+        }
+    }
+
+    #[test]
+    fn a_report_becomes_a_table_without_losing_a_line() {
+        let ctx = egui::Context::default();
+        crate::fonts::configure_fonts(&ctx);
+        let report = "TITLE (no password)\nFile Size : 5 bytes\nSHA-256: 00ff\n\nC:\\a: b";
+        let mut out = ctx.run_ui(Default::default(), |ui| facts(ui, report));
+        out.textures_delta.clear();
+        let texts: Vec<String> = out
+            .shapes
+            .iter()
+            .filter_map(|s| match &s.shape {
+                egui::Shape::Text(text) => Some(text.galley.text().to_owned()),
+                _ => None,
+            })
+            .collect();
+        for part in [
+            "TITLE (no password)",
+            "File Size",
+            "5 bytes",
+            "SHA-256",
+            "00ff",
+            "C:\\a: b",
+        ] {
+            assert!(texts.iter().any(|t| t == part), "{part} in {texts:?}");
+        }
     }
 }

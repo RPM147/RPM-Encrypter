@@ -337,13 +337,12 @@ pub fn format_integrity_report_with_split(
     }
 }
 
-/// Format unlocked Vault v5 metadata & file manifest summary for localized GUI display.
+/// Format unlocked Vault v5 metadata for localized GUI display. The files have their own list.
 pub fn format_inspect_report(info: &VaultInfo, lang: AppLanguage) -> String {
     format_inspect_report_with_split(info, None, lang)
 }
 
-/// Format unlocked Vault v5 metadata & file manifest summary with optional split part count
-/// aligned inside the header block (before the file manifest listing).
+/// Format unlocked Vault v5 metadata with an optional split part count.
 pub fn format_inspect_report_with_split(
     info: &VaultInfo,
     split_parts: Option<usize>,
@@ -462,35 +461,6 @@ pub fn format_inspect_report_with_split(
         });
     }
 
-    if !m.files.is_empty() {
-        lines.push(String::new());
-        match lang {
-            AppLanguage::Tr => {
-                lines.push(format!("DOSYA LİSTESİ ({} girdi):", m.files.len()));
-                for entry in m.files.iter().take(MAX_REPORT_ENTRIES) {
-                    lines.push(format!("  - {} ({} bayt)", entry.path, entry.size));
-                }
-                if m.files.len() > MAX_REPORT_ENTRIES {
-                    lines.push(format!(
-                        "  ... ve {} girdi daha",
-                        m.files.len() - MAX_REPORT_ENTRIES
-                    ));
-                }
-            }
-            AppLanguage::En => {
-                lines.push(format!("FILE MANIFEST ({} entries):", m.files.len()));
-                for entry in m.files.iter().take(MAX_REPORT_ENTRIES) {
-                    lines.push(format!("  - {} ({} bytes)", entry.path, entry.size));
-                }
-                if m.files.len() > MAX_REPORT_ENTRIES {
-                    lines.push(format!(
-                        "  ... and {} more",
-                        m.files.len() - MAX_REPORT_ENTRIES
-                    ));
-                }
-            }
-        }
-    }
     lines.join("\n")
 }
 
@@ -2238,6 +2208,7 @@ pub(crate) fn spawn_integrity_check_scoped(
                         text,
                         ok: rep.ok,
                         sha256_only: rep.sha256_only,
+                        vault_path: vault,
                     },
                 );
             }
@@ -2415,10 +2386,10 @@ pub(crate) fn spawn_inspect_scoped_with_options(
                 }
                 let text = format_inspect_report_with_split(&info, split_parts, lang);
                 let status = match (lang, info.is_hidden_compartment) {
-                    (AppLanguage::Tr, true) => "Gizli kasa meta verisi açıldı",
-                    (AppLanguage::Tr, false) => "Kasa meta verisi açıldı",
-                    (AppLanguage::En, true) => "Hidden vault metadata unlocked",
-                    (AppLanguage::En, false) => "Vault metadata unlocked",
+                    (AppLanguage::Tr, true) => "Gizli kasa açıldı",
+                    (AppLanguage::Tr, false) => "Kasa açıldı",
+                    (AppLanguage::En, true) => "Hidden vault opened",
+                    (AppLanguage::En, false) => "Vault opened",
                 };
                 let manifest = info.metadata.files.clone();
                 send_scoped(

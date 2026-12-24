@@ -515,7 +515,9 @@ fn gui_workers_all_10_operations_and_bilingual_reports_matrix() {
                 text,
                 ok,
                 sha256_only,
+                vault_path,
             } => {
+                assert_eq!(vault_path, std_vault);
                 assert!(ok && !sha256_only);
                 let cols: Vec<usize> = text
                     .split("\n\n")

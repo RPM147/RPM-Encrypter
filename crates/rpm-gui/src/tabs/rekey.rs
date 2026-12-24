@@ -1,4 +1,4 @@
-//! Re-Key tab UI (O(1) password and optional keyfile rotation).
+//! Change the password and the keyfile of a vault without encrypting it again.
 
 use std::path::PathBuf;
 use std::sync::atomic::AtomicBool;
@@ -7,9 +7,130 @@ use std::sync::{mpsc, Arc};
 use eframe::egui;
 use zeroize::Zeroizing;
 
-use crate::icons::Icon;
-use crate::state::{strength_from_score, AppState, WorkerUpdate};
+use crate::i18n::Strings;
+use crate::state::{AppState, WorkerUpdate};
 use crate::{theme, worker};
+
+struct Request {
+    vault: PathBuf,
+    old_password: Zeroizing<String>,
+    new_password: Zeroizing<String>,
+    old_keyfile: Option<PathBuf>,
+    new_keyfile: Option<PathBuf>,
+}
+
+/// Take the form if it is complete. Its passwords are gone from it afterwards.
+fn take_request(state: &mut AppState, s: &'static Strings) -> Result<Request, String> {
+    let vault = PathBuf::from(state.rekey.vault_path.trim());
+    if !vault.is_file() {
+        return Err(crate::i18n::missing_vault(&vault, state.config.language));
+    }
+    let r = &mut state.rekey;
+    if r.current_password.is_empty() || r.new_password.is_empty() {
+        state.focus_secret = r.current_password.is_empty();
+        return Err(s.err_enter_both_pw.into());
+    }
+    if r.new_password != r.confirm_password {
+        return Err(s.err_new_pw_mismatch.into());
+    }
+    if r.new_pw_strength_cache.is_weak(&r.new_password) && !r.allow_weak_new_password {
+        return Err(s.err_weak_pw_confirm.into());
+    }
+    let new_keyfile = if r.keep_same_keyfile {
+        r.current_keyfile.clone()
+    } else {
+        r.new_keyfile.clone()
+    };
+    let request = Request {
+        vault,
+        old_password: Zeroizing::new(std::mem::take(&mut r.current_password)),
+        new_password: Zeroizing::new(std::mem::take(&mut r.new_password)),
+        old_keyfile: r.current_keyfile.clone(),
+        new_keyfile,
+    };
+    state.clear_rekey_secrets();
+    Ok(request)
+}
+
+fn new_key(ui: &mut egui::Ui, state: &mut AppState, s: &'static Strings) {
+    let lang = state.config.language;
+    let r = &mut state.rekey;
+    let password = super::NewPassword {
+        group: "rekey_new",
+        name: s.lbl_new_pw,
+        password: &mut r.new_password,
+        confirm: &mut r.confirm_password,
+        shown: &mut r.show_new_password,
+        cache: &mut r.new_pw_strength_cache,
+    };
+    let (changed, score) = password.show(ui, s, lang);
+    if changed {
+        r.allow_weak_new_password = false;
+    }
+    if super::is_weak(score) {
+        super::weak_password_row(ui, &mut r.allow_weak_new_password, s);
+    }
+    theme::columns(
+        ui,
+        r,
+        |ui, r| {
+            ui.add_space(21.0);
+            theme::switch_row(ui, &mut r.keep_same_keyfile, s.chk_keep_same_kf, None);
+        },
+        |ui, r| {
+            if !r.keep_same_keyfile {
+                let help = Some(s.rek_new_kf_help);
+                let keyfile = &mut r.new_keyfile;
+                theme::keyfile_field(ui, "rekey_new_kf", s.rek_new_kf, help, keyfile, s);
+            }
+        },
+    );
+}
+
+/// Returns whether to start.
+fn form(ui: &mut egui::Ui, state: &mut AppState, s: &'static Strings) -> bool {
+    const GAP: f32 = 12.0;
+    if super::vault_card(ui, &state.rekey.vault_path, s, |_| {}) {
+        if let Some(vault) = super::pick_vault() {
+            state.rekey.vault_path = vault.display().to_string();
+        }
+    }
+
+    ui.add_space(GAP);
+    let r = &mut state.rekey;
+    theme::section_card(ui, |ui| {
+        let unlock = super::Unlock {
+            group: "rekey_old",
+            name: s.lbl_current_pw,
+            password: &mut r.current_password,
+            shown: &mut r.show_password,
+            keyfile: &mut r.current_keyfile,
+            words: None,
+            focus: &mut state.focus_secret,
+        };
+        unlock.show(ui, s);
+    });
+
+    ui.add_space(GAP);
+    theme::section_card(ui, |ui| new_key(ui, state, s));
+
+    ui.add_space(GAP);
+    theme::section_card(ui, |ui| {
+        let warn = theme::semantic_warn(ui.visuals());
+        theme::with_help(ui, s.rek_limits_note, |ui| {
+            let text = egui::RichText::new(s.rek_leak_note).color(warn);
+            ui.add(egui::Label::new(text).wrap());
+        });
+        ui.add_space(4.0);
+        theme::action_row(ui, "", |ui| {
+            let main = theme::primary_button(s.btn_rekey_now, ui.visuals());
+            let main = ui.add_enabled(!state.busy, main);
+            #[cfg(test)]
+            theme::record_form_metric("page_main", true, main.rect);
+            main.clicked()
+        })
+    })
+}
 
 pub fn ui(
     ui: &mut egui::Ui,
@@ -19,189 +140,87 @@ pub fn ui(
     cancel: &Arc<AtomicBool>,
 ) {
     let s = state.strings();
-    ui.weak(s.rek_limits_note);
-    ui.add_space(10.0);
-
-    theme::section_card(ui, |ui| {
-        let form = theme::FormLayout::with_action_button(
-            ui,
-            ui.available_width(),
-            &[
-                s.lbl_vault,
-                s.lbl_current_pw,
-                s.lbl_new_pw,
-                s.lbl_strength,
-                s.lbl_confirm_new,
-            ],
-            140.0,
-            theme::FORM_MAX_FIELD_WIDTH,
-        );
-
-        form.row(ui, s.lbl_vault, |ui| {
-            theme::form_text_edit(
-                ui,
-                "rekey_form",
-                &mut state.rekey.vault_path,
-                form.field_w,
-                form.row_h,
-                false,
-            );
-            if theme::form_action_button(ui, "rekey_form", Icon::Folder, s.btn_browse, form.row_h)
-                .clicked()
-            {
-                if let Some(p) = rfd::FileDialog::new()
-                    .add_filter("RPM Vault", &["vault", "001"])
-                    .add_filter("All Files", &["*"])
-                    .pick_file()
-                {
-                    state.rekey.vault_path = p.display().to_string();
-                }
+    if state.rekey.vault_path.trim().is_empty() {
+        let buttons = [s.btn_choose_vault];
+        if super::empty_state(ui, s.hero_decrypt, false, false, &buttons).is_some() {
+            if let Some(vault) = super::pick_vault() {
+                state.rekey.vault_path = vault.display().to_string();
             }
-        });
-
-        form.row(ui, s.lbl_current_pw, |ui| {
-            theme::form_secret_edit(
-                ui,
-                "rekey_form",
-                &mut state.rekey.current_password,
-                form.field_w,
-                form.row_h,
-                !state.rekey.show_password,
-            );
-            theme::reveal_button(
-                ui,
-                "rekey_form",
-                &mut state.rekey.show_password,
-                s,
-                form.row_h,
-            );
-        });
-
-        ui.add_space(4.0);
-        theme::keyfile_row(
-            ui,
-            s.lbl_current_kf,
-            false,
-            s.btn_select_keyfile,
-            s.btn_clear,
-            &mut state.rekey.current_keyfile,
-        );
-
-        ui.add_space(6.0);
-        ui.separator();
-        ui.add_space(6.0);
-
-        let new_pw_score = state
-            .rekey
-            .new_pw_strength_cache
-            .score(&state.rekey.new_password);
-        let (lbl, frac) = strength_from_score(new_pw_score, state.config.language);
-        form.row(ui, s.lbl_new_pw, |ui| {
-            let resp = theme::form_secret_edit(
-                ui,
-                "rekey_form",
-                &mut state.rekey.new_password,
-                form.field_w,
-                form.row_h,
-                !state.rekey.show_password,
-            );
-            if resp.changed() {
-                state.rekey.allow_weak_new_password = false;
-            }
-        });
-
-        form.row_with_height(ui, s.lbl_strength, 18.0, |ui| {
-            theme::strength_meter(ui, frac, lbl);
-        });
-
-        form.row(ui, s.lbl_confirm_new, |ui| {
-            theme::form_secret_edit(
-                ui,
-                "rekey_form",
-                &mut state.rekey.confirm_password,
-                form.field_w,
-                form.row_h,
-                !state.rekey.show_password,
-            );
-        });
-
-        let new_pw_weak = new_pw_score.is_some_and(|score| score < zxcvbn::Score::Two);
-        if new_pw_weak {
-            ui.add_space(4.0);
-            ui.colored_label(theme::semantic_warn(ui.visuals()), s.warn_weak_pw);
-            theme::check(
-                ui,
-                &mut state.rekey.allow_weak_new_password,
-                s.chk_allow_weak_pw,
+        }
+        return;
+    }
+    if !form(ui, state, s) {
+        return;
+    }
+    match take_request(state, s) {
+        Ok(request) => {
+            let (scope, job_cancel) = state.begin_busy_job(s.status_rekeying, cancel);
+            worker::spawn_rekey_scoped(
+                ctx.clone(),
+                tx.clone(),
+                job_cancel,
+                Some(scope),
+                request.vault,
+                request.old_password,
+                request.new_password,
+                request.old_keyfile,
+                request.new_keyfile,
+                state.config.kdf_params(),
+                state.config.language,
             );
         }
+        Err(err) => state.set_status(err, true),
+    }
+}
 
-        ui.add_space(6.0);
-        theme::check(ui, &mut state.rekey.keep_same_keyfile, s.chk_keep_same_kf);
-        if !state.rekey.keep_same_keyfile {
-            ui.add_space(4.0);
-            theme::keyfile_row(
-                ui,
-                s.lbl_new_kf_opt,
-                false,
-                s.btn_select_new_kf,
-                s.btn_clear,
-                &mut state.rekey.new_keyfile,
-            );
-        }
-    });
+#[cfg(test)]
+mod tests {
+    use super::*;
 
-    ui.add_space(12.0);
-    if ui
-        .add_enabled(
-            !state.busy,
-            theme::primary_button(s.btn_rekey_now, ui.visuals()),
-        )
-        .clicked()
-    {
-        let p = PathBuf::from(state.rekey.vault_path.trim());
-        if !p.is_file() {
-            state.set_status(crate::i18n::missing_vault(&p, state.config.language), true);
-            return;
-        }
-        if state.rekey.current_password.is_empty() || state.rekey.new_password.is_empty() {
-            state.set_status(s.err_enter_both_pw, true);
-            return;
-        }
-        if state.rekey.new_password != state.rekey.confirm_password {
-            state.set_status(s.err_new_pw_mismatch, true);
-            return;
-        }
-        if state
-            .rekey
-            .new_pw_strength_cache
-            .is_weak(&state.rekey.new_password)
-            && !state.rekey.allow_weak_new_password
-        {
-            state.set_status(s.err_weak_pw_confirm, true);
-            return;
-        }
-        let old_pw = Zeroizing::new(std::mem::take(&mut state.rekey.current_password));
-        let new_pw = Zeroizing::new(std::mem::take(&mut state.rekey.new_password));
-        let new_kf = if state.rekey.keep_same_keyfile {
-            state.rekey.current_keyfile.clone()
-        } else {
-            state.rekey.new_keyfile.clone()
-        };
-        state.clear_rekey_secrets();
-        let (scope, job_cancel) = state.begin_busy_job(s.status_rekeying, cancel);
-        worker::spawn_rekey_scoped(
-            ctx.clone(),
-            tx.clone(),
-            job_cancel,
-            Some(scope),
-            p,
-            old_pw,
-            new_pw,
-            state.rekey.current_keyfile.clone(),
-            new_kf,
-            state.config.kdf_params(),
-            state.config.language,
-        );
+    #[test]
+    fn the_form_is_taken_only_when_it_is_complete() {
+        let dir = tempfile::tempdir().unwrap();
+        let vault = dir.path().join("a.vault");
+        std::fs::write(&vault, b"x").unwrap();
+        let mut state = AppState::from_config(Default::default(), None);
+        let s = state.strings();
+        let missing = dir.path().join("b.vault").display().to_string();
+        state.rekey.vault_path = missing.clone();
+        assert!(take_request(&mut state, s)
+            .err()
+            .unwrap()
+            .contains(&missing));
+
+        state.rekey.vault_path = vault.display().to_string();
+        let error = |state: &mut AppState| take_request(state, s).err();
+        assert_eq!(error(&mut state).as_deref(), Some(s.err_enter_both_pw));
+        assert!(state.focus_secret);
+        state.rekey.current_password = "old".into();
+        state.rekey.new_password = "abcd".into();
+        assert_eq!(error(&mut state).as_deref(), Some(s.err_new_pw_mismatch));
+        state.rekey.confirm_password = "abcd".into();
+        assert_eq!(error(&mut state).as_deref(), Some(s.err_weak_pw_confirm));
+        assert_eq!(state.rekey.current_password, "old");
+
+        state.rekey.allow_weak_new_password = true;
+        state.rekey.current_keyfile = Some("old.key".into());
+        state.rekey.new_keyfile = Some("new.key".into());
+        let request = take_request(&mut state, s).ok().unwrap();
+        assert_eq!(request.old_password.as_str(), "old");
+        assert_eq!(request.new_password.as_str(), "abcd");
+        // The new keyfile counts only when the old one is not kept.
+        assert_eq!(request.new_keyfile, Some(PathBuf::from("old.key")));
+        assert!(state.rekey.current_password.is_empty() && state.rekey.new_password.is_empty());
+        assert!(!state.rekey.allow_weak_new_password);
+
+        state.rekey.keep_same_keyfile = false;
+        state.rekey.new_keyfile = None;
+        let strong = "C0rrect-H0rse-B@ttery!99";
+        state.rekey.current_password = "old".into();
+        state.rekey.new_password = strong.into();
+        state.rekey.confirm_password = strong.into();
+        let request = take_request(&mut state, s).ok().unwrap();
+        assert_eq!(request.old_keyfile, Some(PathBuf::from("old.key")));
+        assert_eq!(request.new_keyfile, None);
     }
 }

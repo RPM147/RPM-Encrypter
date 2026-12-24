@@ -23,6 +23,7 @@ pub enum Icon {
     Help,
     Key,
     Lock,
+    More,
     Pause,
     ShieldCheck,
     Toolbox,
@@ -31,7 +32,7 @@ pub enum Icon {
 }
 
 impl Icon {
-    pub const ALL: [Icon; 19] = [
+    pub const ALL: [Icon; 20] = [
         Icon::Activity,
         Icon::ArrowDown,
         Icon::ArrowUp,
@@ -46,6 +47,7 @@ impl Icon {
         Icon::Help,
         Icon::Key,
         Icon::Lock,
+        Icon::More,
         Icon::Pause,
         Icon::ShieldCheck,
         Icon::Toolbox,
@@ -284,6 +286,11 @@ pub fn paint_with(painter: &Painter, icon: Icon, rect: Rect, color: Color32, wid
             p.path(shackle);
             p.dot(12.0, 15.7, 1.4);
         }
+        Icon::More => {
+            for x in [5.5, 12.0, 18.5] {
+                p.dot(x, 12.0, 1.7);
+            }
+        }
         Icon::Pause => {
             p.line(&[(8.5, 6.0), (8.5, 18.0)]);
             p.line(&[(15.5, 6.0), (15.5, 18.0)]);
@@ -433,7 +440,12 @@ mod tests {
                 .map(|s| s.shape.visual_bounding_rect())
                 .filter(|r| r.is_positive())
                 .fold(Rect::NOTHING, Rect::union);
-            assert!(drawn.width() > 6.0 && drawn.height() > 6.0, "{icon:?}");
+            // Three dots in a row are flat.
+            let min_height = if icon == Icon::More { 3.0 } else { 6.0 };
+            assert!(
+                drawn.width() > 6.0 && drawn.height() > min_height,
+                "{icon:?}"
+            );
             assert!(rect.expand(0.5).contains_rect(drawn), "{icon:?}: {drawn:?}");
         }
     }

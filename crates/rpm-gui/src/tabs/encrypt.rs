@@ -492,64 +492,6 @@ fn pick_folder(state: &mut AppState) {
     }
 }
 
-enum AddSources {
-    Files,
-    Folder,
-}
-
-/// Title with the buttons that fill the list, and the list below it.
-fn sources(
-    ui: &mut egui::Ui,
-    s: &'static Strings,
-    (id, title, help): (&'static str, &str, Option<&str>),
-    paths: &mut Vec<PathBuf>,
-) -> Option<AddSources> {
-    let mut add = None;
-    ui.horizontal(|ui| {
-        let title = theme::semibold(ui.ctx(), title, 14.0);
-        let _title = ui.label(title);
-        #[cfg(test)]
-        theme::record_form_metric("files_header", false, _title.rect);
-        if let Some(help) = help {
-            theme::help(ui, help);
-        }
-        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-            if paths.len() > 1 && ui.button(s.btn_clear_list).clicked() {
-                paths.clear();
-            }
-            if ui.button(s.btn_add_folder).clicked() {
-                add = Some(AddSources::Folder);
-            }
-            let files = ui.button(s.btn_add_files);
-            #[cfg(test)]
-            theme::record_form_metric("files_header", true, files.rect);
-            if files.clicked() {
-                add = Some(AddSources::Files);
-            }
-        });
-    });
-    if !paths.is_empty() {
-        ui.add_space(4.0);
-        // Half of the next row shows that there are more.
-        super::file_list(ui, id, 151.0, paths, s.btn_remove);
-    }
-    add
-}
-
-fn weak_password_row(ui: &mut egui::Ui, allow: &mut bool, s: &'static Strings) {
-    ui.horizontal_wrapped(|ui| {
-        ui.colored_label(theme::semantic_warn(ui.visuals()), s.warn_weak_pw);
-        ui.add_space(8.0);
-        let _check = theme::check(ui, allow, s.chk_allow_weak_pw);
-        #[cfg(test)]
-        theme::record_form_metric("accept_weak", true, _check.rect);
-    });
-}
-
-fn is_weak(score: Option<zxcvbn::Score>) -> bool {
-    score.is_some_and(|score| score < zxcvbn::Score::Two)
-}
-
 fn custom_size(ui: &mut egui::Ui, mib: &mut String) {
     let row = egui::vec2(ui.available_width(), theme::form_control_height(ui));
     let layout = egui::Layout::right_to_left(egui::Align::Center);
@@ -609,6 +551,8 @@ fn options_summary(e: &EncryptFields, s: &'static Strings) -> String {
     parts.join("  ·  ")
 }
 
+const PATHS: &str = "encrypt_paths";
+
 fn options(ui: &mut egui::Ui, e: &mut EncryptFields, s: &'static Strings) {
     theme::columns(
         ui,
@@ -620,11 +564,14 @@ fn options(ui: &mut egui::Ui, e: &mut EncryptFields, s: &'static Strings) {
             } else {
                 e.output_dir.clone()
             };
-            if theme::folder_field(ui, s.opt_save_to, s.hint_first_file, &mut dir, s) {
+            if theme::folder_field(ui, PATHS, s.opt_save_to, s.hint_first_file, &mut dir, s) {
                 e.set_output_dir(dir);
             }
         },
-        |ui, e| theme::keyfile_field(ui, s.opt_keyfile, Some(s.keyfile_help), &mut e.keyfile, s),
+        |ui, e| {
+            let help = Some(s.keyfile_help);
+            theme::keyfile_field(ui, PATHS, s.opt_keyfile, help, &mut e.keyfile, s);
+        },
     );
     ui.add_space(4.0);
     theme::columns(
@@ -720,13 +667,13 @@ fn hidden_vault(ui: &mut egui::Ui, state: &mut AppState, s: &'static Strings, ou
         s.hidden_section_title,
         Some(s.hidden_limits_note),
     );
-    match sources(ui, s, head, &mut e.hidden_sources) {
-        Some(AddSources::Files) => {
+    match super::sources(ui, s, head, &mut e.hidden_sources) {
+        Some(super::AddSources::Files) => {
             if let Some(files) = rfd::FileDialog::new().pick_files() {
                 e.add_hidden_sources(files);
             }
         }
-        Some(AddSources::Folder) => {
+        Some(super::AddSources::Folder) => {
             if let Some(folder) = rfd::FileDialog::new().pick_folder() {
                 e.add_hidden_sources(vec![folder]);
             }
@@ -746,15 +693,15 @@ fn hidden_vault(ui: &mut egui::Ui, state: &mut AppState, s: &'static Strings, ou
     if changed {
         e.allow_weak_password = false;
     }
-    if is_weak(score) && !outer_weak {
-        weak_password_row(ui, &mut e.allow_weak_password, s);
+    if super::is_weak(score) && !outer_weak {
+        super::weak_password_row(ui, &mut e.allow_weak_password, s);
     }
     theme::columns(
         ui,
         e,
         |ui, e| {
             let help = Some(s.keyfile_help_hidden);
-            theme::keyfile_field(ui, s.opt_keyfile, help, &mut e.hidden_keyfile, s);
+            theme::keyfile_field(ui, PATHS, s.opt_keyfile, help, &mut e.hidden_keyfile, s);
         },
         |ui, e| {
             ui.add_space(21.0);
@@ -901,23 +848,9 @@ fn vault_summary(state: &AppState, s: &'static Strings) -> String {
 }
 
 fn action_card(ui: &mut egui::Ui, state: &mut AppState, s: &'static Strings) {
-    const BUTTONS: f32 = 300.0;
-    let notes = notes(state, s, ui.visuals());
-    for (color, text) in &notes {
-        ui.colored_label(*color, text);
-    }
-    if !notes.is_empty() {
-        ui.add_space(4.0);
-    }
-    let summary = vault_summary(state, s);
-    let narrow = ui.available_width() < BUTTONS + 240.0;
-    if narrow {
-        ui.label(&summary);
-    }
+    theme::notes(ui, &notes(state, s, ui.visuals()));
     let mut start = None;
-    let row = egui::vec2(ui.available_width(), 40.0);
-    let layout = egui::Layout::right_to_left(egui::Align::Center);
-    ui.allocate_ui_with_layout(row, layout, |ui| {
+    theme::action_row(ui, vault_summary(state, s), |ui| {
         let main = theme::primary_button(s.btn_encrypt_now, ui.visuals());
         let main = ui.add_enabled(!state.busy, main);
         #[cfg(test)]
@@ -928,11 +861,6 @@ fn action_card(ui: &mut egui::Ui, state: &mut AppState, s: &'static Strings) {
         let queue = theme::secondary_button(s.btn_add_to_queue);
         if ui.add(queue).clicked() {
             start = Some(true);
-        }
-        if !narrow {
-            ui.with_layout(egui::Layout::left_to_right(egui::Align::Center), |ui| {
-                ui.add(egui::Label::new(&summary).truncate());
-            });
         }
     });
     if let Some(queue) = start {
@@ -945,10 +873,12 @@ fn form(ui: &mut egui::Ui, state: &mut AppState, s: &'static Strings) {
     theme::page_header_with(ui, s.tab_encrypt, |ui| profile_menu(ui, state, s));
 
     let head = ("enc_sources", s.enc_sources, None);
-    let add = theme::section_card(ui, |ui| sources(ui, s, head, &mut state.encrypt.sources));
+    let add = theme::section_card(ui, |ui| {
+        super::sources(ui, s, head, &mut state.encrypt.sources)
+    });
     match add {
-        Some(AddSources::Files) => pick_files(state),
-        Some(AddSources::Folder) => pick_folder(state),
+        Some(super::AddSources::Files) => pick_files(state),
+        Some(super::AddSources::Folder) => pick_folder(state),
         None => {}
     }
 
@@ -968,10 +898,10 @@ fn form(ui: &mut egui::Ui, state: &mut AppState, s: &'static Strings) {
         if changed {
             e.allow_weak_password = false;
         }
-        if is_weak(score) {
-            weak_password_row(ui, &mut e.allow_weak_password, s);
+        if super::is_weak(score) {
+            super::weak_password_row(ui, &mut e.allow_weak_password, s);
         }
-        is_weak(score)
+        super::is_weak(score)
     });
 
     ui.add_space(GAP);

@@ -5,6 +5,7 @@ use eframe::egui::{
     WidgetInfo,
 };
 use rpm_storage::config::ThemeMode;
+use zeroize::Zeroize;
 
 use crate::i18n::Strings;
 use crate::icons::{self, Icon, IconButton};
@@ -704,19 +705,43 @@ pub fn option_row<R>(
     .inner
 }
 
-/// Field with its name above it. Two of them stand side by side in [`pair`].
+/// Field with its name above it. Two of them stand side by side in [`columns`].
 pub fn named_field<R>(
     ui: &mut egui::Ui,
     name: &str,
     help_text: Option<&str>,
     add_field: impl FnOnce(&mut egui::Ui, egui::Id) -> R,
 ) -> R {
+    linked_field(ui, name, help_text, None, add_field).0
+}
+
+/// Small text that acts like a button. Returns whether it was clicked.
+pub fn small_link(ui: &mut egui::Ui, text: &str) -> bool {
+    let color = palette(ui.visuals()).accent;
+    let text = egui::RichText::new(text).small().color(color);
+    ui.link(text).clicked()
+}
+
+/// Button as high as the fields, for a card without fields.
+pub fn row_button<'a>(ui: &egui::Ui, text: &'a str) -> egui::Button<'a> {
+    egui::Button::new(text).min_size(egui::vec2(0.0, form_control_height(ui)))
+}
+
+/// [`named_field`] with a link at the end of its name. The second value tells whether the link
+/// was clicked.
+pub fn linked_field<R>(
+    ui: &mut egui::Ui,
+    name: &str,
+    help_text: Option<&str>,
+    link: Option<&str>,
+    add_field: impl FnOnce(&mut egui::Ui, egui::Id) -> R,
+) -> (R, bool) {
     const NAME: f32 = 20.0;
     ui.vertical(|ui| {
         ui.spacing_mut().item_spacing.y = 2.0;
         let row = egui::vec2(ui.available_width(), NAME);
         let layout = egui::Layout::left_to_right(egui::Align::Center);
-        let label = ui
+        let (label, clicked) = ui
             .allocate_ui_with_layout(row, layout, |ui| {
                 ui.set_min_height(NAME);
                 let text = egui::RichText::new(name.trim_end_matches(':')).small();
@@ -725,10 +750,14 @@ pub fn named_field<R>(
                     let button = IconButton::new(Icon::Help, help_text);
                     ui.add(button.size(NAME).icon_size(15.0));
                 }
-                label.id
+                let clicked = link.is_some_and(|link| {
+                    let end = egui::Layout::right_to_left(egui::Align::Center);
+                    ui.with_layout(end, |ui| small_link(ui, link)).inner
+                });
+                (label.id, clicked)
             })
             .inner;
-        add_field(ui, label)
+        (add_field(ui, label), clicked)
     })
     .inner
 }
@@ -768,7 +797,8 @@ pub fn columns<S, A, B>(
     .inner
 }
 
-/// Card that opens on a click. While it is closed, `summary` tells what is set inside.
+/// Card that opens on a click. While it is closed, `summary` tells what is set inside. Returns the
+/// line that opens it.
 pub fn expander(
     ui: &mut egui::Ui,
     id: &'static str,
@@ -776,7 +806,7 @@ pub fn expander(
     title: &str,
     summary: &str,
     add_contents: impl FnOnce(&mut egui::Ui),
-) {
+) -> egui::Response {
     let id = egui::Id::unique(id);
     let p = palette(ui.visuals());
     card_frame(ui.visuals())
@@ -831,9 +861,11 @@ pub fn expander(
                 }
                 focus_ring(ui, &response, rect.shrink(3.0), CARD_RADIUS - 3);
             }
-            if !*open && !summary.is_empty() {
-                response.on_hover_text(summary);
-            }
+            let response = if !*open && !summary.is_empty() {
+                response.on_hover_text(summary)
+            } else {
+                response
+            };
             body.show_body_unindented(ui, |ui| {
                 let margin = egui::Margin {
                     left: CARD_PADDING as i8,
@@ -847,7 +879,56 @@ pub fn expander(
                     add_contents(ui);
                 });
             });
-        });
+            response
+        })
+        .inner
+}
+
+/// Last row of a form: one line of text on the left, the buttons on the right, the main one first.
+/// Where both do not fit next to each other, the text goes above.
+pub fn action_row<R>(
+    ui: &mut egui::Ui,
+    text: impl Into<egui::WidgetText>,
+    add_buttons: impl FnOnce(&mut egui::Ui) -> R,
+) -> R {
+    const HEIGHT: f32 = 40.0;
+    const MIN_TEXT: f32 = 200.0;
+    let text = text.into();
+    let id = ui.scope_id().with("action_row");
+    // The width of the buttons is known after the first frame.
+    let buttons: f32 = ui.data(|d| d.get_temp(id)).unwrap_or(300.0);
+    let narrow = ui.available_width() < buttons + MIN_TEXT;
+    if narrow && !text.is_empty() {
+        ui.add(egui::Label::new(text.clone()).wrap());
+    }
+    let row = egui::vec2(ui.available_width(), HEIGHT);
+    let layout = egui::Layout::right_to_left(egui::Align::Center);
+    ui.allocate_ui_with_layout(row, layout, |ui| {
+        let end = ui.max_rect().right();
+        let out = add_buttons(ui);
+        let used = end - ui.cursor().right();
+        if used != buttons {
+            ui.data_mut(|d| d.insert_temp(id, used));
+            ui.ctx().request_repaint();
+        }
+        if !narrow && !text.is_empty() {
+            ui.with_layout(egui::Layout::left_to_right(egui::Align::Center), |ui| {
+                ui.add(egui::Label::new(text).truncate());
+            });
+        }
+        out
+    })
+    .inner
+}
+
+/// What the user has to know before the start, above an [`action_row`].
+pub fn notes(ui: &mut egui::Ui, notes: &[(Color32, String)]) {
+    for (color, text) in notes {
+        ui.colored_label(*color, text);
+    }
+    if !notes.is_empty() {
+        ui.add_space(4.0);
+    }
 }
 
 /// Arrow of a drop-down list, in the style of the other icons.
@@ -1325,16 +1406,17 @@ pub fn controls_row<R>(ui: &mut egui::Ui, add_contents: impl FnOnce(&mut egui::U
 }
 
 /// Password field with its name above it. The eye inside the field shows or hides the text.
-/// Returns whether the text changed.
+/// Returns the field, and whether the link was clicked.
 pub fn secret_field(
     ui: &mut egui::Ui,
     _group: &'static str,
     name: &str,
+    link: Option<&str>,
     text: &mut String,
     masked: bool,
     eye: Option<(&mut bool, &Strings)>,
-) -> bool {
-    named_field(ui, name, None, |ui, label| {
+) -> (egui::Response, bool) {
+    linked_field(ui, name, None, link, |ui, label| {
         let row_h = form_control_height(ui);
         let width = ui.available_width().floor();
         let mut edit = styled_singleline_edit(text, width, row_h).password(masked);
@@ -1365,29 +1447,60 @@ pub fn secret_field(
                 *shown = !*shown;
             }
         }
-        resp.changed()
+        resp
     })
 }
 
-/// Folder with its name above the field and a button to choose it. Returns whether it changed.
-pub fn folder_field(
+/// Recovery words, codes or patterns: a field with several lines that keeps no undo history.
+pub fn lines_field(
     ui: &mut egui::Ui,
-    name: &str,
-    hint: &'static str,
-    folder: &mut String,
+    label: egui::Id,
+    text: &mut String,
+    rows: usize,
+    font: egui::TextStyle,
+    hint: &str,
+) -> egui::Response {
+    let resp = ui
+        .add(
+            egui::TextEdit::multiline(text)
+                .desired_rows(rows)
+                .desired_width(f32::INFINITY)
+                .font(font)
+                .hint_text(hint),
+        )
+        .labelled_by(label);
+    clear_text_edit_undoer(ui.ctx(), resp.id);
+    resp
+}
+
+/// Name, explanation and placeholder of a [`path_field`].
+pub struct PathLabel<'a> {
+    pub name: &'a str,
+    pub help: Option<&'a str>,
+    pub hint: &'static str,
+}
+
+/// Path with its name above the field and a button that opens a dialog for it. Returns whether it
+/// changed.
+pub fn path_field(
+    ui: &mut egui::Ui,
+    group: &'static str,
+    label: PathLabel<'_>,
+    path: &mut String,
     s: &Strings,
+    choose: impl FnOnce() -> Option<std::path::PathBuf>,
 ) -> bool {
-    named_field(ui, name, None, |ui, label| {
+    named_field(ui, label.name, label.help, |ui, id| {
         ui.horizontal(|ui| {
             let row_h = form_control_height(ui);
             let gap = ui.spacing().item_spacing.x;
             let width = (ui.available_width() - gap - FORM_ACTION_BTN_WIDTH).floor();
-            let edit = form_folder_edit(ui, "encrypt_paths", folder, hint, width, row_h);
-            let mut changed = edit.labelled_by(label).changed();
-            if form_action_button(ui, "encrypt_paths", Icon::Folder, s.btn_browse, row_h).clicked()
-            {
-                if let Some(dir) = rfd::FileDialog::new().pick_folder() {
-                    *folder = dir.display().to_string();
+            let edit = form_folder_edit(ui, group, path, label.hint, width, row_h);
+            let mut changed = edit.labelled_by(id).changed();
+            if form_action_button(ui, group, Icon::Folder, s.btn_browse, row_h).clicked() {
+                if let Some(chosen) = choose() {
+                    path.zeroize();
+                    *path = chosen.display().to_string();
                     changed = true;
                 }
             }
@@ -1397,9 +1510,29 @@ pub fn folder_field(
     })
 }
 
+/// [`path_field`] for a folder.
+pub fn folder_field(
+    ui: &mut egui::Ui,
+    group: &'static str,
+    name: &str,
+    hint: &'static str,
+    folder: &mut String,
+    s: &Strings,
+) -> bool {
+    let label = PathLabel {
+        name,
+        help: None,
+        hint,
+    };
+    path_field(ui, group, label, folder, s, || {
+        rfd::FileDialog::new().pick_folder()
+    })
+}
+
 /// Optional keyfile with its name above the field. A click chooses the file.
 pub fn keyfile_field(
     ui: &mut egui::Ui,
+    group: &'static str,
     name: &str,
     help_text: Option<&str>,
     keyfile: &mut Option<std::path::PathBuf>,
@@ -1426,7 +1559,7 @@ pub fn keyfile_field(
                 WidgetInfo::labeled(Role::Button, ui.is_enabled(), text)
             });
             #[cfg(test)]
-            record_form_metric("encrypt_paths", false, rect);
+            record_form_metric(group, false, rect);
             if ui.is_rect_visible(rect) {
                 let line = if field.hovered() {
                     p.line_strong
@@ -1456,14 +1589,13 @@ pub fn keyfile_field(
             let mut choose = field.clicked();
             if let Some(path) = &path {
                 field.on_hover_text(path);
-                let clear =
-                    form_action_button(ui, "encrypt_paths", Icon::Close, s.btn_clear, row_h);
+                let clear = form_action_button(ui, group, Icon::Close, s.btn_clear, row_h);
                 if clear.clicked() {
                     *keyfile = None;
                 }
             } else {
                 let tip = s.btn_select_keyfile;
-                choose |= form_action_button(ui, "encrypt_paths", Icon::Key, tip, row_h).clicked();
+                choose |= form_action_button(ui, group, Icon::Key, tip, row_h).clicked();
             }
             if choose {
                 if let Some(file) = rfd::FileDialog::new().pick_file() {

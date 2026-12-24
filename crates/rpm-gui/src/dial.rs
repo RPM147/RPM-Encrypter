@@ -83,8 +83,19 @@ pub fn paint(painter: &Painter, center: Pos2, radius: f32, p: &Palette, dial: Di
     paint_lock(painter, center, radius * lock, dial.open);
 }
 
-/// The lock of the logo, `height` points high. `open` lifts the shackle.
-pub fn paint_lock(painter: &Painter, center: Pos2, height: f32, open: f32) {
+/// The logo, `height` points high. Its shackle floats a little above the body.
+pub fn paint_logo(painter: &Painter, center: Pos2, height: f32) {
+    draw_lock(painter, center, height, 0.0, 196.0);
+}
+
+/// The lock of the logo as a sign: closed at 0, open at 1.
+fn paint_lock(painter: &Painter, center: Pos2, height: f32, open: f32) {
+    // Closed, both ends of the shackle are inside the body. Open, only the left one is.
+    let lift = 82.0 * open.clamp(0.0, 1.0) - 30.0;
+    draw_lock(painter, center, height, lift, 215.0);
+}
+
+fn draw_lock(painter: &Painter, center: Pos2, height: f32, lift: f32, left_end: f32) {
     let px = painter.ctx().pixels_per_point().recip();
     // Shape and colours of `assets/icon.png`.
     let unit = height / 480.0;
@@ -94,10 +105,9 @@ pub fn paint_lock(painter: &Painter, center: Pos2, height: f32, open: f32) {
         Color32::from_rgb(0x18, 0x7F, 0xFF),
         Color32::from_rgb(0x16, 0x50, 0xFF),
     );
-    let lift = 52.0 * open.clamp(0.0, 1.0);
     let width = 52.0 * unit;
     let (left, right, top) = (163.0, 349.0, 135.0 - lift);
-    let mut points = vec![at(left, 196.0)];
+    let mut points = vec![at(left, left_end)];
     let r = (right - left) * 0.5;
     points.extend((0..=24).map(|i| {
         let angle = std::f32::consts::PI * (1.0 + i as f32 / 24.0);
@@ -117,4 +127,30 @@ pub fn paint_lock(painter: &Painter, center: Pos2, height: f32, open: f32) {
         CornerRadius::same((20.0 * unit).round() as u8),
         Color32::WHITE,
     );
+}
+
+#[cfg(test)]
+mod tests {
+    use eframe::egui;
+
+    use super::*;
+
+    #[test]
+    fn a_closed_lock_has_no_gap_and_an_open_one_has() {
+        let ctx = egui::Context::default();
+        for (open, gap) in [(0.0, false), (1.0, true)] {
+            let mut out = ctx.run_ui(Default::default(), |ui| {
+                paint_lock(ui.painter(), Pos2::new(256.0, 256.0), 480.0, open);
+            });
+            out.textures_delta.clear();
+            let ends = out.shapes.iter().find_map(|s| match &s.shape {
+                Shape::Path(path) => Some((path.points[0].y, path.points[path.points.len() - 1].y)),
+                _ => None,
+            });
+            let (left, right) = ends.unwrap();
+            let body_top = 209.0;
+            assert!(left >= body_top);
+            assert_eq!(right < body_top, gap);
+        }
+    }
 }

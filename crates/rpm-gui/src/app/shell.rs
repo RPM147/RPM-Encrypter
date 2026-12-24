@@ -300,7 +300,7 @@ impl RpmApp {
                 if !low {
                     let (rect, _) =
                         ui.allocate_exact_size(vec2(ui.available_width(), 52.0), Sense::hover());
-                    dial::paint_lock(ui.painter(), rect.center() - vec2(0.0, 4.0), 34.0, 0.0);
+                    dial::paint_logo(ui.painter(), rect.center() - vec2(0.0, 4.0), 34.0);
                 }
                 let height = if low { 50.0 } else { 62.0 };
                 for (section, icon) in [

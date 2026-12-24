@@ -2,6 +2,40 @@
 
 > **English** (default) · [Türkçe](CHANGELOG.tr.md)
 
+## v4.11.0
+
+The app has a new interface with less text: drop your files, enter a password and click one button. Everything it could do before is still there. Vault Format v5 and the command line are unchanged.
+
+**New look**
+
+- The app opens with a vault dial. It says what will happen to the files that you drag over the window, shows the progress of a job and closes or opens its lock at the end.
+- The bar on the left has three sections: **Encrypt**, **Vault** and **Tools**. **Decrypt**, **Inspect** and **Change key** (formerly **Re-Key**) are now parts of **Vault**.
+- Long explanations moved behind a **?** next to the option. Rare options stay closed until you need them.
+- Messages appear in a card at the bottom and leave by themselves. Errors and results stay until you close them. The queue and the earlier messages are in the new **Activity** panel.
+- The dark and the light theme are new. Icon buttons have names for screen readers.
+
+**Encrypt and Vault**
+
+- The **Encrypt** page shows the files, the password and the main button. All other settings are under **Options**. Profiles are in a menu at the top right.
+- **Inspect** shows the files of a vault first. Adding and deleting files uses the vault and the password that you already entered.
+- The file preview opens in the middle of the window.
+
+**Tools**
+
+- Recovery shares, comparing vaults, the folder check, and splitting and joining moved from **Inspect** to **Tools**.
+- The password generator makes a new password when you change an option. You can also type your own password to see how strong it is. It is never replaced.
+- Reports are saved from one menu as HTML, CSV or JSON.
+
+**Settings**
+
+- Changes are saved at once. The save button is gone.
+- The theme is now chosen in **Settings**. The language button stays in the bar on the left.
+- Values that the Argon2id measurement suggests are saved when you click **Apply**.
+
+**Keyboard**
+
+- `Esc` closes an open menu or the **Activity** panel without stopping the running job.
+
 ## v4.10.4
 
 This release fixes a data loss in split vault recovery, vaults that could not be created, changed or extracted on some systems, and results in the app that hid a problem. Vault Format v5 is unchanged and existing vaults keep opening.

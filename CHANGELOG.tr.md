@@ -2,6 +2,40 @@
 
 > [English](CHANGELOG.md) (varsayılan) · **Türkçe**
 
+## v4.11.0
+
+Uygulamanın arayüzü yenilendi ve çok daha az yazı içeriyor: dosyaları bırakın, parolayı yazın, tek düğmeye basın. Önceki özelliklerin hepsi duruyor. Kasa Biçimi v5 ve komut satırı değişmedi.
+
+**Yeni görünüm**
+
+- Uygulama bir kasa kadranıyla açılır. Kadran, pencereye sürüklediğiniz dosyalara ne olacağını söyler, işin ilerlemesini gösterir ve sonunda kilidini kapatır veya açar.
+- Soldaki şeritte üç bölüm var: **Şifrele**, **Kasa** ve **Araçlar**. **Çöz**, **İncele** ve **Anahtar değiştir** artık **Kasa** bölümünde.
+- Uzun açıklamalar seçeneğin yanındaki **?** simgesine taşındı. Az kullanılan seçenekler gerekene kadar kapalı durur.
+- Mesajlar altta bir kartta görünür ve kendiliğinden kaybolur. Hatalar ve sonuçlar siz kapatana kadar kalır. Kuyruk ve önceki mesajlar yeni **Etkinlik** panelinde.
+- Koyu ve açık tema yenilendi. Simge düğmelerinin ekran okuyucular için adı var.
+
+**Şifrele ve Kasa**
+
+- **Şifrele** ekranında dosyalar, parola ve ana düğme bulunur. Diğer bütün ayarlar **Seçenekler** bölümünde. Profiller sağ üstteki menüde.
+- **İncele** önce kasanın dosyalarını gösterir. Dosya ekleyip silmek, yazdığınız kasayı ve parolayı kullanır.
+- Dosya önizlemesi pencerenin ortasında açılır.
+
+**Araçlar**
+
+- Kurtarma payları, kasa karşılaştırma, klasör denetimi ve bölme/birleştirme **İncele**’den **Araçlar**’a taşındı.
+- Parola üretici, bir seçeneği değiştirdiğinizde yeni parola üretir. Kendi parolanızı yazıp gücünü de görebilirsiniz. Yazdığınız parola değiştirilmez.
+- Raporlar tek menüden HTML, CSV veya JSON olarak kaydedilir.
+
+**Ayarlar**
+
+- Değişiklikler hemen kaydedilir. Kaydet düğmesi kalktı.
+- Tema artık **Ayarlar**’dan seçilir. Dil düğmesi soldaki şeritte kaldı.
+- Argon2id ölçümünün önerdiği değerler **Uygula** düğmesine basınca kaydedilir.
+
+**Klavye**
+
+- `Esc`, açık bir menüyü veya **Etkinlik** panelini çalışan işi durdurmadan kapatır.
+
 ## v4.10.4
 
 Bu sürüm, parçalı kasa kurtarmadaki bir veri kaybını, bazı sistemlerde oluşturulamayan, değiştirilemeyen veya çıkarılamayan kasaları ve uygulamada bir sorunu gizleyen sonuçları düzeltir. Kasa Biçimi v5 değişmedi, eski kasalar açılmaya devam eder.

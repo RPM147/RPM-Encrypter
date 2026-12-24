@@ -610,7 +610,12 @@ pub fn with_help<R>(
 }
 
 /// Small button on top of a widget that is already there. Nothing else moves.
-fn overlay(ui: &mut egui::Ui, center: Pos2, button: IconButton<'_>, size: f32) -> egui::Response {
+pub(crate) fn overlay(
+    ui: &mut egui::Ui,
+    center: Pos2,
+    button: IconButton<'_>,
+    size: f32,
+) -> egui::Response {
     let place = Rect::from_center_size(center, egui::Vec2::splat(size));
     ui.new_child(egui::UiBuilder::new().max_rect(place))
         .add(button.size(size))
@@ -684,7 +689,7 @@ pub fn switch_row(
 pub fn option_row<R>(
     ui: &mut egui::Ui,
     text: &str,
-    help_text: &str,
+    help_text: Option<&str>,
     add_control: impl FnOnce(&mut egui::Ui) -> R,
 ) -> R {
     let row = egui::vec2(ui.available_width(), OPTION_HEIGHT);
@@ -693,12 +698,15 @@ pub fn option_row<R>(
         let out = add_control(ui);
         let left = egui::Layout::left_to_right(egui::Align::Center);
         ui.with_layout(left, |ui| {
-            let width = ui.available_width() - HELP_SIZE - ui.spacing().item_spacing.x;
+            let help_w = help_text.map_or(0.0, |_| HELP_SIZE + ui.spacing().item_spacing.x);
+            let width = ui.available_width() - help_w;
             ui.scope(|ui| {
                 ui.set_max_width(width.max(0.0));
                 ui.add(egui::Label::new(text).wrap());
             });
-            help(ui, help_text);
+            if let Some(text) = help_text {
+                help(ui, text);
+            }
         });
         out
     })
@@ -744,7 +752,7 @@ pub fn linked_field<R>(
         let (label, clicked) = ui
             .allocate_ui_with_layout(row, layout, |ui| {
                 ui.set_min_height(NAME);
-                let text = egui::RichText::new(name.trim_end_matches(':')).small();
+                let text = egui::RichText::new(name).small();
                 let label = ui.weak(text);
                 if let Some(help_text) = help_text {
                     let button = IconButton::new(Icon::Help, help_text);
@@ -826,6 +834,7 @@ pub fn expander(
             let mut body = CollapsingState::load_with_default_open(ui.ctx(), id, *open);
             body.set_open(*open);
             let shown = body.openness(ui.ctx());
+            let mut cut = false;
             if ui.is_rect_visible(rect) {
                 let hover = ui.ctx().animate_bool(response.id, response.hovered());
                 let painter = ui.painter();
@@ -846,7 +855,8 @@ pub fn expander(
                     name,
                     p.text,
                 );
-                if shown < 1.0 && room > 24.0 {
+                cut = room <= 24.0;
+                if shown < 1.0 && !cut {
                     let color = p.muted.gamma_multiply(1.0 - shown);
                     let mut job = egui::text::LayoutJob::simple_singleline(
                         summary.to_owned(),
@@ -855,13 +865,14 @@ pub fn expander(
                     );
                     job.wrap = egui::text::TextWrapping::truncate_at_width(room);
                     let text = painter.layout_job(job);
+                    cut = text.elided;
                     let y = centered_text_top(rect.center().y, &text);
                     let x = arrow.left() - 12.0 - text.size().x;
                     painter.galley(egui::pos2(x, y), text, color);
                 }
                 focus_ring(ui, &response, rect.shrink(3.0), CARD_RADIUS - 3);
             }
-            let response = if !*open && !summary.is_empty() {
+            let response = if cut && !*open && !summary.is_empty() {
                 response.on_hover_text(summary)
             } else {
                 response
@@ -933,7 +944,9 @@ pub fn notes(ui: &mut egui::Ui, notes: &[(Color32, String)]) {
 
 /// Arrow of a drop-down list, in the style of the other icons.
 pub fn combo_arrow(ui: &egui::Ui, rect: Rect, _: &egui::style::WidgetVisuals, open: bool) {
-    let rect = Rect::from_center_size(rect.center(), egui::Vec2::splat(16.0));
+    // A little to the right, so that a long choice does not touch it.
+    let center = rect.center() + egui::vec2(4.0, 0.0);
+    let rect = Rect::from_center_size(center, egui::Vec2::splat(16.0));
     let turn = if open { 1.0 } else { 0.0 };
     icons::paint_chevron(ui.painter(), rect, turn, palette(ui.visuals()).muted);
 }
@@ -1009,6 +1022,34 @@ pub fn segmented(ui: &mut egui::Ui, labels: &[&str], selected: usize) -> Option<
     clicked
 }
 
+/// Small button that stays on. It has a frame in both states, so that it looks like a button.
+pub fn chip(on: bool, text: &str) -> egui::Button<'_> {
+    egui::Button::selectable(on, text).frame_when_inactive(true)
+}
+
+/// Small exclusive choices next to each other. Returns whether another one was chosen.
+pub fn choices<T: PartialEq + Clone>(
+    ui: &mut egui::Ui,
+    value: &mut T,
+    options: &[(T, &str)],
+) -> bool {
+    let mut changed = false;
+    for (option, text) in options {
+        let chosen = value == option;
+        if ui.add(chip(chosen, text)).clicked() && !chosen {
+            *value = option.clone();
+            changed = true;
+        }
+    }
+    changed
+}
+
+/// Read-only text such as codes and reports: it can be selected and copied.
+pub fn mono_text(ui: &mut egui::Ui, text: &str) {
+    let text = egui::RichText::new(text).monospace();
+    ui.add(egui::Label::new(text).wrap().selectable(true));
+}
+
 /// Clean 4-segment password strength indicator (no oversized pill artifact when empty).
 pub fn strength_meter(ui: &mut egui::Ui, frac: f32, label: &str) {
     let p = palette(ui.visuals());
@@ -1052,36 +1093,8 @@ pub fn strength_meter(ui: &mut egui::Ui, frac: f32, label: &str) {
     });
 }
 
-/// Sleek horizontal progress bar without egui's oversized rounded capsule artifact at 0%.
-pub fn slim_progress_bar(ui: &mut egui::Ui, frac: f32, width: f32, fill: Color32) {
-    let clamped = frac.clamp(0.0, 1.0);
-    let track_color = palette(ui.visuals()).line;
-    let bar_h = 6.0_f32;
-    let (rect, _) = ui.allocate_exact_size(egui::vec2(width, 18.0), Sense::hover());
-    if ui.is_rect_visible(rect) {
-        let track = egui::Rect::from_min_size(
-            egui::pos2(rect.left(), rect.center().y - bar_h * 0.5),
-            egui::vec2(width, bar_h),
-        );
-        let painter = ui.painter();
-        painter.rect_filled(track, CornerRadius::same(3), track_color);
-        let fill_w = width * clamped;
-        if fill_w >= 2.0 {
-            let filled = egui::Rect::from_min_size(track.min, egui::vec2(fill_w, bar_h));
-            painter.rect_filled(filled, CornerRadius::same(3), fill);
-        }
-    }
-}
-
-/// Uniform horizontal gap between a form row's label cell and its input control.
-pub const FORM_COL_GAP: f32 = 12.0;
 /// Uniform width for trailing form action buttons (browse, show/hide).
 pub const FORM_ACTION_BTN_WIDTH: f32 = 40.0;
-/// Standard maximum width for single-line form input fields.
-pub const FORM_MAX_FIELD_WIDTH: f32 = 440.0;
-/// Minimum inline single-line input width before a form group cleanly stacks labels above controls.
-pub const FORM_MIN_INLINE_FIELD_WIDTH: f32 = 90.0;
-
 #[cfg(test)]
 #[derive(Clone, Debug)]
 pub struct FormWidgetMetric {
@@ -1125,169 +1138,6 @@ pub fn form_control_height(ui: &egui::Ui) -> f32 {
         .max(36.0)
 }
 
-/// Compute a uniform label-column width that fits all `labels` in the active font without wrapping.
-pub fn form_label_width(ui: &egui::Ui, labels: &[&str], min_width: f32) -> f32 {
-    let font = egui::TextStyle::Body.resolve(ui.style());
-    let max_w = labels
-        .iter()
-        .map(|text| {
-            ui.painter()
-                .layout_no_wrap((*text).to_owned(), font.clone(), Color32::WHITE)
-                .size()
-                .x
-        })
-        .fold(0.0_f32, f32::max);
-    (max_w + 14.0).ceil().max(min_width)
-}
-
-/// Compute a uniform single-line input width for a container of width `avail_w`, reserving space
-/// for the label column (when `label_w > 0.0`) and a trailing action button so rows with and
-/// without trailing buttons share identical left/right edges without overflowing narrow widths.
-pub fn form_field_width(avail_w: f32, label_w: f32, max_field_w: f32, item_spacing_x: f32) -> f32 {
-    let reserved = if label_w > 0.0 {
-        label_w + FORM_COL_GAP + item_spacing_x + FORM_ACTION_BTN_WIDTH
-    } else {
-        item_spacing_x + FORM_ACTION_BTN_WIDTH
-    };
-    let available = (avail_w - reserved).floor().max(24.0);
-    available.min(max_field_w)
-}
-
-/// Adaptive form geometry that keeps every row in a form group aligned on identical left/right
-/// edges at normal widths and stacks labels cleanly above controls on narrow/scaled viewports so
-/// inputs never overflow or collapse below a usable width.
-#[derive(Clone, Copy, Debug)]
-pub struct FormLayout {
-    pub label_w: f32,
-    pub field_w: f32,
-    pub row_h: f32,
-    pub stacked: bool,
-}
-
-impl FormLayout {
-    /// Compute uniform geometry for a group of text-input rows paired with a trailing action button.
-    pub fn with_action_button(
-        ui: &egui::Ui,
-        avail_w: f32,
-        labels: &[&str],
-        min_label_w: f32,
-        max_field_w: f32,
-    ) -> Self {
-        let row_h = form_control_height(ui);
-        let label_w = form_label_width(ui, labels, min_label_w);
-        let spacing_x = ui.spacing().item_spacing.x;
-        let inline_avail =
-            (avail_w - (label_w + FORM_COL_GAP + spacing_x + FORM_ACTION_BTN_WIDTH)).floor();
-        if inline_avail >= FORM_MIN_INLINE_FIELD_WIDTH {
-            Self {
-                label_w,
-                field_w: inline_avail.min(max_field_w),
-                row_h,
-                stacked: false,
-            }
-        } else {
-            let stacked_field = (avail_w - (spacing_x + FORM_ACTION_BTN_WIDTH))
-                .floor()
-                .max(24.0)
-                .min(max_field_w);
-            Self {
-                label_w,
-                field_w: stacked_field,
-                row_h,
-                stacked: true,
-            }
-        }
-    }
-
-    /// Compute uniform geometry for a group of labeled control rows (e.g. ComboBox/Slider/Radio)
-    /// without a fixed-width trailing action button.
-    pub fn for_controls(
-        ui: &egui::Ui,
-        avail_w: f32,
-        labels: &[&str],
-        min_label_w: f32,
-        min_control_w: f32,
-    ) -> Self {
-        let row_h = form_control_height(ui);
-        let label_w = form_label_width(ui, labels, min_label_w);
-        let inline_avail = (avail_w - (label_w + FORM_COL_GAP)).floor();
-        if inline_avail >= min_control_w {
-            Self {
-                label_w,
-                field_w: inline_avail,
-                row_h,
-                stacked: false,
-            }
-        } else {
-            Self {
-                label_w,
-                field_w: avail_w.floor().max(80.0),
-                row_h,
-                stacked: true,
-            }
-        }
-    }
-
-    /// Render a single labeled row using this group's inline or stacked geometry.
-    pub fn row<R>(
-        self,
-        ui: &mut egui::Ui,
-        label: &str,
-        add_control: impl FnOnce(&mut egui::Ui) -> R,
-    ) -> R {
-        self.row_with_height(ui, label, self.row_h, add_control)
-    }
-
-    /// Render a single labeled row with an explicit row height (e.g. `18.0` for strength meter).
-    pub fn row_with_height<R>(
-        self,
-        ui: &mut egui::Ui,
-        label: &str,
-        row_h: f32,
-        add_control: impl FnOnce(&mut egui::Ui) -> R,
-    ) -> R {
-        if !self.stacked {
-            form_row(ui, label, self.label_w, row_h, add_control)
-        } else {
-            ui.vertical(|ui| {
-                ui.spacing_mut().item_spacing.y = 3.0;
-                ui.weak(label);
-                let out = ui.horizontal(|ui| add_control(ui)).inner;
-                ui.add_space(2.0);
-                out
-            })
-            .inner
-        }
-    }
-}
-
-/// Render a form row with a fixed-width, vertically centered label cell followed by `add_control`.
-pub fn form_row<R>(
-    ui: &mut egui::Ui,
-    label: &str,
-    label_w: f32,
-    row_h: f32,
-    add_control: impl FnOnce(&mut egui::Ui) -> R,
-) -> R {
-    let orig_spacing_x = ui.spacing().item_spacing.x;
-    ui.horizontal(|ui| {
-        ui.spacing_mut().item_spacing.x = 0.0;
-        ui.allocate_ui_with_layout(
-            egui::vec2(label_w, row_h),
-            egui::Layout::left_to_right(egui::Align::Center),
-            |ui| {
-                ui.set_min_size(egui::vec2(label_w, row_h));
-                ui.set_max_width(label_w);
-                ui.add(egui::Label::new(label).extend());
-            },
-        );
-        ui.add_space(FORM_COL_GAP);
-        ui.spacing_mut().item_spacing.x = orig_spacing_x;
-        add_control(ui)
-    })
-    .inner
-}
-
 /// Single-line inline text input styled to match standard form control height and vertical centering.
 pub fn styled_singleline_edit<'a>(
     text: &'a mut String,
@@ -1309,24 +1159,6 @@ pub fn clear_text_edit_undoer(ctx: &egui::Context, id: egui::Id) {
     }
 }
 
-/// Single-line form text input sized to exact `(field_w, row_h)` and vertically centered.
-pub fn form_text_edit(
-    ui: &mut egui::Ui,
-    _group: &'static str,
-    text: &mut String,
-    field_w: f32,
-    row_h: f32,
-    password: bool,
-) -> egui::Response {
-    let resp = ui.add(styled_singleline_edit(text, field_w, row_h).password(password));
-    if password {
-        clear_text_edit_undoer(ui.ctx(), resp.id);
-    }
-    #[cfg(test)]
-    record_form_metric(_group, false, resp.rect);
-    resp
-}
-
 /// Output folder field. The hint tells where the files go while it is empty.
 pub fn form_folder_edit(
     ui: &mut egui::Ui,
@@ -1339,23 +1171,6 @@ pub fn form_folder_edit(
     let resp = ui.add(styled_singleline_edit(text, field_w, row_h).hint_text(hint));
     #[cfg(test)]
     record_form_metric(_group, false, resp.rect);
-    resp
-}
-
-/// Single-line secret input (password/passphrase) that ALWAYS clears egui's internal undoer
-/// even when the user temporarily toggles "Show" visibility (#20.13).
-pub fn form_secret_edit(
-    ui: &mut egui::Ui,
-    group: &'static str,
-    text: &mut String,
-    field_w: f32,
-    row_h: f32,
-    mask: bool,
-) -> egui::Response {
-    let resp = form_text_edit(ui, group, text, field_w, row_h, mask);
-    if !mask {
-        clear_text_edit_undoer(ui.ctx(), resp.id);
-    }
     resp
 }
 
@@ -1375,24 +1190,6 @@ pub fn form_action_button(
     #[cfg(test)]
     record_form_metric(_group, true, resp.rect);
     resp
-}
-
-/// Eye button that shows or hides the secret of the same row.
-pub fn reveal_button(
-    ui: &mut egui::Ui,
-    group: &'static str,
-    shown: &mut bool,
-    s: &Strings,
-    row_h: f32,
-) {
-    let (icon, tip) = if *shown {
-        (Icon::EyeOff, s.btn_hide)
-    } else {
-        (Icon::Eye, s.btn_show)
-    };
-    if form_action_button(ui, group, icon, tip, row_h).clicked() {
-        *shown = !*shown;
-    }
 }
 
 /// Wrapping row whose texts are centred next to fields and buttons.
@@ -1477,11 +1274,13 @@ pub fn lines_field(
 pub struct PathLabel<'a> {
     pub name: &'a str,
     pub help: Option<&'a str>,
+    /// Text of a link at the end of the name.
+    pub link: Option<&'a str>,
     pub hint: &'static str,
 }
 
 /// Path with its name above the field and a button that opens a dialog for it. Returns whether it
-/// changed.
+/// changed, and whether the link was clicked.
 pub fn path_field(
     ui: &mut egui::Ui,
     group: &'static str,
@@ -1489,8 +1288,8 @@ pub fn path_field(
     path: &mut String,
     s: &Strings,
     choose: impl FnOnce() -> Option<std::path::PathBuf>,
-) -> bool {
-    named_field(ui, label.name, label.help, |ui, id| {
+) -> (bool, bool) {
+    linked_field(ui, label.name, label.help, label.link, |ui, id| {
         ui.horizontal(|ui| {
             let row_h = form_control_height(ui);
             let gap = ui.spacing().item_spacing.x;
@@ -1522,11 +1321,13 @@ pub fn folder_field(
     let label = PathLabel {
         name,
         help: None,
+        link: None,
         hint,
     };
     path_field(ui, group, label, folder, s, || {
         rfd::FileDialog::new().pick_folder()
     })
+    .0
 }
 
 /// Optional keyfile with its name above the field. A click chooses the file.
@@ -1684,51 +1485,6 @@ pub fn menu_item(
         (response.clicked(), removed)
     })
     .inner
-}
-
-/// Compact, overflow-safe optional keyfile selector row with truncated hover-tooltip display.
-pub fn keyfile_row(
-    ui: &mut egui::Ui,
-    label: &str,
-    weak_label: bool,
-    select_label: &str,
-    clear_label: &str,
-    keyfile: &mut Option<std::path::PathBuf>,
-) {
-    let row_h = form_control_height(ui);
-    let color = if weak_label {
-        ui.visuals().weak_text_color()
-    } else {
-        ui.visuals().text_color()
-    };
-    let Some(kf_display) = keyfile.as_ref().map(|p| p.display().to_string()) else {
-        controls_row(ui, |ui| {
-            ui.colored_label(color, label);
-            let button = egui::Button::new(select_label).min_size(egui::vec2(0.0, row_h));
-            if ui.add(button).clicked() {
-                if let Some(kf) = rfd::FileDialog::new().pick_file() {
-                    *keyfile = Some(kf);
-                }
-            }
-        });
-        return;
-    };
-    ui.horizontal_wrapped(|ui| ui.colored_label(color, label));
-    let row = egui::vec2(ui.available_width(), row_h);
-    ui.allocate_ui_with_layout(
-        row,
-        egui::Layout::right_to_left(egui::Align::Center),
-        |ui| {
-            if ui.add(IconButton::new(Icon::Close, clear_label)).clicked() {
-                *keyfile = None;
-            }
-            ui.with_layout(egui::Layout::left_to_right(egui::Align::Center), |ui| {
-                ui.add(IconMark::new(Icon::Key));
-                ui.add(egui::Label::new(&kf_display).truncate())
-                    .on_hover_text(&kf_display);
-            });
-        },
-    );
 }
 
 /// Icon without an action, next to a text.

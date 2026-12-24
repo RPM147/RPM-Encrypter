@@ -407,7 +407,7 @@ impl Tab {
             Tab::Decrypt => s.tab_decrypt,
             Tab::Inspect => s.tab_inspect,
             Tab::Rekey => s.tab_rekey,
-            Tab::Password => s.tab_password,
+            Tab::Password => s.sec_tools,
             Tab::Settings => s.tab_settings,
         }
     }
@@ -699,6 +699,8 @@ pub struct ShamirToolFields {
     pub has_keyfile: bool,
     pub combine_input: String,
     pub combine_result: Zeroizing<String>,
+    /// Combine shares instead of making them.
+    pub combining: bool,
     pub status: Option<String>,
     pub status_error: bool,
     /// The card of this tool is open.
@@ -715,6 +717,7 @@ impl Default for ShamirToolFields {
             has_keyfile: false,
             combine_input: new_recovery_string(),
             combine_result: Zeroizing::new(String::new()),
+            combining: false,
             status: None,
             status_error: false,
             open: false,
@@ -1456,6 +1459,9 @@ pub struct DiffFields {
     pub show_password_b: bool,
     pub recovery_phrase_b: String,
     pub results: String,
+    /// Put the cursor into the password field of a side once.
+    pub focus_a: bool,
+    pub focus_b: bool,
     /// The card of this tool is open.
     pub open: bool,
 }
@@ -1547,7 +1553,11 @@ pub struct PasswordGenFields {
     pub include_symbols: bool,
     pub exclude_ambiguous: bool,
     pub generated: String,
+    /// The text was generated and not typed by the user.
+    pub from_generator: bool,
     pub pw_strength_cache: PasswordStrengthCache,
+    /// The card of the keyfile generator is open.
+    pub keyfile_open: bool,
 }
 
 impl Default for PasswordGenFields {
@@ -1565,7 +1575,9 @@ impl Default for PasswordGenFields {
             include_symbols: true,
             exclude_ambiguous: true,
             generated: new_secret_string(),
+            from_generator: false,
             pw_strength_cache: PasswordStrengthCache::default(),
+            keyfile_open: false,
         }
     }
 }
@@ -1586,6 +1598,19 @@ impl PasswordGenFields {
 
     pub fn has_any_class(&self) -> bool {
         self.enabled_class_count() > 0
+    }
+
+    /// How hard the generated text is to guess. None for a text of the user.
+    pub fn entropy_bits(&self) -> Option<f64> {
+        if !self.from_generator || self.generated.is_empty() {
+            return None;
+        }
+        Some(match self.mode {
+            PasswordGenMode::Diceware => rpm_core::diceware_entropy_bits(self.diceware_words),
+            PasswordGenMode::Random => {
+                self.generated.chars().count() as f64 * (self.build_alphabet().len() as f64).log2()
+            }
+        })
     }
 
     /// Build the active ASCII character pool from selected classes and ambiguity filter.
@@ -1626,6 +1651,8 @@ pub struct SplitJoinFields {
     pub join_output_path: String,
     /// The exact path whose replacement was confirmed in the save dialog.
     pub join_overwrite: Option<PathBuf>,
+    /// Join parts instead of splitting a vault.
+    pub joining: bool,
     /// The card of this tool is open.
     pub open: bool,
 }
@@ -1640,6 +1667,7 @@ impl Default for SplitJoinFields {
             join_part_path: String::new(),
             join_output_path: String::new(),
             join_overwrite: None,
+            joining: false,
             open: false,
         }
     }
@@ -1664,6 +1692,8 @@ pub struct AppState {
     pub show_shell_install_modal: bool,
     /// Put the cursor into the password field of the page once.
     pub(crate) focus_secret: bool,
+    /// The Argon2id values of the Settings page are open.
+    pub settings_argon_open: bool,
     pub expensive_kdf_prompt: Option<ExpensiveKdfPrompt>,
     pub clipboard_deadline: Option<Instant>,
     /// Attempts left when another program keeps the clipboard locked.
@@ -1770,6 +1800,7 @@ impl AppState {
             },
             show_shell_install_modal: false,
             focus_secret: false,
+            settings_argon_open: false,
             expensive_kdf_prompt: None,
             clipboard_deadline: None,
             clipboard_retries: 0,
@@ -1862,6 +1893,8 @@ impl AppState {
                 show_password_b: false,
                 recovery_phrase_b: new_recovery_string(),
                 results: String::new(),
+                focus_a: false,
+                focus_b: false,
                 open: false,
             },
             shamir: ShamirToolFields::default(),
@@ -2142,14 +2175,15 @@ impl AppState {
             return Err(s.warn_config_unreadable.into());
         }
         if let Some(ref p) = self.config_path {
-            match save_config_to(p, &self.config) {
-                Ok(()) => self.set_status(s.status_prefs_saved, false),
-                Err(e) => {
-                    let msg = format!("{}: {e}", s.err_save_prefs);
-                    self.set_status(msg.clone(), true);
-                    return Err(msg);
-                }
+            if let Err(e) = save_config_to(p, &self.config) {
+                let msg = format!("{}: {e}", s.err_save_prefs);
+                self.set_status(msg.clone(), true);
+                return Err(msg);
             }
+        }
+        // The message about an earlier try is not true any more.
+        if self.is_error && self.status.starts_with(s.err_save_prefs) {
+            self.set_status(s.status_ready, false);
         }
         Ok(())
     }
@@ -2868,7 +2902,7 @@ impl AppState {
             ) {
                 Ok(mut phrase) => {
                     self.pwgen.generated = std::mem::take(&mut *phrase);
-                    self.set_status(self.strings().status_pw_generated, false);
+                    self.pwgen.from_generator = true;
                 }
                 Err(err) => self.set_status(err.to_string(), true),
             }
@@ -2890,8 +2924,7 @@ impl AppState {
             out.push(alphabet[idx] as char);
         }
         self.pwgen.generated = out;
-        let msg = self.strings().status_pw_generated;
-        self.set_status(msg, false);
+        self.pwgen.from_generator = true;
     }
 
     pub fn set_language(&mut self, lang: AppLanguage) {

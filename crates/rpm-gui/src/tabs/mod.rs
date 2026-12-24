@@ -445,6 +445,14 @@ fn file_name(ui: &mut egui::Ui, path: &std::path::Path) {
     path_line(ui, if is_dir { Icon::Folder } else { Icon::File }, path);
 }
 
+/// Main button of a card on the Tools page. Returns whether it was clicked.
+fn tool_main<'a>(ui: &mut egui::Ui, enabled: bool, button: impl egui::Widget + 'a) -> bool {
+    let response = ui.add_enabled(enabled, button);
+    #[cfg(test)]
+    theme::record_form_metric("tool_main", true, response.rect);
+    response.clicked()
+}
+
 /// One line for a path: an icon, the name and its folder.
 fn path_line(ui: &mut egui::Ui, icon: Icon, path: &std::path::Path) {
     let full = path.to_string_lossy();
@@ -466,4 +474,111 @@ fn path_line(ui: &mut egui::Ui, icon: Icon, path: &std::path::Path) {
     text.append(&folder.to_string_lossy(), 10.0, format(small, p.muted));
     ui.add(egui::Label::new(text).truncate())
         .on_hover_text(full.as_ref());
+}
+
+/// One page without the rest of the window, for tests that click on it.
+#[cfg(test)]
+pub(crate) mod test_page {
+    use std::sync::{atomic::AtomicBool, mpsc, Arc};
+
+    use eframe::egui::{self, Event, Shape};
+
+    use crate::state::{AppState, WorkerUpdate};
+    use crate::theme::{self, FormWidgetMetric};
+
+    type Draw = fn(&mut egui::Ui, &egui::Context, &mut AppState, Channel<'_>);
+    pub(crate) type Channel<'a> = (&'a mpsc::Sender<WorkerUpdate>, &'a Arc<AtomicBool>);
+
+    pub(crate) struct Page {
+        pub state: AppState,
+        pub ctx: egui::Context,
+        /// Keeps the channel open for workers that a click starts.
+        _updates: mpsc::Receiver<WorkerUpdate>,
+        tx: mpsc::Sender<WorkerUpdate>,
+        cancel: Arc<AtomicBool>,
+        draw: Draw,
+    }
+
+    fn texts(shape: &Shape, out: &mut Vec<(String, egui::Pos2)>) {
+        match shape {
+            Shape::Text(t) => out.push((
+                t.galley.text().to_owned(),
+                t.visual_bounding_rect().center(),
+            )),
+            Shape::Vec(shapes) => shapes.iter().for_each(|shape| texts(shape, out)),
+            _ => {}
+        }
+    }
+
+    impl Page {
+        pub(crate) fn new(state: AppState, draw: Draw) -> Self {
+            let (tx, _updates) = mpsc::channel();
+            Self {
+                state,
+                ctx: egui::Context::default(),
+                _updates,
+                tx,
+                cancel: Arc::new(AtomicBool::new(false)),
+                draw,
+            }
+        }
+
+        /// Every text of the next frame with its place, and the recorded parts of the forms.
+        pub(crate) fn frame(
+            &mut self,
+            events: Vec<Event>,
+        ) -> (Vec<(String, egui::Pos2)>, Vec<FormWidgetMetric>) {
+            let size = egui::vec2(1000.0, 3000.0);
+            let input = egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, size)),
+                events,
+                ..Default::default()
+            };
+            let ctx = self.ctx.clone();
+            let (mut out, metrics) = theme::capture_form_metrics(|| {
+                ctx.run_ui(input, |ui| {
+                    let channel = (&self.tx, &self.cancel);
+                    (self.draw)(ui, &ctx, &mut self.state, channel);
+                })
+            });
+            out.textures_delta.clear();
+            let mut found = Vec::new();
+            for shape in &out.shapes {
+                texts(&shape.shape, &mut found);
+            }
+            (found, metrics)
+        }
+
+        /// Frames until opened cards are fully open.
+        pub(crate) fn settle(&mut self) -> Vec<(String, egui::Pos2)> {
+            for _ in 0..30 {
+                self.frame(vec![]);
+            }
+            self.frame(vec![]).0
+        }
+
+        pub(crate) fn click_at(&mut self, pos: egui::Pos2) {
+            self.frame(vec![Event::PointerMoved(pos)]);
+            for pressed in [true, false] {
+                self.frame(vec![Event::PointerButton {
+                    pos,
+                    button: egui::PointerButton::Primary,
+                    pressed,
+                    modifiers: egui::Modifiers::NONE,
+                }]);
+            }
+        }
+
+        /// Click on the only text that reads like this.
+        pub(crate) fn click(&mut self, text: &str) {
+            let all = self.settle();
+            let found: Vec<_> = all.iter().filter(|(t, _)| t == text).collect();
+            assert_eq!(found.len(), 1, "{text}: {all:?}");
+            self.click_at(found[0].1);
+        }
+
+        pub(crate) fn shows(&mut self, text: &str) -> bool {
+            self.settle().iter().any(|(t, _)| t == text)
+        }
+    }
 }

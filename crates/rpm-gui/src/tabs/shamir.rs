@@ -1,8 +1,9 @@
-//! Local recovery tools shared by the Inspect tab and encryption confirmation.
+//! Shamir shares: the tool, and the parts of it that the dialog with the recovery words uses.
 use super::encrypt::{check_recovery_sheet_save_path, RecoverySheetPathConflict};
 use crate::{
     i18n::Strings,
-    state::{AppState, EncryptFields},
+    icons::{Icon, IconButton},
+    state::{AppState, EncryptFields, ShamirToolFields},
     theme,
 };
 use eframe::egui;
@@ -12,16 +13,17 @@ use rpm_storage::{
     RecoveryShareCardInfo,
 };
 use std::path::Path;
-use zeroize::Zeroize;
+use zeroize::{Zeroize, Zeroizing};
 
 pub(super) fn counts(ui: &mut egui::Ui, s: &Strings, m: &mut u8, n: &mut u8) -> bool {
     let old = (*m, *n);
-    crate::theme::controls_row(ui, |ui| {
+    theme::controls_row(ui, |ui| {
+        ui.label(s.shamir_total);
+        ui.add(egui::DragValue::new(n).range(*m..=16));
+        ui.add_space(8.0);
         ui.label(s.shamir_threshold);
         ui.add(egui::DragValue::new(m).range(2..=16));
         *n = (*n).max(*m);
-        ui.label(s.shamir_total);
-        ui.add(egui::DragValue::new(n).range(*m..=16));
     });
     old != (*m, *n)
 }
@@ -104,7 +106,7 @@ pub(super) fn save_cards_checked(
             )
         })?;
     }
-    Ok(format!("{} [{}]", s.shamir_saved, first.set_id_hex()))
+    Ok(format!("{} {}", s.shamir_saved, first.set_id_hex()))
 }
 
 pub(super) fn show_status(ui: &mut egui::Ui, msg: &str, error: bool) {
@@ -116,109 +118,184 @@ pub(super) fn show_status(ui: &mut egui::Ui, msg: &str, error: bool) {
     ui.colored_label(color, msg);
 }
 
-pub(super) fn secret_box(
-    ui: &mut egui::Ui,
-    id: &'static str,
-    text: &mut dyn egui::TextBuffer,
-    rows: usize,
-) -> bool {
-    let resp = ui.add(
-        egui::TextEdit::multiline(text)
-            .id_salt(id)
-            .desired_width(f32::INFINITY)
-            .desired_rows(rows)
-            .font(egui::TextStyle::Monospace),
+/// The recovery words, and how many shares they make.
+fn split_form(ui: &mut egui::Ui, fields: &mut ShamirToolFields, s: &'static Strings) {
+    let words = theme::named_field(ui, s.shamir_split, None, |ui, label| {
+        let font = egui::TextStyle::Monospace;
+        theme::lines_field(ui, label, &mut fields.split_phrase, 3, font, "")
+    });
+    let mut changed = words.changed();
+    theme::columns(
+        ui,
+        fields,
+        |ui, fields| {
+            theme::named_field(ui, s.shamir_label, None, |ui, label| {
+                let row_h = theme::form_control_height(ui);
+                let width = ui.available_width().floor();
+                let name = &mut fields.vault_label;
+                let edit = theme::styled_singleline_edit(name, width, row_h);
+                let edit = ui.add(edit.hint_text(s.hint_optional)).labelled_by(label);
+                theme::clear_text_edit_undoer(ui.ctx(), edit.id);
+                #[cfg(test)]
+                theme::record_form_metric("tool_shamir", false, edit.rect);
+            });
+        },
+        |ui, fields| {
+            theme::named_field(ui, s.shamir_counts, None, |ui, _| {
+                changed |= counts(ui, s, &mut fields.split_threshold, &mut fields.split_total);
+            });
+        },
     );
-    theme::clear_text_edit_undoer(ui.ctx(), resp.id);
-    resp.changed()
+    theme::switch_row(ui, &mut fields.has_keyfile, s.shamir_keyfile, None);
+    if changed {
+        fields.split_shares.clear();
+        fields.status.zeroize();
+    }
+}
+
+/// One line for each share. Returns the code to copy.
+fn share_list(
+    ui: &mut egui::Ui,
+    shares: &[RecoveryShare],
+    s: &'static Strings,
+) -> Option<Zeroizing<String>> {
+    let mut copy = None;
+    if let Some(first) = shares.first() {
+        let set = format!("Set {}", first.set_id_hex());
+        ui.weak(egui::RichText::new(set).small());
+    }
+    for share in shares {
+        ui.push_id((share.set_id, share.index), |ui| {
+            let code = encode_recovery_share(share);
+            theme::dropzone_frame(ui.visuals()).show(ui, |ui| {
+                ui.horizontal(|ui| {
+                    let number = format!("{}/{}", share.index, share.total);
+                    ui.label(theme::semibold(ui.ctx(), number, 14.0));
+                    let layout = egui::Layout::right_to_left(egui::Align::Center);
+                    ui.with_layout(layout, |ui| {
+                        let button = IconButton::new(Icon::Copy, s.shamir_copy);
+                        if ui.add(button.size(28.0).icon_size(17.0)).clicked() {
+                            copy = Some(code.clone());
+                        }
+                        let layout = egui::Layout::left_to_right(egui::Align::Center);
+                        ui.with_layout(layout, |ui| theme::mono_text(ui, &code));
+                    });
+                });
+            });
+        });
+    }
+    copy
+}
+
+fn save_share_cards(state: &mut AppState, s: &'static Strings) {
+    let Some(folder) = rfd::FileDialog::new().pick_folder() else {
+        return;
+    };
+    let fields = &mut state.shamir;
+    let result = save_cards(
+        &folder,
+        &fields.split_shares,
+        &fields.vault_label,
+        fields.has_keyfile,
+        state.config.language,
+        &state.encrypt,
+        s,
+    );
+    fields.status.zeroize();
+    fields.status_error = result.is_err();
+    fields.status = Some(result.unwrap_or_else(|e| e));
+}
+
+/// Returns the code to copy.
+fn split(
+    ui: &mut egui::Ui,
+    state: &mut AppState,
+    s: &'static Strings,
+) -> Option<Zeroizing<String>> {
+    split_form(ui, &mut state.shamir, s);
+    let fields = &mut state.shamir;
+    let copy = share_list(ui, &fields.split_shares, s);
+    let made = !fields.split_shares.is_empty();
+    let hint = egui::RichText::new(s.shamir_warning).weak();
+    let (save, generate) = theme::action_row(ui, hint, |ui| {
+        if !made {
+            let main = theme::primary_button(s.shamir_generate, ui.visuals());
+            return (false, super::tool_main(ui, true, main));
+        }
+        let main = theme::primary_button(s.shamir_cards, ui.visuals());
+        let save = super::tool_main(ui, true, main);
+        (
+            save,
+            ui.add(theme::secondary_button(s.shamir_generate)).clicked(),
+        )
+    });
+    if generate {
+        fields.status.zeroize();
+        fields.status = fields.generate().err().map(|e| e.to_string());
+        fields.status_error = fields.status.is_some();
+    }
+    if save {
+        save_share_cards(state, s);
+    }
+    copy
+}
+
+/// Returns the words to copy.
+fn combine(
+    ui: &mut egui::Ui,
+    fields: &mut ShamirToolFields,
+    s: &'static Strings,
+) -> Option<Zeroizing<String>> {
+    let shares = theme::named_field(ui, s.shamir_input, None, |ui, label| {
+        let font = egui::TextStyle::Monospace;
+        theme::lines_field(ui, label, &mut fields.combine_input, 4, font, s.words_hint)
+    });
+    if shares.changed() {
+        fields.combine_result.zeroize();
+        fields.status.zeroize();
+    }
+    let done = !fields.combine_result.is_empty();
+    if done {
+        theme::named_field(ui, s.shamir_split, None, |ui, _| {
+            theme::dropzone_frame(ui.visuals()).show(ui, |ui| {
+                ui.set_width(ui.available_width().floor());
+                theme::mono_text(ui, &fields.combine_result);
+            });
+        });
+    }
+    let (start, copy) = theme::action_row(ui, "", |ui| {
+        let main = theme::primary_button(s.shamir_combine, ui.visuals());
+        let start = super::tool_main(ui, true, main);
+        let copy = done && ui.add(theme::secondary_button(s.btn_copy_phrase)).clicked();
+        (start, copy)
+    });
+    if start {
+        fields.status.zeroize();
+        fields.status = fields.combine().err().map(|e| e.to_string());
+        fields.status_error = fields.status.is_some();
+    }
+    copy.then(|| fields.combine_result.clone())
 }
 
 pub(super) fn section(ui: &mut egui::Ui, state: &mut AppState) {
     let s = state.strings();
     let mut copy = None;
     let mut open = state.shamir.open;
-    theme::expander(ui, "tool_shamir", &mut open, s.shamir_title, "", |ui| {
-        let fields = &mut state.shamir;
-        ui.push_id("split", |ui| {
-            ui.strong(s.shamir_split);
-            ui.weak(s.shamir_warning);
-            let changed = secret_box(ui, "split_phrase", &mut fields.split_phrase, 3);
-            if counts(ui, s, &mut fields.split_threshold, &mut fields.split_total) || changed {
-                fields.split_shares.clear();
-                fields.status.zeroize();
-            }
-            ui.label(s.shamir_label);
-            let w = ui
-                .available_width()
-                .floor()
-                .clamp(1.0, theme::FORM_MAX_FIELD_WIDTH);
-            let h = theme::form_control_height(ui);
-            let label =
-                theme::form_text_edit(ui, "inspect_shamir", &mut fields.vault_label, w, h, false);
-            theme::clear_text_edit_undoer(ui.ctx(), label.id);
-            theme::check(ui, &mut fields.has_keyfile, s.shamir_keyfile);
-            if ui.button(s.shamir_generate).clicked() {
-                fields.status.zeroize();
-                fields.status = fields.generate().err().map(|e| e.to_string());
-                fields.status_error = fields.status.is_some();
-            }
-            if !fields.split_shares.is_empty() {
-                if ui.button(s.shamir_cards).clicked() {
-                    if let Some(dir) = rfd::FileDialog::new().pick_folder() {
-                        let result = save_cards(
-                            &dir,
-                            &fields.split_shares,
-                            &fields.vault_label,
-                            fields.has_keyfile,
-                            state.config.language,
-                            &state.encrypt,
-                            s,
-                        );
-                        fields.status.zeroize();
-                        fields.status_error = result.is_err();
-                        fields.status = Some(result.unwrap_or_else(|e| e));
-                    }
-                }
-                for share in &fields.split_shares {
-                    ui.push_id((share.set_id, share.index), |ui| {
-                        let code = encode_recovery_share(share);
-                        ui.horizontal_wrapped(|ui| {
-                            ui.strong(format!(
-                                "{}/{} · {}",
-                                share.index,
-                                share.total,
-                                share.set_id_hex()
-                            ));
-                            if ui.button(s.shamir_copy).clicked() {
-                                copy = Some(code.clone());
-                            }
-                        });
-                        secret_box(ui, "share", &mut code.as_str(), 2);
-                    });
-                }
+    let about = s.shamir_about;
+    theme::expander(ui, "tool_shamir", &mut open, s.shamir_title, about, |ui| {
+        ui.horizontal(|ui| {
+            let modes = [(false, s.shamir_mode_split), (true, s.shamir_mode_combine)];
+            if theme::choices(ui, &mut state.shamir.combining, &modes) {
+                state.shamir.status.zeroize();
             }
         });
-        ui.separator();
-        ui.push_id("combine", |ui| {
-            ui.strong(s.shamir_input);
-            if secret_box(ui, "combine_input", &mut fields.combine_input, 4) {
-                fields.combine_result.zeroize();
-                fields.status.zeroize();
-            }
-            if ui.button(s.shamir_combine).clicked() {
-                fields.status.zeroize();
-                fields.status = fields.combine().err().map(|e| e.to_string());
-                fields.status_error = fields.status.is_some();
-            }
-            if !fields.combine_result.is_empty() {
-                secret_box(ui, "combine_result", &mut fields.combine_result.as_str(), 3);
-                if ui.button(s.btn_copy_phrase).clicked() {
-                    copy = Some(fields.combine_result.clone());
-                }
-            }
-        });
-        if let Some(msg) = &fields.status {
-            show_status(ui, msg, fields.status_error);
+        copy = if state.shamir.combining {
+            combine(ui, &mut state.shamir, s)
+        } else {
+            split(ui, state, s)
+        };
+        if let Some(msg) = &state.shamir.status {
+            show_status(ui, msg, state.shamir.status_error);
         }
     });
     state.shamir.open = open;
@@ -230,6 +307,48 @@ pub(super) fn section(ui: &mut egui::Ui, state: &mut AppState) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::tabs::test_page::Page;
+
+    #[test]
+    fn shares_go_away_with_their_words_and_open_them_again() {
+        let mut state = AppState::from_config(Default::default(), None);
+        let words = rpm_core::entropy_to_mnemonic(&rpm_core::generate_recovery_entropy()).unwrap();
+        state.shamir.split_phrase = words.to_string();
+        state.shamir.open = true;
+        let mut page = Page::new(state, |ui, _, state, _| section(ui, state));
+        let s = page.state.strings();
+        assert!(!page.shows(s.shamir_cards));
+        page.click(s.shamir_generate);
+        let shares = &page.state.shamir.split_shares;
+        let codes = shares.iter().map(|x| encode_recovery_share(x).to_string());
+        let codes: Vec<String> = codes.collect();
+        assert_eq!(codes.len(), 3);
+        assert!(codes.iter().all(|code| page.shows(code)));
+
+        page.click(s.shamir_mode_combine);
+        page.state.shamir.combine_input = codes[1..].join("\n");
+        assert!(!page.shows(s.btn_copy_phrase));
+        page.click(s.shamir_combine);
+        assert_eq!(*page.state.shamir.combine_result, *words);
+        assert!(page.shows(&words) && page.shows(s.btn_copy_phrase));
+        // Other shares: the old words must not look like their result.
+        page.state.shamir.combine_input = codes[0].clone();
+        page.click(&codes[0]);
+        page.frame(vec![egui::Event::Text(" ".into())]);
+        assert!(page.state.shamir.combine_result.is_empty());
+        page.click(s.shamir_combine);
+        assert!(page.state.shamir.status_error && page.state.shamir.combine_result.is_empty());
+
+        // Other words: the old shares must not be saved for them.
+        page.click(s.shamir_mode_split);
+        assert!(page.state.shamir.status.is_none());
+        page.click(&words);
+        page.frame(vec![egui::Event::Text("x".into())]);
+        assert!(page.state.shamir.split_shares.is_empty());
+        page.click(s.shamir_generate);
+        assert!(page.state.shamir.status_error && page.state.shamir.split_shares.is_empty());
+    }
+
     #[test]
     fn card_batch_checks_all_paths_before_first_write() {
         let mut state = AppState::from_config(Default::default(), None);

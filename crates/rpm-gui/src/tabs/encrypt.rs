@@ -598,7 +598,7 @@ fn options(ui: &mut egui::Ui, e: &mut EncryptFields, s: &'static Strings) {
             }
 
             let help = s.hint_container_padding;
-            theme::option_row(ui, s.lbl_container_size, help, |ui| {
+            theme::option_row(ui, s.lbl_container_size, Some(help), |ui| {
                 let _combo = egui::ComboBox::from_id_salt("enc_container_preset")
                     .icon(theme::combo_arrow)
                     .selected_text(e.container_preset.localized_label(s))
@@ -617,7 +617,7 @@ fn options(ui: &mut egui::Ui, e: &mut EncryptFields, s: &'static Strings) {
             if e.container_preset == ContainerSizePreset::Custom {
                 custom_size(ui, &mut e.container_custom_mb);
             }
-            theme::option_row(ui, s.lbl_split_volume, s.hint_split_volume, |ui| {
+            theme::option_row(ui, s.lbl_split_volume, Some(s.hint_split_volume), |ui| {
                 let _combo = egui::ComboBox::from_id_salt("enc_split_preset")
                     .icon(theme::combo_arrow)
                     .selected_text(e.split_preset.localized_label(s))

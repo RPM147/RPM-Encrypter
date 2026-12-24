@@ -14,6 +14,7 @@ pub enum Icon {
     ArrowUp,
     Check,
     Close,
+    Copy,
     Erase,
     Eye,
     EyeOff,
@@ -32,12 +33,13 @@ pub enum Icon {
 }
 
 impl Icon {
-    pub const ALL: [Icon; 20] = [
+    pub const ALL: [Icon; 21] = [
         Icon::Activity,
         Icon::ArrowDown,
         Icon::ArrowUp,
         Icon::Check,
         Icon::Close,
+        Icon::Copy,
         Icon::Erase,
         Icon::Eye,
         Icon::EyeOff,
@@ -190,6 +192,16 @@ pub fn paint_with(painter: &Painter, icon: Icon, rect: Rect, color: Color32, wid
         Icon::Close => {
             p.line(&[(6.0, 6.0), (18.0, 18.0)]);
             p.line(&[(18.0, 6.0), (6.0, 18.0)]);
+        }
+        Icon::Copy => {
+            p.rect(8.6, 8.6, 20.6, 20.6, 2.4);
+            p.line(&[
+                (5.6, 15.4),
+                (3.4, 15.4),
+                (3.4, 3.4),
+                (15.4, 3.4),
+                (15.4, 5.6),
+            ]);
         }
         Icon::Erase => {
             p.closed(

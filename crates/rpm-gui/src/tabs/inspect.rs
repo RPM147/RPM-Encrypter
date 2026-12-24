@@ -587,12 +587,11 @@ fn files_card(ui: &mut egui::Ui, state: &mut AppState, s: &'static Strings) -> O
         theme::help(ui, s.ins_preview_limits_note);
         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
             // The first one stands on the right.
-            for (mode, text) in [
+            let modes = [
                 (ManifestViewMode::Flat, s.view_flat),
                 (ManifestViewMode::Tree, s.view_tree),
-            ] {
-                ui.selectable_value(&mut inspect.view_mode, mode, text);
-            }
+            ];
+            theme::choices(ui, &mut inspect.view_mode, &modes);
         });
     });
     ui.add_space(4.0);

@@ -995,12 +995,12 @@ impl RpmApp {
             let ram_mib = (prompt.memory_kib as f64) / 1024.0;
             let params_line = match self.state.config.language {
                 AppLanguage::Tr => format!(
-                    "İstenen Argon2id: {ram_mib:.0} MiB RAM ({} KiB), {} yineleme, {} şerit",
-                    prompt.memory_kib, prompt.iterations, prompt.parallelism
+                    "{ram_mib:.0} MiB  ·  {} tekrar  ·  {} şerit",
+                    prompt.iterations, prompt.parallelism
                 ),
                 AppLanguage::En => format!(
-                    "Requested Argon2id: {ram_mib:.0} MiB RAM ({} KiB), {} iterations, {} lanes",
-                    prompt.memory_kib, prompt.iterations, prompt.parallelism
+                    "{ram_mib:.0} MiB  ·  {} iterations  ·  {} lanes",
+                    prompt.iterations, prompt.parallelism
                 ),
             };
             let is_padded = prompt.is_padded;
@@ -3357,11 +3357,40 @@ pub(crate) mod preview_tests {
             Tab::Rekey => ("rekey_old", 1),
             _ => return out,
         };
-        if words && tab != Tab::Rekey {
-            if get("words").len() != 1 || !get(group).is_empty() {
-                out.push(format!("no field for the words ({what})"));
+        let has_words = words && tab != Tab::Rekey;
+        if has_words && get("words").len() != 1 {
+            out.push(format!("no field for the words ({what})"));
+        }
+        out.extend(unlock_failures(get(group), group, has_words, what));
+        let buttons = get("vault_card");
+        let same_row = |m: &theme::FormWidgetMetric| {
+            near(m.rect.center().y, buttons[0].rect.center().y)
+                && near(m.rect.height(), buttons[0].rect.height())
+        };
+        if buttons.len() != card || !buttons.iter().all(same_row) {
+            out.push(format!("the vault card is uneven ({what}): {buttons:?}"));
+        }
+        if get("page_main").len() != 1 {
+            out.push(format!("not one main button ({what})"));
+        }
+        out
+    }
+
+    /// Password with its eye, and the keyfile with its button: two fields of the same size that
+    /// stand next to each other or below each other. With the words there are none of them.
+    fn unlock_failures(
+        items: &[theme::FormWidgetMetric],
+        group: &str,
+        words: bool,
+        what: &str,
+    ) -> Vec<String> {
+        let mut out = Vec::new();
+        let near = |a: f32, b: f32| (a - b).abs() <= 0.5;
+        if words {
+            if !items.is_empty() {
+                out.push(format!("{group}: a password next to the words ({what})"));
             }
-        } else if let [password, eye, keyfile, button] = get(group) {
+        } else if let [password, eye, keyfile, button] = items {
             let (a, b, button) = (password.rect, keyfile.rect, button.rect);
             if !near(a.width(), button.max.x - b.min.x)
                 || !near(a.height(), b.height())
@@ -3381,18 +3410,78 @@ pub(crate) mod preview_tests {
         } else {
             out.push(format!("{group} is incomplete ({what})"));
         }
-        let buttons = get("vault_card");
-        let same_row = |m: &theme::FormWidgetMetric| {
-            near(m.rect.center().y, buttons[0].rect.center().y)
-                && near(m.rect.height(), buttons[0].rect.height())
-        };
-        if buttons.len() != card || !buttons.iter().all(same_row) {
-            out.push(format!("the vault card is uneven ({what}): {buttons:?}"));
+        out
+    }
+
+    /// Both sides of the comparison, the generator and the main button of every tool.
+    fn tool_failures(
+        grouped: &std::collections::BTreeMap<&'static str, Vec<theme::FormWidgetMetric>>,
+        words: [bool; 2],
+        folder: bool,
+        what: &str,
+    ) -> Vec<String> {
+        let near = |a: f32, b: f32| (a - b).abs() <= 0.5;
+        let get = |group: &str| grouped.get(group).map(Vec::as_slice).unwrap_or(&[]);
+        let mut out = unlock_failures(get("diff_vault_a"), "diff_vault_a", words[0], what);
+        let no_secret_b = words[1] || folder;
+        let b = get("diff_vault_b");
+        out.extend(unlock_failures(b, "diff_vault_b", no_secret_b, what));
+        for (path, unlock) in [
+            ("diff_path_a", "diff_vault_a"),
+            ("diff_path_b", "diff_vault_b"),
+        ] {
+            let right = |group| get(group).iter().map(|m| m.rect.right()).reduce(f32::max);
+            if right(unlock).is_some_and(|unlock| !near(unlock, right(path).unwrap_or(0.0))) {
+                out.push(format!("{unlock} is not in line with its path ({what})"));
+            }
         }
-        if get("page_main").len() != 1 {
-            out.push(format!("not one main button ({what})"));
+        match (get("diff_path_a"), get("diff_path_b")) {
+            (a @ [_, _], b @ [_, _]) => {
+                for (a, b) in a.iter().zip(b) {
+                    if !near(a.rect.width(), b.rect.width()) {
+                        out.push(format!("uneven sides ({what}): {a:?} vs {b:?}"));
+                    }
+                }
+            }
+            (a, b) => out.push(format!("incomplete sides ({what}): {a:?} {b:?}")),
+        }
+        if !matches!(get("pwgen"), [field, copy] if field.rect.contains_rect(copy.rect)) {
+            out.push(format!("the copy button left its field ({what})"));
+        }
+        let mains = get("tool_main");
+        let right = get("page_main").first().map_or(0.0, |m| m.rect.right());
+        if mains.len() != 5 || mains.iter().any(|m| !near(m.rect.right(), right)) {
+            out.push(format!(
+                "the main buttons are not in line ({what}): {mains:?}"
+            ));
         }
         out
+    }
+
+    fn settings_failures(
+        grouped: &std::collections::BTreeMap<&'static str, Vec<theme::FormWidgetMetric>>,
+        what: &str,
+    ) -> Vec<String> {
+        let controls = grouped.get("settings_controls").map(Vec::as_slice);
+        let controls = controls.unwrap_or(&[]);
+        let right = controls.first().map_or(0.0, |m| m.rect.right());
+        if controls.len() == 9
+            && controls
+                .iter()
+                .all(|m| (m.rect.right() - right).abs() <= 0.5)
+        {
+            return Vec::new();
+        }
+        vec![format!("uneven settings ({what}): {controls:?}")]
+    }
+
+    fn open_every_tool(state: &mut AppState) {
+        state.pwgen.keyfile_open = true;
+        state.shamir.open = true;
+        state.diff.open = true;
+        state.audit.open = true;
+        state.split_join.open = true;
+        state.settings_argon_open = true;
     }
 
     #[test]
@@ -3474,9 +3563,7 @@ pub(crate) mod preview_tests {
             if show_pw {
                 app.state.inspect.view_mode = crate::explorer::ManifestViewMode::Flat;
             }
-            app.state.split_join.open = true;
-            app.state.diff.open = true;
-
+            open_every_tool(&mut app.state);
             app.state.update.open = true;
             app.state.decrypt.show_options = true;
             app.state.rekey.vault_path = long_path.display().to_string();
@@ -3556,9 +3643,11 @@ pub(crate) mod preview_tests {
                     Tab::Inspect => &[("inspect_extract", 1, 1), ("inspect_update", 1, 1)],
                     Tab::Rekey => &[("rekey_new_kf", 1, 1)],
                     Tab::Password => &[
-                        ("diff_vault_a", 2, 2),
-                        ("diff_vault_b", 2, 2),
-                        ("inspect_split_join", 4, 4),
+                        ("diff_path_a", 1, 1),
+                        ("diff_path_b", 1, 1),
+                        ("tool_audit", 1, 1),
+                        ("tool_split", 1, 1),
+                        ("tool_split_to", 1, 1),
                     ],
                     Tab::Encrypt | Tab::Settings => &[],
                 };
@@ -3650,53 +3739,15 @@ pub(crate) mod preview_tests {
 
                 let what = format!("{tab:?} {lang:?} @{viewport_w} scale={scale_pct}%");
                 failures.extend(vault_form_failures(tab, &grouped, false, &what));
-                // Side-by-side Vault Diff A and B must have identical input and button widths.
                 if tab == Tab::Password {
-                    if let (Some(a), Some(b)) =
-                        (grouped.get("diff_vault_a"), grouped.get("diff_vault_b"))
-                    {
-                        let a_in = a.iter().find(|m| !m.is_button).unwrap().rect;
-                        let b_in = b.iter().find(|m| !m.is_button).unwrap().rect;
-                        if (a_in.width() - b_in.width()).abs() > 0.5 {
-                            failures.push(format!(
-                                "diff_vault_a width {:.1} != diff_vault_b width {:.1} ({lang:?} @{viewport_w} scale={scale_pct}%)",
-                                a_in.width(),
-                                b_in.width()
-                            ));
-                        }
-                    }
+                    failures.extend(tool_failures(&grouped, [false; 2], false, &what));
                 }
                 if tab == Tab::Encrypt {
                     let what = format!("{lang:?} @{viewport_w} scale={scale_pct}%");
                     failures.extend(encrypt_form_failures(&grouped, true, &what));
                 }
                 if tab == Tab::Settings {
-                    let ctrls = grouped
-                        .get("settings_controls")
-                        .map(Vec::as_slice)
-                        .unwrap_or(&[]);
-                    if ctrls.len() != 9 {
-                        failures.push(format!(
-                            "Settings expected 9 aligned controls, got {} ({lang:?} @{viewport_w} scale={scale_pct}%)",
-                            ctrls.len()
-                        ));
-                    } else {
-                        let base_x = ctrls[0].rect.min.x;
-                        for (idx, m) in ctrls.iter().enumerate() {
-                            if (m.rect.min.x - base_x).abs() > 0.5 {
-                                failures.push(format!(
-                                    "Settings control[{idx}] misaligned ({lang:?} @{viewport_w} scale={scale_pct}%): min_x={:.1} != base={base_x:.1}",
-                                    m.rect.min.x
-                                ));
-                            }
-                            if m.rect.max.x > logical_w - 8.0 {
-                                failures.push(format!(
-                                    "Settings control[{idx}] overflows viewport ({lang:?} @{viewport_w} scale={scale_pct}%): max_x={:.1} > logical_w={logical_w:.1}",
-                                    m.rect.max.x
-                                ));
-                            }
-                        }
-                    }
+                    failures.extend(settings_failures(&grouped, &what));
                 }
                 if let Some(inline_edits) = grouped.get("inline_inputs") {
                     let expected_h = inline_edits[0].rect.height();
@@ -3731,6 +3782,8 @@ pub(crate) mod preview_tests {
         for keyfile in [false, true] {
             let ctx = egui::Context::default();
             let mut state = AppState::from_config(AppConfig::default(), None);
+            let (tx, _rx) = mpsc::channel();
+            let cancel = Arc::new(AtomicBool::new(false));
             state.select_tab(Tab::Password);
             state.encrypt.recovery_prompt = Some(crate::state::RecoveryPrompt {
                 share_threshold: 2,
@@ -3745,6 +3798,7 @@ pub(crate) mod preview_tests {
             });
             if keyfile {
                 state.pwgen.last_keyfile_path = Some("test.key".into());
+                state.pwgen.keyfile_open = true;
             } else {
                 state.pwgen.generated = "generated password".into();
             }
@@ -3759,7 +3813,9 @@ pub(crate) mod preview_tests {
                     events,
                     ..Default::default()
                 };
-                let mut out = ctx.run_ui(input, |ui| tabs::password::ui(ui, &ctx, &mut state));
+                let mut out = ctx.run_ui(input, |ui| {
+                    tabs::tools::ui(ui, &ctx, &mut state, &tx, &cancel);
+                });
                 out.textures_delta.clear();
                 out.shapes
             };
@@ -3868,15 +3924,16 @@ pub(crate) mod preview_tests {
             app.state.diff.use_recovery_b = !use_recovery;
             app.state.diff.vault_a_path = long_unbreakable_path.display().to_string();
             app.state.diff.vault_b_path = long_unbreakable_path.display().to_string();
-            app.state.split_join.open = true;
-            app.state.diff.open = true;
-            app.state.shamir.open = true;
+            open_every_tool(&mut app.state);
+            app.state.split_join.joining = use_recovery;
+            app.state.shamir.combining = case % 3 == 0;
             app.state.encrypt.show_options = true;
             app.state.decrypt.show_options = true;
             app.state.encrypt.exclude_patterns_text = "*.log,cache/".repeat(45);
             app.state.decrypt.only_filter_text = "docs/**/*.md".repeat(45);
             if folder_mode {
                 app.state.pwgen.mode = crate::state::PasswordGenMode::Diceware;
+                app.state.diff.results = format!("REPORT\n+ {long_manifest_path}");
                 app.state.pwgen.last_keyfile_path = Some(long_unbreakable_path.clone());
                 app.state.pwgen.generated = "acoustic ".repeat(16);
                 app.state.kdf_benchmark.result = Some(rpm_core::KdfBenchmarkResult {
@@ -3899,7 +3956,6 @@ pub(crate) mod preview_tests {
                         ..Default::default()
                     },
                 });
-                app.state.audit.open = true;
                 app.state.audit.target_dir = long_unbreakable_path.display().to_string();
                 app.state.audit.report = Some(rpm_storage::AuditReport {
                     scanned_count: 200,
@@ -3943,6 +3999,13 @@ pub(crate) mod preview_tests {
                     .unwrap()
                     .to_string();
             app.state.shamir.generate().unwrap();
+            let share = rpm_core::encode_recovery_share(&app.state.shamir.split_shares[0]);
+            app.state.shamir.combine_input = format!("{}\n", share.as_str()).repeat(3);
+            app.state.shamir.combine_result = Zeroizing::new("abandon ".repeat(24));
+            app.state.shamir.status = Some(long_manifest_path.clone());
+            if !folder_mode {
+                app.state.pwgen.generated = "AbcDef!23456#XyZ".repeat(4);
+            }
             app.state.split_join.split_preset = crate::state::SplitSizePreset::Custom;
 
             app.state.rekey.vault_path = long_unbreakable_path.display().to_string();
@@ -4024,9 +4087,6 @@ pub(crate) mod preview_tests {
                     grouped.entry(m.group).or_default().push(m);
                 }
 
-                if tab == Tab::Settings {
-                    assert_eq!(grouped["settings_controls"].len(), 9);
-                }
                 if tab == Tab::Inspect {
                     assert_eq!(grouped["inspect_update"].len(), 2);
                     assert_eq!(grouped["update_main"].len(), 1);
@@ -4035,15 +4095,14 @@ pub(crate) mod preview_tests {
                 }
                 let what = format!("{tab:?} {lang:?} @{viewport_w} scale={scale_pct}%");
                 failures.extend(vault_form_failures(tab, &grouped, use_recovery, &what));
-                if tab == Tab::Password && folder_mode {
-                    assert_eq!(grouped["inspect_audit"].len(), 2);
-                    assert_eq!(grouped["diff_vault_b"].len(), 2);
-                    for (a, b) in grouped["diff_vault_a"].iter().zip(&grouped["diff_vault_b"]) {
-                        assert!(
-                            (a.rect.width() - b.rect.width()).abs() <= 0.5,
-                            "{lang:?} {a:?} {b:?}"
-                        );
-                    }
+                if tab == Tab::Settings {
+                    failures.extend(settings_failures(&grouped, &what));
+                }
+                if tab == Tab::Password {
+                    let words = [use_recovery, !use_recovery];
+                    failures.extend(tool_failures(&grouped, words, folder_mode, &what));
+                    let paths = if use_recovery { 4 } else { 2 };
+                    assert_eq!(grouped["tool_split"].len(), paths);
                 }
                 // Every form group must remain symmetric even when stacked on narrow/scaled viewports
                 if tab == Tab::Encrypt {
@@ -4054,10 +4113,10 @@ pub(crate) mod preview_tests {
                     "decrypt_out",
                     "inspect_extract",
                     "inspect_update",
-                    "diff_vault_a",
-                    "diff_vault_b",
-                    "inspect_split_join",
-                    "inspect_audit",
+                    "diff_path_a",
+                    "diff_path_b",
+                    "tool_split",
+                    "tool_audit",
                     "rekey_new_kf",
                 ] {
                     if let Some(items) = grouped.get(group) {

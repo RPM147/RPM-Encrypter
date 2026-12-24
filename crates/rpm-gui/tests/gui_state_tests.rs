@@ -555,9 +555,8 @@ fn password_generator_character_classes_ambiguous_exclusion_and_guard() {
     st.pwgen.include_lowercase = true;
     st.pwgen.length = 20;
     st.generate_password();
-    assert!(!st.is_error);
+    assert!(st.pwgen.from_generator);
     assert_eq!(st.pwgen.generated.len(), 20);
-    assert_eq!(st.status, i18n::EN.status_pw_generated);
 }
 
 #[test]
@@ -599,7 +598,6 @@ fn argon2id_settings_validation_and_persistence() {
     st.set_argon_params(131_072, 5, 8).unwrap();
     assert!(st.save_preferences().is_ok());
     assert!(!st.is_error);
-    assert_eq!(st.status, i18n::EN.status_prefs_saved);
     let reloaded = load_config_from(&cfg_path);
     assert_eq!(reloaded.argon_memory_kib, 131_072);
     assert_eq!(reloaded.argon_iterations, 5);
@@ -882,12 +880,9 @@ fn phase2_settings_and_password_gen_bilingual_strings_parity() {
         assert_ne!(t, e, "TR and EN strings should be localized distinctly");
     }
 
-    assert!(tr.chk_exclude_ambiguous.contains("0, O, 1, l, I"));
-    assert!(en.chk_exclude_ambiguous.contains("0, O, 1, l, I"));
-    assert!(tr.lbl_argon_iterations.contains("Argon2id"));
-    assert!(en.lbl_argon_iterations.contains("Argon2id"));
-    assert!(tr.lbl_argon_parallelism.contains("Argon2id"));
-    assert!(en.lbl_argon_parallelism.contains("Argon2id"));
+    assert!(tr.chk_exclude_ambiguous.contains("0 O 1 l I"));
+    assert!(en.chk_exclude_ambiguous.contains("0 O 1 l I"));
+    assert!(tr.set_argon.contains("Argon2id") && en.set_argon.contains("Argon2id"));
 }
 
 #[test]
@@ -1396,10 +1391,19 @@ fn upfront_gui_constraint_hints_parity_and_preview_limit_render() {
         assert_ne!(t, e);
     }
 
+    let no_new_key = |s: &i18n::Strings, text: &str| {
+        for note in [
+            s.stealth_help,
+            s.rs_help,
+            s.hidden_limits_note,
+            s.hint_container_padding,
+        ] {
+            assert!(note.contains(text), "{note}");
+        }
+    };
+    no_new_key(tr, "anahtarı sonradan değiştirilemez");
+    no_new_key(en, "cannot be changed later");
     for s in [tr, en] {
-        assert!(s.stealth_help.contains("Re-Key"));
-        assert!(s.rs_help.contains("Re-Key"));
-        assert!(s.hidden_limits_note.contains("Re-Key"));
         assert!(s.rek_limits_note.contains("Stealth") && s.rek_limits_note.contains("24"));
         assert!(s.ins_preview_limits_note.contains("16 MiB"));
         assert!(s.preview_too_large_tip.contains("16 MiB"));
@@ -2356,7 +2360,7 @@ fn split_volumes_presets_profiles_estimator_drop_dedup_workers_and_i18n() {
             s.err_compartment_overlap,
             s.err_wipe_protected_target,
             s.split_tool_heading,
-            s.split_tool_subtitle,
+            s.split_about,
             s.lbl_split_source,
             s.lbl_split_part_size,
             s.btn_split_now,
@@ -2938,7 +2942,6 @@ fn pipeline_threads_settings_persistence_and_bilingual_render() {
     let en = i18n::strings(AppLanguage::En);
     for (t, e) in [
         (tr.lbl_pipeline_threads, en.lbl_pipeline_threads),
-        (tr.pipeline_threads_auto, en.pipeline_threads_auto),
         (tr.pipeline_threads_note, en.pipeline_threads_note),
     ] {
         assert!(!t.trim().is_empty() && !e.trim().is_empty());

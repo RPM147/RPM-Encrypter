@@ -178,7 +178,7 @@ fn gui_settings_theme_lang_scale_and_all_tabs_headless_render_matrix() {
                     Tab::Decrypt => tabs::decrypt::ui(ui, &ctx, &mut st, &tx, &cancel),
                     Tab::Inspect => tabs::inspect::ui(ui, &ctx, &mut st, &tx, &cancel),
                     Tab::Rekey => tabs::rekey::ui(ui, &ctx, &mut st, &tx, &cancel),
-                    Tab::Password => tabs::password::ui(ui, &ctx, &mut st),
+                    Tab::Password => tabs::tools::ui(ui, &ctx, &mut st, &tx, &cancel),
                     Tab::Settings => tabs::settings::ui(ui, &ctx, &mut st),
                 })
                 .textures_delta

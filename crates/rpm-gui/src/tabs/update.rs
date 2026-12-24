@@ -193,6 +193,7 @@ fn form(ui: &mut egui::Ui, state: &mut AppState, s: &'static Strings) -> bool {
     let label = theme::PathLabel {
         name: s.upd_output,
         help: Some(s.upd_note),
+        link: None,
         hint: s.upd_output_hint,
     };
     theme::path_field(ui, GROUP, label, &mut u.output_path, s, || {

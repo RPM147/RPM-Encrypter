@@ -1,4 +1,4 @@
-//! Change the password and the keyfile of a vault without encrypting it again.
+//! Change the password and the keyfile of a vault.
 
 use std::path::PathBuf;
 use std::sync::atomic::AtomicBool;
@@ -8,7 +8,7 @@ use eframe::egui;
 use zeroize::Zeroizing;
 
 use crate::i18n::Strings;
-use crate::state::{AppState, WorkerUpdate};
+use crate::state::{AppState, UpdateKind, UpdateRetryRequest, UpdateWords, WorkerUpdate};
 use crate::{theme, worker};
 
 struct Request {
@@ -85,6 +85,19 @@ fn new_key(ui: &mut egui::Ui, state: &mut AppState, s: &'static Strings) {
             }
         },
     );
+    theme::columns(
+        ui,
+        r,
+        |ui, r| {
+            ui.add_space(21.0);
+            theme::switch_row(ui, &mut r.full, s.rek_full, Some(s.rek_full_help));
+        },
+        |ui, r| {
+            if r.full {
+                super::update::output_field(ui, "rekey_output", &mut r.output_path, s);
+            }
+        },
+    );
 }
 
 /// Returns whether to start.
@@ -117,8 +130,13 @@ fn form(ui: &mut egui::Ui, state: &mut AppState, s: &'static Strings) -> bool {
     ui.add_space(GAP);
     theme::section_card(ui, |ui| {
         let warn = theme::semantic_warn(ui.visuals());
-        theme::with_help(ui, s.rek_limits_note, |ui| {
-            let text = egui::RichText::new(s.rek_leak_note).color(warn);
+        let (note, help) = if state.rekey.full {
+            (s.rek_full_note, s.rek_full_help)
+        } else {
+            (s.rek_leak_note, s.rek_limits_note)
+        };
+        theme::with_help(ui, help, |ui| {
+            let text = egui::RichText::new(note).color(warn);
             ui.add(egui::Label::new(text).wrap());
         });
         ui.add_space(4.0);
@@ -152,7 +170,41 @@ pub fn ui(
     if !form(ui, state, s) {
         return;
     }
+    start(ctx, state, tx, cancel);
+}
+
+pub(crate) fn start(
+    ctx: &egui::Context,
+    state: &mut AppState,
+    tx: &mpsc::Sender<WorkerUpdate>,
+    cancel: &Arc<AtomicBool>,
+) {
+    if state.busy || state.update.confirming() || state.expensive_kdf_prompt.is_some() {
+        return;
+    }
+    let s = state.strings();
     match take_request(state, s) {
+        Ok(request) if state.rekey.full => {
+            let output = state.rekey.output_path.trim();
+            let request = UpdateRetryRequest {
+                vault: request.vault,
+                output: (!output.is_empty()).then(|| output.into()),
+                password: request.old_password,
+                keyfile: request.old_keyfile,
+                words: UpdateWords::Generate,
+                kind: UpdateKind::Rekey {
+                    password: request.new_password,
+                    keyfile: request.new_keyfile,
+                    kdf: state.config.kdf_params(),
+                },
+                filter: Default::default(),
+                passes: state.config.wipe_passes,
+                approvals: Default::default(),
+            };
+            if let Err(err) = super::update::prepare_words(state, request) {
+                state.set_status(err, true);
+            }
+        }
         Ok(request) => {
             let (scope, job_cancel) = state.begin_busy_job(s.status_rekeying, cancel);
             worker::spawn_rekey_scoped(
@@ -176,6 +228,74 @@ pub fn ui(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn full_switch_changes_the_note_and_output_field() {
+        use crate::tabs::test_page::Page;
+        use rpm_storage::config::AppLanguage;
+        for lang in [AppLanguage::Tr, AppLanguage::En] {
+            let mut state = AppState::from_config(Default::default(), None);
+            state.set_language(lang);
+            state.rekey.vault_path = "a.vault".into();
+            let s = state.strings();
+            let mut page = Page::new(state, |panel, ctx, state, (tx, cancel)| {
+                ui(panel, ctx, state, tx, cancel)
+            });
+            for full in [false, true, false] {
+                let texts = page.settle();
+                let shown = |name: &str| texts.iter().any(|(t, _)| t == name);
+                assert_eq!(page.state.rekey.full, full);
+                assert_eq!(shown(s.rek_leak_note), !full);
+                assert_eq!(shown(s.rek_full_note), full);
+                assert_eq!(shown(s.upd_output), full);
+                assert!(!shown(s.rek_full_help));
+                page.click(s.rek_full);
+            }
+        }
+    }
+
+    #[test]
+    fn recovery_dialog_names_the_new_keyfile_requirement() {
+        use crate::tabs::test_page::Page;
+        use rpm_storage::config::AppLanguage;
+        let dir = tempfile::tempdir().unwrap();
+        let vault = dir.path().join("a.vault");
+        std::fs::write(&vault, b"test").unwrap();
+        for lang in [AppLanguage::Tr, AppLanguage::En] {
+            for bound in [true, false] {
+                let mut state = AppState::from_config(Default::default(), None);
+                state.set_language(lang);
+                let s = state.strings();
+                let r = &mut state.rekey;
+                r.full = true;
+                r.vault_path = vault.display().to_string();
+                r.current_password = "old".into();
+                r.new_password = "new".into();
+                r.confirm_password = "new".into();
+                r.allow_weak_new_password = true;
+                r.current_keyfile = (!bound).then(|| "old.key".into());
+                r.keep_same_keyfile = false;
+                r.new_keyfile = bound.then(|| "new.key".into());
+                start(
+                    &egui::Context::default(),
+                    &mut state,
+                    &mpsc::channel().0,
+                    &Arc::default(),
+                );
+                let mut page = Page::new(state, |_, ctx, state, (tx, cancel)| {
+                    crate::tabs::update::recovery_modal(ctx, state, tx, cancel)
+                });
+                assert!(page.shows(s.btn_rekey_now));
+                assert_eq!(page.shows(s.shamir_keyfile), bound);
+                assert_eq!(
+                    page.shows(&format!("{}: {}", s.opt_keyfile, s.keyfile_none)),
+                    !bound
+                );
+                page.click(s.btn_cancel);
+                assert!(!page.state.busy && !page.state.update.confirming());
+            }
+        }
+    }
 
     #[test]
     fn the_form_is_taken_only_when_it_is_complete() {

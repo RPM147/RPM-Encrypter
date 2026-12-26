@@ -1222,15 +1222,18 @@ fn rekey_unsupported_error_is_neutral_and_localized() {
     assert!(!en.trim().is_empty());
     assert_ne!(tr, en);
 
-    for bad in ["padded", "padding", "dolgu", "hidden", "gizli", "container"] {
-        assert!(
-            !tr.to_ascii_lowercase().contains(bad),
-            "TR message leaked '{bad}': {tr}"
-        );
-        assert!(
-            !en.to_ascii_lowercase().contains(bad),
-            "EN message leaked '{bad}': {en}"
-        );
+    for (lang, s, message) in [
+        (AppLanguage::Tr, &i18n::TR, tr),
+        (AppLanguage::En, &i18n::EN, en),
+    ] {
+        assert_eq!(message, s.rek_unsupported);
+        assert!(message.contains(&format!("“{}”", s.rek_full)));
+        for detail in ["padded", "hidden", "gizli", "container"] {
+            let err =
+                rpm_storage::StorageError::Crypto(CryptoError::UnsupportedOperation(detail.into()));
+            assert_eq!(worker::format_rekey_error(&err, lang), message);
+        }
+        assert_ne!(message, s.rek_full_unsupported);
     }
 }
 
@@ -1391,20 +1394,32 @@ fn upfront_gui_constraint_hints_parity_and_preview_limit_render() {
         assert_ne!(t, e);
     }
 
-    let no_new_key = |s: &i18n::Strings, text: &str| {
-        for note in [
-            s.stealth_help,
-            s.rs_help,
-            s.hidden_limits_note,
-            s.hint_container_padding,
-        ] {
+    let no_new_key = |s: &i18n::Strings, text: &str, full: &str, standard: &str| {
+        for note in [s.hidden_limits_note, s.hint_container_padding] {
             assert!(note.contains(text), "{note}");
         }
+        for note in [s.stealth_help, s.rs_help] {
+            assert!(!note.contains(text) && note.contains(full), "{note}");
+        }
+        assert!(s.rek_limits_note.contains(standard) && s.rek_limits_note.contains("24"));
+        assert!(!s.rek_limits_note.contains("Stealth"));
+        for term in ["Stealth", "Reed-Solomon", "24"] {
+            assert!(s.rek_full_help.contains(term));
+        }
     };
-    no_new_key(tr, "anahtarı sonradan değiştirilemez");
-    no_new_key(en, "cannot be changed later");
+    no_new_key(
+        tr,
+        "anahtarı sonradan değiştirilemez",
+        "kasanın anahtarı ancak içerik yeniden şifrelenerek değiştirilebilir",
+        "yalnızca standart kasalarda",
+    );
+    no_new_key(
+        en,
+        "cannot be changed later",
+        "the key of the vault can only be changed by encrypting the contents again",
+        "only for standard vaults",
+    );
     for s in [tr, en] {
-        assert!(s.rek_limits_note.contains("Stealth") && s.rek_limits_note.contains("24"));
         assert!(s.ins_preview_limits_note.contains("16 MiB"));
         assert!(s.preview_too_large_tip.contains("16 MiB"));
         assert!(s.wipe_warning_note.contains("SSD"));

@@ -477,7 +477,9 @@ pub enum WorkerUpdate {
     Log(String),
     /// Shown in the status bar of the running job and kept in the log.
     Notice(String),
+    SyncPreview(Option<Box<SyncPrompt>>),
     UpdateDone {
+        sync: bool,
         summary: String,
         status: String,
         last_action: LastCompletedAction,
@@ -795,28 +797,91 @@ impl Drop for RecoveryPrompt {
     }
 }
 
-/// Owned job snapshot shared by recovery confirmation and header-bound KDF retry.
-/// Passwords and removal paths use Zeroizing. SecretKey scrubs its own storage.
+pub(crate) enum UpdateKind {
+    Edit {
+        additions: Vec<PathBuf>,
+        prefix: Zeroizing<String>,
+        removals: Zeroizing<Vec<String>>,
+        replace: bool,
+        wipe: bool,
+    },
+    Sync {
+        folder: PathBuf,
+        vault_folder: Zeroizing<String>,
+        approved: Option<Box<SyncChanges>>,
+    },
+    Rekey {
+        password: Zeroizing<String>,
+        keyfile: Option<PathBuf>,
+        kdf: KdfParams,
+    },
+}
+
+pub(crate) enum UpdateWords {
+    Generate,
+    Fresh(SecretKey),
+    Keep(SecretKey),
+    Unlock(SecretKey),
+}
+
+/// Shared by preview, recovery confirmation and header-bound KDF retry.
 pub struct UpdateRetryRequest {
     pub(crate) vault: PathBuf,
     pub(crate) output: Option<PathBuf>,
     pub(crate) password: Zeroizing<String>,
     pub(crate) keyfile: Option<PathBuf>,
-    pub(crate) recovery: SecretKey,
-    pub(crate) use_recovery: bool,
-    pub(crate) fresh: bool,
-    pub(crate) additions: Vec<PathBuf>,
-    pub(crate) prefix: String,
-    pub(crate) removals: Zeroizing<Vec<String>>,
-    pub(crate) replace: bool,
+    pub(crate) words: UpdateWords,
+    pub(crate) kind: UpdateKind,
     pub(crate) filter: rpm_storage::PathFilterConfig,
-    pub(crate) wipe: bool,
     pub(crate) passes: u8,
+    pub(crate) approvals: KdfApprovals,
+}
+
+impl UpdateRetryRequest {
+    pub(crate) fn output_keyfile(&self) -> Option<&Path> {
+        match &self.kind {
+            UpdateKind::Rekey { keyfile, .. } => keyfile.as_deref(),
+            _ => self.keyfile.as_deref(),
+        }
+    }
+
+    pub(crate) fn previewing(&self) -> bool {
+        matches!(self.kind, UpdateKind::Sync { approved: None, .. })
+    }
+}
+
+/// Treat the paths like those of the loaded manifest, including on cancellation.
+pub(crate) struct SyncChanges(pub(crate) rpm_storage::SyncPlan);
+
+impl Drop for SyncChanges {
+    fn drop(&mut self) {
+        let plan = &mut self.0;
+        plan.vault_folder.zeroize();
+        for entry in plan
+            .removed
+            .iter_mut()
+            .chain(&mut plan.changed)
+            .chain(&mut plan.added)
+        {
+            entry.path.zeroize();
+        }
+    }
+}
+
+pub struct SyncPrompt {
+    pub(crate) request: UpdateRetryRequest,
+    pub(crate) plan: SyncChanges,
+    pub(crate) job_id: u64,
+}
+
+impl std::fmt::Debug for SyncPrompt {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("SyncPrompt([REDACTED])")
+    }
 }
 
 impl Drop for UpdateRetryRequest {
     fn drop(&mut self) {
-        self.prefix.zeroize();
         self.filter.exclude_patterns.zeroize();
     }
 }
@@ -835,6 +900,10 @@ pub struct UpdateRecoveryPrompt {
 /// Changes to the vault that is open for inspection. It is unlocked with the fields of
 /// [`InspectFields`].
 pub struct UpdateFields {
+    pub sync: bool,
+    pub sync_folder: String,
+    pub sync_vault_folder: String,
+    pub sync_prompt: Option<Box<SyncPrompt>>,
     pub output_path: String,
     pub new_password: String,
     pub confirm_new_password: String,
@@ -862,6 +931,10 @@ pub struct UpdateFields {
 impl Default for UpdateFields {
     fn default() -> Self {
         Self {
+            sync: false,
+            sync_folder: String::new(),
+            sync_vault_folder: String::new(),
+            sync_prompt: None,
             output_path: String::new(),
             new_password: new_secret_string(),
             confirm_new_password: new_secret_string(),
@@ -887,6 +960,10 @@ impl Default for UpdateFields {
 }
 
 impl UpdateFields {
+    pub(crate) fn confirming(&self) -> bool {
+        self.recovery_prompt.is_some() || self.sync_prompt.is_some()
+    }
+
     pub(crate) fn scrub_credentials(&mut self) {
         scrub_secret_string(&mut self.new_password);
         scrub_secret_string(&mut self.confirm_new_password);
@@ -898,13 +975,15 @@ impl UpdateFields {
     }
 
     fn sensitive(&self) -> bool {
-        self.recovery_prompt.is_some()
+        self.confirming()
             || self.pw_strength_cache.cached.is_some()
             || !self.add_sources.is_empty()
             || [
                 &self.new_password,
                 &self.confirm_new_password,
                 &self.keep_recovery_phrase,
+                &self.sync_folder,
+                &self.sync_vault_folder,
                 &self.remove_paths_text,
                 &self.last_summary,
                 &self.dest_prefix,
@@ -919,6 +998,8 @@ impl UpdateFields {
 impl Drop for UpdateFields {
     fn drop(&mut self) {
         self.scrub_credentials();
+        self.sync_folder.zeroize();
+        self.sync_vault_folder.zeroize();
         self.remove_paths_text.zeroize();
         self.last_summary.zeroize();
         self.dest_prefix.zeroize();
@@ -1496,6 +1577,8 @@ impl Drop for DiffFields {
 }
 
 pub struct RekeyFields {
+    pub full: bool,
+    pub output_path: String,
     pub vault_path: String,
     pub current_keyfile: Option<PathBuf>,
     pub new_keyfile: Option<PathBuf>,
@@ -1900,6 +1983,8 @@ impl AppState {
             shamir: ShamirToolFields::default(),
             split_join: SplitJoinFields::default(),
             rekey: RekeyFields {
+                full: false,
+                output_path: String::new(),
                 vault_path: String::new(),
                 current_keyfile: None,
                 new_keyfile: None,
@@ -2262,6 +2347,7 @@ impl AppState {
             || self.diff.last_diff.is_some()
             || self.pwgen.last_keyfile_path.is_some()
             || !self.diff.results.is_empty()
+            || !self.rekey.output_path.is_empty()
             || !self.rekey.current_password.is_empty()
             || !self.rekey.new_password.is_empty()
             || !self.rekey.confirm_password.is_empty()
@@ -2305,6 +2391,8 @@ impl AppState {
         self.clear_inspect_secrets();
         self.clear_diff_secrets();
         self.clear_rekey_secrets();
+        self.rekey.full = false;
+        self.rekey.output_path.zeroize();
         scrub_secret_string(&mut self.pwgen.generated);
         self.pwgen.pw_strength_cache.clear();
         self.clear_preview_and_busy();
@@ -2683,8 +2771,10 @@ impl AppState {
         self.inspect.clear_results();
         // An update that waits for its confirmation has its own copy of everything.
         let prompt = self.update.recovery_prompt.take();
+        let sync = self.update.sync_prompt.take();
         self.update = UpdateFields::default();
         self.update.recovery_prompt = prompt;
+        self.update.sync_prompt = sync;
     }
 
     pub fn select_tab(&mut self, tab: Tab) {
@@ -2723,7 +2813,8 @@ impl AppState {
             self.set_status(msg, false);
             closed = true;
         }
-        if self.update.recovery_prompt.take().is_some() {
+        if self.update.recovery_prompt.take().is_some() || self.update.sync_prompt.take().is_some()
+        {
             self.set_status(self.strings().status_cancelled, false);
             closed = true;
         }
@@ -2845,6 +2936,10 @@ impl AppState {
             Tab::Inspect => {
                 if let Some(first) = paths.into_iter().next() {
                     self.select_tab(Tab::Inspect);
+                    if self.update.open && self.update.sync && first.is_dir() {
+                        self.update.sync_folder = first.display().to_string();
+                        return;
+                    }
                     self.set_inspect_vault(&first);
                 }
             }

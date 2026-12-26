@@ -18,6 +18,8 @@ use crate::state::{
 use crate::{tabs, theme, worker};
 
 mod shell;
+#[cfg(test)]
+mod update_tests;
 
 pub struct RpmApp {
     pub state: AppState,
@@ -224,7 +226,23 @@ impl RpmApp {
                     }
                     self.state.push_log(line);
                 }
+                WorkerUpdate::SyncPreview(prompt) => {
+                    let cancelled = self.is_active_job_cancelled();
+                    self.state.finish_active_job();
+                    self.cancel.store(false, Ordering::Relaxed);
+                    let s = self.state.strings();
+                    let status = if cancelled {
+                        s.status_cancelled
+                    } else if prompt.is_none() {
+                        s.sync_up_to_date
+                    } else {
+                        self.state.update.sync_prompt = prompt;
+                        s.sync_title
+                    };
+                    self.state.set_status(status, false);
+                }
                 WorkerUpdate::UpdateDone {
+                    sync,
                     summary,
                     status,
                     last_action,
@@ -258,13 +276,17 @@ impl RpmApp {
                             inspect.vault_path = last_action.reveal_path.display().to_string();
                         }
                     }
+                    if last_action.tab == Tab::Inspect {
+                        zeroize::Zeroize::zeroize(&mut self.state.update.last_summary);
+                        self.state.update.last_summary = summary;
+                        if !sync {
+                            self.state.update.add_sources.clear();
+                            self.state.update.wipe_added_sources = false;
+                            self.state.update.replace_existing = false;
+                            zeroize::Zeroize::zeroize(&mut self.state.update.remove_paths_text);
+                        }
+                    }
                     self.state.last_action = Some(last_action);
-                    zeroize::Zeroize::zeroize(&mut self.state.update.last_summary);
-                    self.state.update.last_summary = summary;
-                    self.state.update.add_sources.clear();
-                    self.state.update.wipe_added_sources = false;
-                    self.state.update.replace_existing = false;
-                    zeroize::Zeroize::zeroize(&mut self.state.update.remove_paths_text);
                     self.state.set_status(status, warning);
                 }
                 WorkerUpdate::EncryptDone {
@@ -508,6 +530,13 @@ impl RpmApp {
                     completed_transfer = true;
                 }
                 WorkerUpdate::ExpensiveKdfRequired(prompt) => {
+                    // A late request for consent must not revive a cancelled preview.
+                    if matches!(prompt.retry, ExpensiveKdfRetry::Update(_))
+                        && self.is_active_job_cancelled()
+                    {
+                        self.finish_cancelled_done(false);
+                        continue;
+                    }
                     let was_queued = self.state.active_queue_job.take().is_some();
                     self.state.active_queue_job_kind = None;
                     self.state.inspect.preview_pending = None;
@@ -581,7 +610,7 @@ impl RpmApp {
         if self.closing
             || self.state.busy
             || self.state.queue_paused
-            || self.state.update.recovery_prompt.is_some()
+            || self.state.update.confirming()
             || self.state.expensive_kdf_prompt.is_some()
         {
             return false;
@@ -695,18 +724,9 @@ impl RpmApp {
         let threads = usize::from(self.state.config.pipeline_threads);
         let lang = self.state.config.language;
         match retry {
-            ExpensiveKdfRetry::Update(request) => {
-                let (scope, cancel) = self.state.begin_transfer_job(s.upd_running, &self.cancel);
-                worker::spawn_update_scoped(
-                    ctx.clone(),
-                    self.tx.clone(),
-                    cancel,
-                    scope,
-                    *request,
-                    threads,
-                    approvals,
-                    lang,
-                );
+            ExpensiveKdfRetry::Update(mut request) => {
+                request.approvals = approvals;
+                tabs::update::launch(ctx, &mut self.state, &self.tx, &self.cancel, *request);
             }
             ExpensiveKdfRetry::Decrypt {
                 only,
@@ -907,6 +927,12 @@ impl RpmApp {
             self.clear_sensitive_session(SessionClearReason::ManualPanic);
             return;
         }
+        if self.state.update.confirming() {
+            if esc_pressed {
+                self.state.dismiss_modals();
+            }
+            return;
+        }
         if let Some(d) = digit_pressed {
             let had_pending = self.state.inspect.preview_pending.is_some();
             if self.state.handle_shortcut_tab(d) && had_pending && !self.state.busy {
@@ -974,7 +1000,7 @@ impl RpmApp {
                 .filter(|p| !p.as_os_str().is_empty())
                 .collect()
         });
-        if !dropped.is_empty() {
+        if !dropped.is_empty() && !self.state.update.confirming() {
             self.state.note_activity(now);
             let target = self.state.drop_target(&dropped);
             self.state.add_dropped_paths(dropped, Some(target));
@@ -988,7 +1014,11 @@ impl RpmApp {
 
         // Confirmation dialog when an untrusted vault header requests > 1 GiB / > 16 iter / > 16 lanes.
         let mut proceed_expensive_kdf = false;
-        tabs::update::recovery_modal(ctx, &mut self.state, &self.tx, &self.cancel);
+        if self.state.update.sync_prompt.is_some() {
+            tabs::update::sync_modal(ctx, &mut self.state, &self.tx, &self.cancel);
+        } else {
+            tabs::update::recovery_modal(ctx, &mut self.state, &self.tx, &self.cancel);
+        }
         let mut cancel_expensive_kdf = false;
         if let Some(prompt) = self.state.expensive_kdf_prompt.as_ref() {
             let s = self.state.strings();
@@ -1258,6 +1288,7 @@ pub(crate) mod preview_tests {
                     epoch: scope.epoch,
                     job_id: scope.job_id,
                     update: Box::new(WorkerUpdate::UpdateDone {
+                        sync: false,
                         summary: "updated".into(),
                         status: app.state.strings().upd_wipe_cancelled.into(),
                         last_action: LastCompletedAction {
@@ -3370,7 +3401,7 @@ pub(crate) mod preview_tests {
         if buttons.len() != card || !buttons.iter().all(same_row) {
             out.push(format!("the vault card is uneven ({what}): {buttons:?}"));
         }
-        if get("page_main").len() != 1 {
+        if get("page_main").len() + get("update_main").len() != 1 {
             out.push(format!("not one main button ({what})"));
         }
         out
@@ -3989,6 +4020,11 @@ pub(crate) mod preview_tests {
             app.state.update.remove_paths_text = long_manifest_path.clone();
             app.state.update.last_summary = long_manifest_path.clone();
             app.state.update.keep_existing_recovery = folder_mode;
+            app.state.update.sync = folder_mode;
+            app.state.update.sync_folder = long_unbreakable_path.display().to_string();
+            app.state.update.sync_vault_folder = long_manifest_path.clone();
+            app.state.rekey.full = folder_mode;
+            app.state.rekey.output_path = long_unbreakable_path.display().to_string();
             app.state.inspect.set_results(
                 long_unbreakable_path.clone(),
                 format!("REPORT\nName : {long_manifest_path}\n\n{long_manifest_path}"),
@@ -4089,9 +4125,26 @@ pub(crate) mod preview_tests {
 
                 if tab == Tab::Inspect {
                     assert_eq!(grouped["inspect_update"].len(), 2);
+                    assert_eq!(grouped.contains_key("sync_folder"), folder_mode);
+                    if folder_mode {
+                        assert_eq!(grouped["sync_folder"].len(), 2);
+                        for (a, b) in grouped["sync_folder"]
+                            .iter()
+                            .zip(&grouped["inspect_update"])
+                        {
+                            assert!((a.rect.left() - b.rect.left()).abs() <= 0.5);
+                            assert!((a.rect.right() - b.rect.right()).abs() <= 0.5);
+                        }
+                    }
                     assert_eq!(grouped["update_main"].len(), 1);
                     let new_password = grouped.get("update_new").map_or(0, Vec::len);
                     assert_eq!(new_password, if use_recovery { 3 } else { 0 });
+                }
+                if tab == Tab::Rekey {
+                    assert_eq!(
+                        grouped.get("rekey_output").map_or(0, Vec::len),
+                        if folder_mode { 2 } else { 0 }
+                    );
                 }
                 let what = format!("{tab:?} {lang:?} @{viewport_w} scale={scale_pct}%");
                 failures.extend(vault_form_failures(tab, &grouped, use_recovery, &what));
@@ -4113,6 +4166,8 @@ pub(crate) mod preview_tests {
                     "decrypt_out",
                     "inspect_extract",
                     "inspect_update",
+                    "sync_folder",
+                    "rekey_output",
                     "diff_path_a",
                     "diff_path_b",
                     "tool_split",

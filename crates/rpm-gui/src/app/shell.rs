@@ -608,7 +608,7 @@ impl RpmApp {
         // The last two are only visible on their own tab, and Ctrl+1..6 can leave it.
         let tab = self.state.active_tab;
         let has_dialog = self.state.expensive_kdf_prompt.is_some()
-            || self.state.update.recovery_prompt.is_some()
+            || self.state.update.confirming()
             || (tab == Tab::Encrypt && self.state.encrypt.recovery_prompt.is_some())
             || (tab == Tab::Settings && self.state.show_shell_install_modal);
         if has_dialog {

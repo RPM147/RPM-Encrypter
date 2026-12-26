@@ -31,7 +31,10 @@ use zeroize::Zeroizing;
 use crate::estimator::{scan_sources_sync_with_filter, SourceSizeSummary};
 use crate::progress::{TransferMeter, TransferSnapshot};
 use crate::queue::{QueuedJob, QueuedJobKind};
-use crate::state::{ExpensiveKdfPrompt, ExpensiveKdfRetry, WorkerUpdate};
+use crate::state::{
+    ExpensiveKdfPrompt, ExpensiveKdfRetry, SyncChanges, SyncPrompt, UpdateKind, UpdateWords,
+    WorkerUpdate,
+};
 
 const PROGRESS_INTERVAL: Duration = Duration::from_millis(80);
 const MAX_REPORT_ENTRIES: usize = 150;
@@ -251,14 +254,21 @@ fn keyfile_error_msg(err: &StorageError, lang: AppLanguage) -> String {
 
 /// Format a re-key failure cleanly without exposing padded/hidden container structure.
 pub fn format_rekey_error(err: &StorageError, lang: AppLanguage) -> String {
+    rekey_failure(err, lang, false)
+}
+
+fn rekey_failure(err: &StorageError, lang: AppLanguage, full: bool) -> String {
     if matches!(
         err,
         StorageError::Crypto(CryptoError::UnsupportedOperation(_))
     ) {
-        return match lang {
-            AppLanguage::Tr => "Bu kasa için yerinde anahtar değiştirme kullanılamıyor; kimlik bilgilerini değiştirmek için kasayı çözüp yeniden şifreleyin.".to_string(),
-            AppLanguage::En => "In-place re-key is not available for this vault; decrypt and re-encrypt to change credentials.".to_string(),
-        };
+        let s = crate::i18n::strings(lang);
+        return if full {
+            s.rek_full_unsupported
+        } else {
+            s.rek_unsupported
+        }
+        .into();
     }
     err.to_string()
 }
@@ -4209,19 +4219,19 @@ mod tests {
                 output: None,
                 password: Zeroizing::new("new".into()),
                 keyfile: None,
-                recovery,
-                use_recovery: true,
-                fresh: false,
-                additions: vec![added],
-                prefix: String::new(),
-                removals: Default::default(),
-                replace: false,
+                words: crate::state::UpdateWords::Unlock(recovery),
+                kind: crate::state::UpdateKind::Edit {
+                    additions: vec![added],
+                    prefix: Default::default(),
+                    removals: Default::default(),
+                    replace: false,
+                    wipe: false,
+                },
                 filter: Default::default(),
-                wipe: false,
                 passes: 1,
+                approvals: Default::default(),
             },
             1,
-            Default::default(),
             AppLanguage::En,
         );
         loop {
@@ -4907,17 +4917,16 @@ mod key_policy_tests {
     }
 }
 
-#[allow(clippy::too_many_arguments)]
 pub(crate) fn spawn_update_scoped(
     ctx: egui::Context,
     tx: mpsc::Sender<WorkerUpdate>,
     cancel: Arc<AtomicBool>,
     scope: WorkerScope,
-    request: crate::state::UpdateRetryRequest,
+    mut request: crate::state::UpdateRetryRequest,
     threads: usize,
-    approvals: crate::state::KdfApprovals,
     lang: AppLanguage,
 ) {
+    let job_id = scope.job_id;
     let scope = Some(scope);
     spawn_guarded_worker(tx.clone(), ctx.clone(), scope, lang, move || {
         let send = |msg| send_scoped(&tx, &ctx, scope, msg);
@@ -4926,41 +4935,129 @@ pub(crate) fn spawn_update_scoped(
             Ok(key) => key,
             Err(e) => return send(WorkerUpdate::Error(keyfile_error_msg(&e, lang))),
         };
-        let auth = if request.use_recovery {
-            Auth::RecoveryKey(&request.recovery)
-        } else {
-            Auth::Password {
+        let auth = match &request.words {
+            UpdateWords::Unlock(key) => Auth::RecoveryKey(key),
+            _ => Auth::Password {
                 password: request.password.as_bytes(),
                 keyfile_hash: keyfile.as_ref(),
-            }
+            },
         };
         let mut opts = rpm_storage::VaultUpdateOptions::new(&request.vault, auth);
-        opts.allow_clear_keyfile = request.use_recovery;
         opts.output_path = request.output.as_deref();
         opts.output_password = Some(request.password.as_bytes());
-        opts.recovery_mode = if request.fresh {
-            rpm_storage::UpdateRecoveryMode::UseExplicitFresh(request.recovery.clone())
-        } else if request.use_recovery {
-            // Recovery unlock keeps the authenticated key by default.
-            rpm_storage::UpdateRecoveryMode::GenerateFresh
-        } else {
-            rpm_storage::UpdateRecoveryMode::ReuseProvided(request.recovery.clone())
+        opts.recovery_mode = match &request.words {
+            UpdateWords::Fresh(key) => {
+                rpm_storage::UpdateRecoveryMode::UseExplicitFresh(key.clone())
+            }
+            UpdateWords::Keep(key) => rpm_storage::UpdateRecoveryMode::ReuseProvided(key.clone()),
+            UpdateWords::Unlock(_) => {
+                opts.allow_clear_keyfile = true;
+                // Recovery unlock keeps the authenticated key by default.
+                rpm_storage::UpdateRecoveryMode::GenerateFresh
+            }
+            UpdateWords::Generate if request.previewing() => {
+                rpm_storage::UpdateRecoveryMode::GenerateFresh
+            }
+            UpdateWords::Generate => return send(WorkerUpdate::Error(s.status_cancelled.into())),
         };
-        opts.add_sources = &request.additions;
-        opts.remove_selectors = &request.removals;
-        opts.dest_prefix = (!request.prefix.is_empty()).then_some(request.prefix.as_str());
-        opts.replace_existing = request.replace;
+        let changed = std::cell::Cell::new(false);
+        let confirm;
+        let new_hash;
+        let full = matches!(request.kind, UpdateKind::Rekey { .. });
+        match &request.kind {
+            UpdateKind::Rekey {
+                password,
+                keyfile: new_keyfile,
+                kdf,
+            } => {
+                opts.reencrypt = true;
+                opts.new_kdf = Some(*kdf);
+                opts.output_password = Some(password.as_bytes());
+                opts.allow_clear_keyfile = new_keyfile.is_none();
+                if let Some(path) = new_keyfile {
+                    if let Err(e) = rpm_storage::workflow::check_rekey_keyfile(&request.vault, path)
+                    {
+                        return send(WorkerUpdate::Error(rekey_failure(&e, lang, true)));
+                    }
+                    if new_keyfile == &request.keyfile {
+                        opts.output_keyfile_hash = keyfile.as_ref();
+                    } else {
+                        new_hash = match load_optional_keyfile(Some(path)) {
+                            Ok(key) => key,
+                            Err(e) => {
+                                return send(WorkerUpdate::Error(keyfile_error_msg(&e, lang)))
+                            }
+                        };
+                        opts.output_keyfile_hash = new_hash.as_ref();
+                    }
+                }
+            }
+            UpdateKind::Sync {
+                folder,
+                vault_folder,
+                approved,
+            } => {
+                if let Some(path) = &request.keyfile {
+                    if let Err(e) = rpm_storage::workflow::check_rekey_keyfile(&request.vault, path)
+                    {
+                        return send(WorkerUpdate::Error(e.to_string()));
+                    }
+                }
+                opts.sync = Some(rpm_storage::SyncSource {
+                    folder,
+                    vault_folder: (!vault_folder.is_empty()).then_some(vault_folder.as_str()),
+                });
+                if let Some(plan) = approved {
+                    confirm = |actual: &rpm_storage::SyncPlan| {
+                        changed.set(actual != &plan.0);
+                        !changed.get()
+                    };
+                    opts.on_sync_plan = Some(&confirm);
+                }
+            }
+            UpdateKind::Edit {
+                additions,
+                removals,
+                prefix,
+                replace,
+                wipe,
+            } => {
+                opts.add_sources = additions;
+                opts.remove_selectors = removals;
+                opts.dest_prefix = (!prefix.is_empty()).then_some(prefix.as_str());
+                opts.replace_existing = *replace;
+                opts.wipe_added_sources = *wipe;
+            }
+        }
         opts.filter = request.filter.clone();
-        opts.wipe_added_sources = request.wipe;
         opts.wipe_passes = request.passes;
-        opts.allow_expensive_kdf = rpm_core::header::KdfPolicy::Interactive(&approvals[0]);
+        opts.allow_expensive_kdf = rpm_core::header::KdfPolicy::Interactive(&request.approvals[0]);
         opts.threads = threads;
         opts.progress = make_progress_cb(tx.clone(), ctx.clone(), scope, None);
         opts.cancel = cancel.clone();
         let on_low_space = low_space_notice(lang, &tx, &ctx, scope);
         opts.on_low_space = Some(&on_low_space);
-        let result = match rpm_storage::update_vault_v5(opts) {
+        let outcome = if request.previewing() {
+            match rpm_storage::preview_sync(&opts) {
+                Ok(plan) => {
+                    let prompt = (!plan.is_empty()).then(|| {
+                        Box::new(SyncPrompt {
+                            request,
+                            plan: SyncChanges(plan),
+                            job_id,
+                        })
+                    });
+                    return send(WorkerUpdate::SyncPreview(prompt));
+                }
+                Err(e) => Err(e),
+            }
+        } else {
+            rpm_storage::update_vault_v5(opts)
+        };
+        let result = match outcome {
+            Ok(result) if !result.written => return send(WorkerUpdate::SyncPreview(None)),
             Ok(result) => result,
+            Err(_) if changed.get() => return send(WorkerUpdate::Error(s.sync_changed.into())),
             Err(e) if is_storage_cancelled(&e) || cancel.load(Ordering::Relaxed) => {
                 return send(WorkerUpdate::Error(cancelled_status_msg(lang)))
             }
@@ -4971,7 +5068,7 @@ pub(crate) fn spawn_update_scoped(
                 is_padded,
             })) => {
                 return send(WorkerUpdate::ExpensiveKdfRequired(ExpensiveKdfPrompt {
-                    approvals,
+                    approvals: std::mem::take(&mut request.approvals),
                     memory_kib,
                     iterations,
                     parallelism,
@@ -4979,6 +5076,7 @@ pub(crate) fn spawn_update_scoped(
                     retry: ExpensiveKdfRetry::Update(Box::new(request)),
                 }))
             }
+            Err(err) if full => return send(WorkerUpdate::Error(rekey_failure(&err, lang, true))),
             Err(err) => return send(WorkerUpdate::Error(err.to_string())),
         };
         log_unmatched_excludes(&request.filter, lang, &tx, &ctx, scope);
@@ -4987,7 +5085,7 @@ pub(crate) fn spawn_update_scoped(
         if request.output.is_none() && !result.split_parts.is_empty() {
             log_split_backups(&result.output_path, lang, &tx, &ctx, scope);
         }
-        let mut status = s.upd_done.to_owned();
+        let mut status = if full { s.rek_full_done } else { s.upd_done }.to_owned();
         let mut warning = false;
         if let Some(plan) = &result.wipe_plan {
             warning = finish_secure_wipe(
@@ -5030,11 +5128,20 @@ pub(crate) fn spawn_update_scoped(
                 result.total_files
             ),
         };
-        let summary = format!("{status}\n{counts}\n{}", result.output_path.display());
+        let mut summary = format!("{status}\n{counts}\n{}", result.output_path.display());
+        if !full && rpm_storage::too_large_for_old_versions(result.content_bytes) {
+            summary = format!("{summary}\n{}", s.large_vault_note);
+            send(WorkerUpdate::Log(s.large_vault_note.into()));
+        }
         send(WorkerUpdate::UpdateDone {
+            sync: result.sync.is_some(),
             summary,
             last_action: crate::state::LastCompletedAction {
-                tab: crate::state::Tab::Inspect,
+                tab: if full {
+                    crate::state::Tab::Rekey
+                } else {
+                    crate::state::Tab::Inspect
+                },
                 summary: status.clone(),
                 reveal_path: result.output_path.clone(),
                 verify_vault: Some(result.output_path),

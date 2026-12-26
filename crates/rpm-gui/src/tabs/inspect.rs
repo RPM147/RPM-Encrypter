@@ -612,7 +612,7 @@ fn files_card(ui: &mut egui::Ui, state: &mut AppState, s: &'static Strings) -> O
     ui.add_space(6.0);
     let ready = !busy && !inspect.selected_paths.is_empty();
     let folder = &mut inspect.extract_output_dir;
-    extract_row(ui, folder, ready, s).or(action)
+    extract_row(ui, folder, ready, !state.update.open, s).or(action)
 }
 
 /// Where the selected files go, and the buttons for them. In a wide window they share one row, so
@@ -621,16 +621,24 @@ fn extract_row(
     ui: &mut egui::Ui,
     folder: &mut String,
     ready: bool,
+    primary: bool,
     s: &'static Strings,
 ) -> Option<FileAction> {
     const WIDE: f32 = 640.0;
     const BUTTON: f32 = 40.0;
     const NAME: f32 = 22.0;
     let buttons = |ui: &mut egui::Ui| {
-        let main = theme::primary_button(s.btn_extract_selected, ui.visuals());
-        let main = ui.add_enabled(ready, main);
-        #[cfg(test)]
-        theme::record_form_metric("page_main", true, main.rect);
+        let main = if primary {
+            let main = ui.add_enabled(
+                ready,
+                theme::primary_button(s.btn_extract_selected, ui.visuals()),
+            );
+            #[cfg(test)]
+            theme::record_form_metric("page_main", true, main.rect);
+            main
+        } else {
+            ui.add_enabled(ready, theme::secondary_button(s.btn_extract_selected))
+        };
         let delete = ui.add_enabled(ready, theme::secondary_button(s.upd_send));
         if main.clicked() {
             Some(FileAction::Extract)
@@ -714,7 +722,7 @@ pub fn ui(
         let again = listed && state.inspect.secret_missing();
         let text = if again { s.ins_reenter_creds_hint } else { "" };
         theme::action_row(ui, egui::RichText::new(text).weak(), |ui| {
-            if listed {
+            if listed || state.update.open {
                 let button = theme::secondary_button(s.btn_inspect_meta);
                 return ui.add_enabled(!state.busy, button).clicked();
             }

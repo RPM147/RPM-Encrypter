@@ -236,7 +236,7 @@ pub(super) fn recovery_dialog(
     ctx: &egui::Context,
     s: &Strings,
     prompt: &mut RecoveryPrompt,
-    vault: Option<(&str, String)>,
+    vault: Option<(&str, String, bool)>,
     enable_hidden_now: bool,
     busy_now: bool,
     continue_label: &str,
@@ -252,9 +252,14 @@ pub(super) fn recovery_dialog(
         s.modal_rec_title,
         &mut view,
         |ui, (actions, prompt)| {
-            if let Some((name, path)) = vault {
+            if let Some((name, path, bound)) = vault {
                 ui.add(egui::Label::new(name).truncate())
                     .on_hover_text(path);
+                if bound {
+                    ui.weak(s.shamir_keyfile);
+                } else {
+                    ui.weak(format!("{}: {}", s.opt_keyfile, s.keyfile_none));
+                }
             }
             recovery_words(ui, s, prompt, enable_hidden_now, actions);
         },
@@ -746,6 +751,12 @@ fn notes(
     }
     if truncated {
         out.push((warn, s.preflight_truncated.to_owned()));
+    }
+    if scans
+        .iter()
+        .any(|x| rpm_storage::too_large_for_old_versions(x.raw_bytes))
+    {
+        out.push((warn, s.large_vault_note.to_owned()));
     }
     match est.split {
         SplitEstimateStatus::Off | SplitEstimateStatus::Parts { .. } => {}
@@ -1479,20 +1490,24 @@ mod tests {
             skipped_symlinks: 2,
             unreadable_entries: 3,
             truncated: true,
+            raw_bytes: 64 << 30,
             ..Default::default()
         };
         // Without a hidden vault its old scan does not count.
         app.state.encrypt.preflight_hidden = app.state.encrypt.preflight_outer.clone();
-        let notes = notes(&app.state, s, &egui::Visuals::dark());
-        let text: Vec<_> = notes.into_iter().map(|(_, text)| text).collect();
-        assert_eq!(
-            text,
-            [
-                format!("{} 2", s.preflight_symlinks),
-                format!("{} 3", s.preflight_unreadable),
-                s.preflight_truncated.to_owned(),
-            ]
-        );
+        let text = |app: &crate::app::RpmApp| -> Vec<_> {
+            let notes = notes(&app.state, s, &egui::Visuals::dark());
+            notes.into_iter().map(|(_, text)| text).collect()
+        };
+        let mut expected = vec![
+            format!("{} 2", s.preflight_symlinks),
+            format!("{} 3", s.preflight_unreadable),
+            s.preflight_truncated.to_owned(),
+        ];
+        assert_eq!(text(&app), expected);
+        app.state.encrypt.preflight_outer.raw_bytes += 1;
+        expected.push(s.large_vault_note.to_owned());
+        assert_eq!(text(&app), expected);
     }
 
     #[test]

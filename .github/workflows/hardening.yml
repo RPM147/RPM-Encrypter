@@ -1,4 +1,4 @@
-# Slow checks: other file systems, many kills, long fuzzing and the Linux window.
+# Slow checks: other file systems, many kills, long fuzzing, the Linux window and new advisories.
 # Weekly, by hand, and before every release.
 name: Hardening
 
@@ -31,6 +31,23 @@ env:
   RPM_FUZZ_SEED: ${{ github.run_id }}
 
 jobs:
+  # New advisories appear without a push, so the weekly run looks for them too.
+  dependency-audit:
+    if: ${{ !inputs.only || inputs.only == 'dependency-audit' }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Check RustSec advisories and dependency licenses
+        uses: EmbarkStudios/cargo-deny-action@17aeb3c839e42274e2b8adf721c8c65edfdc74dd # v2.1.3
+        with:
+          arguments: --locked
+          command: check
+          command-arguments: advisories licenses sources
+          rust-version: stable
+
   windows-disks:
     if: ${{ !inputs.only || inputs.only == 'windows-disks' }}
     runs-on: windows-latest

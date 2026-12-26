@@ -348,6 +348,10 @@ jobs:
       - name: Kill every command at 100 moments
         if: ${{ !cancelled() }}
         run: cargo test --locked -p rpm-cli --test kill_matrix -- --nocapture
+      # The runner has no room for such a file on Windows.
+      - name: More than 64 GiB of contents
+        if: ${{ !cancelled() && runner.os == 'Linux' }}
+        run: cargo test --locked -p rpm-cli --test large_vault -- --ignored --nocapture
 
   fuzz:
     if: ${{ !inputs.only || inputs.only == 'fuzz' }}

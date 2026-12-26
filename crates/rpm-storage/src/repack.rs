@@ -130,6 +130,8 @@ pub struct VaultUpdateResult {
     /// Newly introduced files, excluding replacements.
     pub added_files: usize,
     pub total_files: usize,
+    /// Bytes of all files in the vault before compression and encryption.
+    pub content_bytes: u64,
     pub recovery_phrase: Option<Zeroizing<String>>,
     pub recovery_rotated: bool,
     pub has_recovery: bool,
@@ -1158,6 +1160,7 @@ pub fn update_vault_v5_with_stealth_kdf(opts: VaultUpdateOptions<'_>) -> Result<
                 replaced_files: 0,
                 added_files: 0,
                 total_files: plan.expected.len(),
+                content_bytes: plan.target.original_size,
                 recovery_phrase: None,
                 recovery_rotated: false,
                 has_recovery: info.has_recovery,
@@ -1323,6 +1326,7 @@ pub fn update_vault_v5_with_stealth_kdf(opts: VaultUpdateOptions<'_>) -> Result<
         replaced_files: plan.replaced,
         added_files: plan.additions.len() - plan.replaced,
         total_files: plan.target.files.len(),
+        content_bytes: total,
         recovery_phrase,
         recovery_rotated,
         has_recovery: enc.recovery_key.is_some(),

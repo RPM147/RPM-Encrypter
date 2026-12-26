@@ -90,6 +90,15 @@ fn warn_low_space(stderr: &mut impl Write, low: Option<rpm_storage::LowSpace>) {
     }
 }
 
+fn warn_large_contents(stderr: &mut impl Write, content_bytes: u64) {
+    if rpm_storage::too_large_for_old_versions(content_bytes) {
+        let _ = writeln!(
+            stderr,
+            "Note: this vault holds more than 64 GiB, so versions before 4.12.0 cannot open it."
+        );
+    }
+}
+
 fn hint_force(stderr: &mut impl Write, err: &StorageError) {
     if matches!(err, StorageError::Io(e) if e.kind() == std::io::ErrorKind::AlreadyExists) {
         let _ = writeln!(stderr, "Use --force to overwrite the output file.");
@@ -1376,6 +1385,7 @@ where
                     Vec<PathBuf>,
                     PackedWipePlan,
                     Option<EncryptVerificationMaterial>,
+                    u64,
                 ),
                 StorageError,
             > = if let Some((hidden_password, hidden_keyfile_hash)) = hidden_creds {
@@ -1404,7 +1414,10 @@ where
                     Arc::clone(&cancel),
                     on_skip,
                 )
-                .map(|(_, _, _, parts, plan, verify)| (parts, plan, wipe.then_some(verify)))
+                .map(|(_, outer, inner, parts, plan, verify)| {
+                    let largest = outer.original_size.max(inner.original_size);
+                    (parts, plan, wipe.then_some(verify), largest)
+                })
             } else {
                 let opts = EncryptOptions {
                     stealth,
@@ -1426,7 +1439,9 @@ where
                     Arc::clone(&cancel),
                     on_skip,
                 )
-                .map(|(_, _, parts, plan, verify)| (parts, plan, wipe.then_some(verify)))
+                .map(|(_, meta, parts, plan, verify)| {
+                    (parts, plan, wipe.then_some(verify), meta.original_size)
+                })
             };
             reporter.finish(stderr);
 
@@ -1467,13 +1482,14 @@ where
                 );
             }
             warn_unmatched(stderr, &filter);
-            let (created_outputs, wipe_plan, verify_material) = match enc_res {
+            let (created_outputs, wipe_plan, verify_material, content_bytes) = match enc_res {
                 Ok(outputs) => outputs,
                 Err(err) => {
                     let _ = writeln!(stderr, "Error encrypting: {err}");
                     return exit_code_for_storage_error(&err);
                 }
             };
+            warn_large_contents(stderr, content_bytes);
 
             if let Some(hook) = pre_recovery_hook.take() {
                 hook();

@@ -509,6 +509,15 @@ impl UpdateArgs {
         if result.written && self.rebuild.output.is_none() && !result.split_parts.is_empty() {
             warn_split_backups(&result.output_path, stderr);
         }
+        if result.written {
+            super::warn_large_contents(stderr, result.content_bytes);
+        }
+        if full {
+            let _ = writeln!(
+                stderr,
+                "Note: copies of the vault made earlier still open with the old password or words. Delete them."
+            );
+        }
         if result.skipped_entries > 0 {
             let _ = writeln!(
                 stderr,

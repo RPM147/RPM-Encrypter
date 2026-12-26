@@ -60,7 +60,7 @@ pub use launch::{parse_gui_launch_args, GuiLaunchIntent, LaunchTab};
 pub use packager::{
     align_vault_and_folder_manifests, collect_directory_contents_manifest,
     collect_directory_contents_manifest_with_filter, collect_manifest_with_filter,
-    pack_sources_with_filter, UnpackLimits,
+    pack_sources_with_filter, too_large_for_old_versions, UnpackLimits, MAX_CONTENT_BYTES,
 };
 pub use recovery_sheet::{
     render_recovery_share_card_html, render_recovery_sheet_html, suggested_recovery_share_filename,

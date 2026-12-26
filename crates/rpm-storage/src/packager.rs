@@ -1388,11 +1388,33 @@ pub struct UnpackLimits {
 impl Default for UnpackLimits {
     fn default() -> Self {
         Self {
-            max_total_bytes: 64 * 1024 * 1024 * 1024, // 64 GiB
+            max_total_bytes: MAX_CONTENT_BYTES,
             max_file_count: 500_000,
             max_path_depth: 128,
         }
     }
+}
+
+impl UnpackLimits {
+    /// The limits for a vault whose authenticated metadata declares `original_size` bytes.
+    /// Above the limit of older versions, a vault gets only as much room as it declares.
+    /// Everything that they could open keeps opening.
+    pub fn for_contents(original_size: u64) -> Self {
+        Self {
+            max_total_bytes: original_size.clamp(OLD_MAX_CONTENT_BYTES, MAX_CONTENT_BYTES),
+            ..Self::default()
+        }
+    }
+}
+
+/// Most bytes that one vault can hold.
+pub const MAX_CONTENT_BYTES: u64 = 16 * 1024 * 1024 * 1024 * 1024; // 16 TiB
+/// The same limit in versions before 4.12.0. They refuse to open anything larger.
+const OLD_MAX_CONTENT_BYTES: u64 = 64 * 1024 * 1024 * 1024; // 64 GiB
+
+/// Whether versions before 4.12.0 refuse a vault with this many bytes of contents.
+pub fn too_large_for_old_versions(content_bytes: u64) -> bool {
+    content_bytes > OLD_MAX_CONTENT_BYTES
 }
 
 /// Normalize an archive member selector path to canonical forward-slash form (`a/b/c`).
@@ -2214,6 +2236,31 @@ fn tar_extension_budget_precedes_payload_allocation() {
         assert!(matches!(err, StorageError::LimitExceeded(_)), "{err}");
         assert!(input.get_ref().1.limit() > 900_000);
     }
+}
+
+#[test]
+fn a_vault_gets_no_more_room_than_it_declares() {
+    const GIB: u64 = 1024 * 1024 * 1024;
+    for (declared, allowed) in [
+        (0, 64 * GIB),
+        (64 * GIB, 64 * GIB),
+        (64 * GIB + 1, 64 * GIB + 1),
+        (MAX_CONTENT_BYTES, MAX_CONTENT_BYTES),
+        (u64::MAX, 16 * 1024 * GIB),
+    ] {
+        let limits = UnpackLimits::for_contents(declared);
+        assert_eq!(limits.max_total_bytes, allowed);
+        assert_eq!(
+            limits.max_file_count,
+            UnpackLimits::default().max_file_count
+        );
+        assert_eq!(
+            limits.max_path_depth,
+            UnpackLimits::default().max_path_depth
+        );
+    }
+    assert!(!too_large_for_old_versions(64 * GIB));
+    assert!(too_large_for_old_versions(64 * GIB + 1));
 }
 
 #[test]

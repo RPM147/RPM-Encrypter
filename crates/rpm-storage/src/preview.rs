@@ -73,11 +73,11 @@ pub fn validate_entry_path(raw: &str) -> Result<PathBuf, StorageError> {
 fn read_member(
     reader: impl Read,
     target: &Path,
+    limits: UnpackLimits,
     max: usize,
     cancel: &AtomicBool,
     mut on_bytes: impl FnMut(u64),
 ) -> Result<VerifiedEntryStream, StorageError> {
-    let limits = UnpackLimits::default();
     let mut found = None;
     visit_tar_entries(reader, limits, Some(cancel), |rel, entry| {
         let raw = rel
@@ -245,6 +245,7 @@ pub fn extract_entry_chunks_to_memory_v5_with_options<'a>(
     }
     let compressed = unlocked.is_compressed();
     let total = unlocked.metadata().original_size;
+    let limits = UnpackLimits::for_contents(total);
     let (mut writer, mut reader) = bounded_pipe(8);
     let stop = Arc::clone(&cancel);
     let progress_worker = Arc::clone(&progress);
@@ -253,10 +254,10 @@ pub fn extract_entry_chunks_to_memory_v5_with_options<'a>(
         let bytes = crate::packager::with_tar_reader(
             &mut reader,
             compressed,
-            UnpackLimits::default(),
+            limits,
             Some(&stop),
             |tar| {
-                read_member(tar, &target, max_bytes, &stop, |delta| {
+                read_member(tar, &target, limits, max_bytes, &stop, |delta| {
                     done = done.saturating_add(delta);
                     if total > 0 {
                         progress_worker(done.min(total.saturating_sub(1)), total);
@@ -316,6 +317,7 @@ fn preview_truncated_large_member_is_rejected() {
     let result = read_member(
         header.as_bytes().as_slice(),
         Path::new("large"),
+        UnpackLimits::default(),
         MAX_CAT_BYTES,
         &AtomicBool::new(false),
         |n| delivered += n,

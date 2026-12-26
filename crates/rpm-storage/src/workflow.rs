@@ -1770,6 +1770,7 @@ pub fn decrypt_vault_v5_with_selector<'a>(
     let metadata = unlocked.metadata().clone();
 
     let total_expected = metadata.original_size;
+    let limits = UnpackLimits::for_contents(total_expected);
     let compressed = unlocked.is_compressed();
     if let Some(note) = on_low_space {
         let needed = match &selected_owned {
@@ -1839,7 +1840,7 @@ pub fn decrypt_vault_v5_with_selector<'a>(
                 &staging_owned,
                 compressed,
                 &paths,
-                UnpackLimits::default(),
+                limits,
                 Some(&cancel_unpack),
                 &mut on_bytes,
             )?
@@ -1848,7 +1849,7 @@ pub fn decrypt_vault_v5_with_selector<'a>(
                 &mut pipe_rx,
                 &staging_owned,
                 compressed,
-                UnpackLimits::default(),
+                limits,
                 Some(&cancel_unpack),
                 &mut on_bytes,
             )?

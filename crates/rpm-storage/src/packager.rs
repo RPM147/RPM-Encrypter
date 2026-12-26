@@ -265,6 +265,7 @@ fn collect_recursive(
     entries: &mut Vec<FileManifestEntry>,
     total_bytes: &mut u64,
     cancel: Option<&AtomicBool>,
+    check_names: bool,
     on_skip: &mut Option<&mut dyn FnMut(&str)>,
 ) -> Result<(), StorageError> {
     check_cancelled(cancel)?;
@@ -300,7 +301,7 @@ fn collect_recursive(
         return Ok(());
     }
     // Archives use '/' only, so this name could not be found again. Comparisons may continue.
-    if cfg!(not(windows)) && on_skip.is_none() && arc_path.contains('\\') {
+    if cfg!(not(windows)) && check_names && arc_path.contains('\\') {
         return Err(StorageError::InvalidPath(format!(
             "file names containing a backslash are not supported, rename or exclude: {}",
             fs_path.display()
@@ -308,7 +309,10 @@ fn collect_recursive(
     }
     // Such names exist only through special paths or other systems. Refuse them before writing,
     // so that every vault can be extracted where it was made.
-    if on_skip.is_none() && !can_create_name(arc_path.rsplit('/').next().unwrap_or(arc_path)) {
+    if check_names
+        && !arc_path.is_empty()
+        && !can_create_name(arc_path.rsplit('/').next().unwrap_or(arc_path))
+    {
         return Err(StorageError::InvalidPath(format!(
             "this name could not be extracted again, rename or exclude / bu ad geri çıkarılamaz, yeniden adlandırın veya dışlayın: {}",
             fs_path.display()
@@ -387,6 +391,7 @@ fn collect_recursive(
             entries,
             total_bytes,
             cancel,
+            check_names,
             on_skip,
         )?;
     }
@@ -421,6 +426,7 @@ pub fn collect_directory_contents_manifest_with_filter(
         &mut files,
         &mut original_size,
         cancel,
+        false,
         &mut Some(on_skip),
     )?;
     config.unmatched.record(&filter.freeze());
@@ -437,6 +443,31 @@ pub fn collect_directory_contents_manifest_with_filter(
         compressed: false,
         files,
     })
+}
+
+pub(crate) fn collect_sync_files(
+    dir: &Path,
+    archive_root: &str,
+    config: &PathFilterConfig,
+    cancel: &AtomicBool,
+) -> Result<(Vec<FileManifestEntry>, FrozenPathFilter, usize), StorageError> {
+    let mut files = Vec::new();
+    let mut filter = PathFilterBuilder::new(config)?;
+    let mut skipped = 0;
+    collect_recursive(
+        dir,
+        &mut filter,
+        dir,
+        archive_root,
+        UnpackLimits::default(),
+        &mut 0,
+        &mut files,
+        &mut 0,
+        Some(cancel),
+        true,
+        &mut Some(&mut |_| skipped += 1),
+    )?;
+    Ok((files, filter.freeze(), skipped))
 }
 
 /// Choose the alignment matching more exact paths. A positive tie keeps the archive root.
@@ -538,6 +569,7 @@ pub fn collect_manifest_with_filter(
             &mut entries,
             &mut total_bytes,
             cancel,
+            true,
             &mut None,
         )?;
     }
@@ -607,7 +639,7 @@ pub(crate) fn check_shared_files(
 }
 
 /// Unreadable entries are left for the packer, which reports them with full context.
-fn visit_linked_files(
+pub(crate) fn visit_linked_files(
     (sources, filter): (&[PathBuf], &FrozenPathFilter),
     cancel: Option<&AtomicBool>,
     visit: &mut dyn FnMut(crate::wiper::FileIdentity, PathBuf) -> Result<(), StorageError>,
@@ -801,6 +833,7 @@ struct PackState<'a, 'm> {
     total_bytes: u64,
     cancel: Option<&'a AtomicBool>,
     excluded: Option<&'a OutputExclusion>,
+    unchanged: Option<&'a HashSet<String>>,
     expected_files: Option<&'a mut HashMap<&'m str, u64>>,
     wipe_plan: Option<&'a mut PackedWipePlan>,
     on_skip: &'a mut dyn FnMut(&str),
@@ -837,6 +870,12 @@ fn append_recursive<W: Write>(
         return Ok(());
     }
     if meta.is_file() {
+        if state
+            .unchanged
+            .is_some_and(|paths| paths.contains(arc_path))
+        {
+            return Ok(());
+        }
         // Skip only exact output/staging files registered by the active writer for this run.
         if state
             .excluded
@@ -980,8 +1019,10 @@ fn append_recursive<W: Write>(
         {
             return Ok(());
         }
-        validate_archive_path(Path::new(arc_path), state.limits.max_path_depth)?;
-        if (state.emit_directory)(arc_path)? {
+        if !arc_path.is_empty() {
+            validate_archive_path(Path::new(arc_path), state.limits.max_path_depth)?;
+        }
+        if !arc_path.is_empty() && (state.emit_directory)(arc_path)? {
             state.entries_seen = state.entries_seen.saturating_add(1);
             if state.entries_seen > state.limits.max_file_count {
                 return Err(StorageError::LimitExceeded(format!(
@@ -1014,7 +1055,11 @@ fn append_recursive<W: Write>(
                     name
                 )));
             }
-            let next_arc = format!("{arc_path}/{name}");
+            let next_arc = if arc_path.is_empty() {
+                name.into_owned()
+            } else {
+                format!("{arc_path}/{name}")
+            };
             append_recursive(root, builder, &child, &next_arc, dir_key.as_ref(), state)?;
         }
         return Ok(());
@@ -1130,6 +1175,7 @@ pub(crate) fn pack_sources_filtered<W: Write>(
             sources,
             builder,
             "",
+            None,
             limits,
             cancel,
             excluded,
@@ -1176,6 +1222,7 @@ pub(crate) fn append_sources_filtered<W: Write>(
     sources: &[PathBuf],
     builder: &mut Builder<W>,
     prefix: &str,
+    sync: Option<&crate::sync::Scan>,
     limits: UnpackLimits,
     cancel: Option<&AtomicBool>,
     excluded: Option<&OutputExclusion>,
@@ -1185,7 +1232,10 @@ pub(crate) fn append_sources_filtered<W: Write>(
     mut on_skip: impl FnMut(&str),
     mut on_source_bytes: impl FnMut(u64),
 ) -> Result<PackedWipePlan, StorageError> {
-    let roots = assign_unique_roots(sources);
+    let roots = match sync {
+        Some(scan) => vec![(scan.folder.clone(), scan.archive_root().to_owned())],
+        None => assign_unique_roots(sources),
+    };
     let mut plan = PackedWipePlan::default();
     let mut expected_map: Option<HashMap<&str, u64>> = expected_manifest.map(|entries| {
         entries
@@ -1202,6 +1252,7 @@ pub(crate) fn append_sources_filtered<W: Write>(
         total_bytes: 0,
         cancel,
         excluded,
+        unchanged: sync.map(|s| &s.unchanged),
         expected_files: expected_map.as_mut(),
         wipe_plan: capture_wipe_plan.then_some(&mut plan),
         on_skip: &mut on_skip,

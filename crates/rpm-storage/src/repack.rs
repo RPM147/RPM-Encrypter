@@ -28,6 +28,8 @@ use crate::packager::{
 };
 use crate::pipe::bounded_pipe;
 use crate::split::{path_conflicts_with_split_set, paths_refer_to_same_target, write_split_vault};
+use crate::sync::Scan;
+pub use crate::sync::{SyncPlan, SyncSource};
 use crate::{
     collect_manifest_with_filter, discover_split_parts, open_vault_reader, path_is_within_dir,
     validate_split_bounds, ArchiveSelector, FrozenPathFilter, PackedWipePlan, PathFilterConfig,
@@ -54,8 +56,15 @@ pub struct VaultUpdateOptions<'a> {
     pub output_password: Option<&'a [u8]>,
     /// Defaults to the unlock keyfile for password auth.
     pub output_keyfile_hash: Option<&'a SecretKey>,
-    /// Explicitly allow recovery unlock to remove an existing keyfile binding.
+    /// Without an output keyfile, explicitly remove the old binding.
     pub allow_clear_keyfile: bool,
+    /// Allow rebuilding without adding or removing files.
+    pub reencrypt: bool,
+    /// Ignore proposals that reduce memory or iterations, and all proposals for Stealth.
+    pub new_kdf: Option<KdfParams>,
+    pub sync: Option<SyncSource<'a>>,
+    /// Called on the invoking thread before any writing. Return false to cancel.
+    pub on_sync_plan: Option<&'a dyn Fn(&SyncPlan) -> bool>,
     pub recovery_mode: UpdateRecoveryMode,
     pub add_sources: &'a [PathBuf],
     pub dest_prefix: Option<&'a str>,
@@ -85,6 +94,10 @@ impl<'a> VaultUpdateOptions<'a> {
             output_password: None,
             output_keyfile_hash: None,
             allow_clear_keyfile: false,
+            reencrypt: false,
+            new_kdf: None,
+            sync: None,
+            on_sync_plan: None,
             recovery_mode: UpdateRecoveryMode::GenerateFresh,
             add_sources: &[],
             dest_prefix: None,
@@ -104,6 +117,9 @@ impl<'a> VaultUpdateOptions<'a> {
 }
 
 pub struct VaultUpdateResult {
+    /// False for an empty sync plan, even with an explicit destination.
+    pub written: bool,
+    pub sync: Option<SyncPlan>,
     /// The first part for split outputs, including when the input was a later part.
     pub output_path: PathBuf,
     pub split_parts: Vec<PathBuf>,
@@ -148,7 +164,7 @@ impl VaultUpdateResult {
     }
 }
 
-fn normalize(raw: &str) -> Result<String> {
+pub(crate) fn normalize(raw: &str) -> Result<String> {
     let path = sanitize_archive_path(
         Path::new(&raw.replace('\\', "/")),
         UnpackLimits::default().max_path_depth,
@@ -157,7 +173,7 @@ fn normalize(raw: &str) -> Result<String> {
 }
 
 /// Two names with the same key would be one file on this system.
-fn name_key(path: &str) -> Cow<'_, str> {
+pub(crate) fn name_key(path: &str) -> Cow<'_, str> {
     if cfg!(windows) {
         path.to_lowercase().into()
     } else {
@@ -189,18 +205,63 @@ pub fn validate_update_paths(
     removals: &[String],
     dest: Option<&str>,
 ) -> Result<Option<SplitVolumeSet>> {
-    if !vault.is_file() {
-        return Err(StorageError::InvalidPath(format!(
-            "vault file not found: {}",
-            vault.display()
-        )));
-    }
+    let set = validate_rebuild_paths(vault, output, split, force)?;
     if additions.is_empty() && removals.is_empty() {
         return Err(StorageError::InvalidInput(
             "specify --add or --remove".into(),
         ));
     }
     prefix(dest)?;
+    // The ordinary packer assigns unique root suffixes. Update must reject
+    // ambiguous names before that renaming could hide a collision.
+    let mut roots = HashSet::new();
+    for src in additions {
+        {
+            let name = crate::wiper::normalized_input(src)
+                .file_name()
+                .ok_or_else(|| {
+                    StorageError::InvalidPath(
+                        "added sources must have a file or directory name".into(),
+                    )
+                })?;
+            if !roots.insert(name.to_string_lossy().to_lowercase()) {
+                return Err(StorageError::InvalidPath(
+                    "duplicate added archive root".into(),
+                ));
+            }
+        }
+        if !crate::wiper::long_fs_path(src).exists()
+            || paths_refer_to_same_target(src, vault)
+            || set
+                .as_ref()
+                .is_some_and(|s| path_conflicts_with_split_set(src, s))
+            || output.is_some_and(|out| paths_refer_to_same_target(out, src))
+        {
+            return Err(StorageError::InvalidPath(format!(
+                "missing source or vault self-inclusion: {}",
+                src.display()
+            )));
+        }
+        if let Some(out) = output.filter(|_| split.is_some()) {
+            crate::check_encrypt_output_conflicts(out, true, Some(src), None, &[])?;
+        }
+    }
+    Ok(set)
+}
+
+/// Validate the input and destination for a rebuild without explicit additions.
+pub fn validate_rebuild_paths(
+    vault: &Path,
+    output: Option<&Path>,
+    split: Option<u64>,
+    force: bool,
+) -> Result<Option<SplitVolumeSet>> {
+    if !vault.is_file() {
+        return Err(StorageError::InvalidPath(format!(
+            "vault file not found: {}",
+            vault.display()
+        )));
+    }
     let set = discover_split_parts(vault)?;
     if let Some(size) = split {
         if output.is_none() {
@@ -251,41 +312,39 @@ pub fn validate_update_paths(
             .into());
         }
     }
-    // The ordinary packer assigns unique root suffixes. Update must reject
-    // ambiguous names before that renaming could hide a collision.
-    let mut roots = HashSet::new();
-    for src in additions {
-        {
-            let name = crate::wiper::normalized_input(src)
-                .file_name()
-                .ok_or_else(|| {
-                    StorageError::InvalidPath(
-                        "added sources must have a file or directory name".into(),
-                    )
-                })?;
-            if !roots.insert(name.to_string_lossy().to_lowercase()) {
-                return Err(StorageError::InvalidPath(
-                    "duplicate added archive root".into(),
-                ));
-            }
-        }
-        if !crate::wiper::long_fs_path(src).exists()
-            || paths_refer_to_same_target(src, vault)
-            || set
-                .as_ref()
-                .is_some_and(|s| path_conflicts_with_split_set(src, s))
-            || output.is_some_and(|out| paths_refer_to_same_target(out, src))
-        {
-            return Err(StorageError::InvalidPath(format!(
-                "missing source or vault self-inclusion: {}",
-                src.display()
-            )));
-        }
-        if let Some(out) = output.filter(|_| split.is_some()) {
-            crate::check_encrypt_output_conflicts(out, true, Some(src), None, &[])?;
-        }
-    }
     Ok(set)
+}
+
+fn validate_options(opts: &VaultUpdateOptions<'_>, vault: &Path) -> Result<Option<SplitVolumeSet>> {
+    if opts.sync.is_some()
+        && (!opts.add_sources.is_empty()
+            || !opts.remove_selectors.is_empty()
+            || opts.dest_prefix.is_some()
+            || opts.replace_existing
+            || opts.wipe_added_sources)
+    {
+        return Err(StorageError::InvalidInput("sync cannot be combined with add, remove, destination prefix, replace or wipe / eşitleme ile ekleme, silme, hedef ön eki, değiştirme veya güvenli silme birlikte kullanılamaz".into()));
+    }
+    if opts.sync.is_some()
+        || (opts.reencrypt && opts.add_sources.is_empty() && opts.remove_selectors.is_empty())
+    {
+        validate_rebuild_paths(
+            vault,
+            opts.output_path,
+            opts.split_part_size,
+            opts.force_overwrite_output,
+        )
+    } else {
+        validate_update_paths(
+            vault,
+            opts.output_path,
+            opts.split_part_size,
+            opts.force_overwrite_output,
+            opts.add_sources,
+            opts.remove_selectors,
+            opts.dest_prefix,
+        )
+    }
 }
 
 fn protect_paths(
@@ -294,34 +353,69 @@ fn protect_paths(
     filter: Option<&FrozenPathFilter>,
     exclusion: &mut OutputExclusion,
 ) -> Result<()> {
+    let sources = || {
+        opts.add_sources
+            .iter()
+            .map(PathBuf::as_path)
+            .chain(opts.sync.map(|s| crate::wiper::normalized_input(s.folder)))
+    };
+    let mut linked = false;
     let inputs = set.map_or_else(
         || vec![opts.vault_path.to_owned()],
         SplitVolumeSet::part_paths,
     );
     for path in inputs.iter().map(PathBuf::as_path).chain(opts.output_path) {
         exclusion.register_path(path);
-        if !opts.add_sources.is_empty() && crate::wiper::long_fs_path(path).is_file() {
-            exclusion.protected_files.insert(
-                crate::wiper::file_handle_info(&File::open(crate::wiper::long_fs_path(path))?)?
-                    .identity,
-            );
+        if sources().next().is_some() && crate::wiper::long_fs_path(path).is_file() {
+            let info =
+                crate::wiper::file_handle_info(&File::open(crate::wiper::long_fs_path(path))?)?;
+            linked |= info.nlink > 1;
+            exclusion.protected_files.insert(info.identity);
         }
-        for src in opts.add_sources {
+        for src in sources() {
             if !path_is_within_dir(path, src) {
                 continue;
             }
             let excluded = filter.is_some_and(|f| {
-                path.ancestors()
+                // Keep the spelling used by the scan for .rpmignore lookups.
+                let rebased = if opts.sync.is_some() && !path.starts_with(src) {
+                    std::path::absolute(src)
+                        .ok()
+                        .zip(std::path::absolute(path).ok())
+                        .and_then(|(root, file)| {
+                            file.strip_prefix(root).ok().map(|rel| src.join(rel))
+                        })
+                } else {
+                    None
+                };
+                let local = rebased.as_deref().unwrap_or(path);
+                local
+                    .ancestors()
                     .take_while(|p| *p != src)
-                    .any(|p| f.excludes(src, p, p != path))
+                    .any(|p| f.excludes(src, p, p != local))
             });
             if !excluded {
                 return Err(StorageError::InvalidPath(format!(
-                    "added source contains a vault path: {}",
+                    "added source contains a vault path / kaynak bir kasa yolu içeriyor: {}",
                     src.display()
                 )));
             }
         }
+    }
+    if let (true, Some(source), Some(filter)) = (linked, opts.sync, filter) {
+        crate::packager::visit_linked_files(
+            (&[source.folder.to_owned()], filter),
+            Some(&opts.cancel),
+            &mut |id, path| {
+                if exclusion.protected_files.contains(&id) {
+                    return Err(StorageError::InvalidPath(format!(
+                        "vault hard link / kasaya sabit bağlantı: {}",
+                        path.display()
+                    )));
+                }
+                Ok(())
+            },
+        )?;
     }
     for src in opts.add_sources {
         if crate::wiper::long_fs_path(src).is_file()
@@ -339,6 +433,7 @@ fn protect_paths(
 }
 
 struct Plan {
+    sync: Option<Scan>,
     target: VaultMetadata,
     expected: BTreeMap<String, u64>,
     skip: HashSet<String>,
@@ -353,7 +448,14 @@ struct Plan {
 }
 
 impl Plan {
-    fn obsolete_directory(&self, path: &str) -> bool {
+    fn obsolete_directory(&self, path: &str) -> Result<bool> {
+        if let (Some(scan), Some(filter)) = (&self.sync, &self.filter) {
+            return scan.drop_directory(path, filter);
+        }
+        Ok(self.removed_directory(path))
+    }
+
+    fn removed_directory(&self, path: &str) -> bool {
         if self
             .selectors
             .as_ref()
@@ -440,9 +542,24 @@ fn plan_update(
             )));
         }
     }
-    let removed = skip.len();
     let prefix = prefix(opts.dest_prefix)?;
-    let (mut additions, filter) = if opts.add_sources.is_empty() {
+    let mut sync = None;
+    let (mut additions, filter) = if let Some(source) = opts.sync {
+        let (scan, filter) = Scan::new(source, opts, &kept)?;
+        for entry in &scan.plan.removed {
+            kept.remove(&entry.path);
+            skip.insert(entry.path.clone());
+        }
+        let additions = scan
+            .plan
+            .added
+            .iter()
+            .chain(&scan.plan.changed)
+            .cloned()
+            .collect();
+        sync = Some(scan);
+        (additions, Some(filter))
+    } else if opts.add_sources.is_empty() {
         (vec![], None)
     } else {
         let (manifest, filter) = collect_manifest_with_filter(
@@ -453,11 +570,12 @@ fn plan_update(
         )?;
         (manifest.files, Some(filter))
     };
+    let removed = skip.len();
     protect_paths(opts, set, filter.as_ref(), exclusion)?;
     for entry in &mut additions {
         entry.path = normalize(&format!("{prefix}{}", entry.path))?;
         if kept.remove(&entry.path).is_some() {
-            if !opts.replace_existing {
+            if sync.is_none() && !opts.replace_existing {
                 return Err(StorageError::InvalidPath(format!(
                     "archive entry already exists (use --replace to overwrite): {}",
                     entry.path
@@ -524,7 +642,15 @@ fn plan_update(
         target.filename = "Archive".into();
         target.source_type = "batch".into();
     }
+    if let Some(size) = opts.split_part_size {
+        validate_split_bounds(
+            size,
+            (!info.compressed).then_some(target.original_size),
+            info.has_reed_solomon,
+        )?;
+    }
     Ok(Plan {
+        sync,
         target,
         expected,
         skip,
@@ -645,7 +771,7 @@ impl Rebuild<'_> {
                         let kind = entry.header().entry_type();
                         let dir = kind == EntryType::Directory;
                         if dir {
-                            if plan.obsolete_directory(&path) || !directory(&path, false)? {
+                            if plan.obsolete_directory(&path)? || !directory(&path, false)? {
                                 return Ok(());
                             }
                         } else {
@@ -695,6 +821,7 @@ impl Rebuild<'_> {
                 self.sources,
                 builder,
                 &plan.prefix,
+                plan.sync.as_ref(),
                 limits,
                 cancel,
                 Some(self.exclusion),
@@ -894,6 +1021,56 @@ fn pipeline(
     })
 }
 
+fn check_supported(info: &VaultInfo) -> Result<()> {
+    if info.container_size.is_some() || info.is_hidden_compartment {
+        return Err(CryptoError::UnsupportedOperation(
+            "updating padded or hidden vaults is not supported / sabit boyutlu veya gizli kasalar güncellenemez".into(),
+        )
+        .into());
+    }
+    Ok(())
+}
+
+/// Unlock and compare metadata without acquiring the replacement lock.
+pub fn preview_sync(opts: &VaultUpdateOptions<'_>) -> Result<SyncPlan> {
+    preview(opts, &STEALTH_KDF_PARAMS)
+}
+
+#[doc(hidden)]
+pub fn preview_sync_with_stealth_kdf(opts: &VaultUpdateOptions<'_>) -> Result<SyncPlan> {
+    preview(opts, opts.stealth_kdf)
+}
+
+fn preview(opts: &VaultUpdateOptions<'_>, kdf: &KdfParams) -> Result<SyncPlan> {
+    let missing = || {
+        StorageError::InvalidInput(
+            "sync requires a folder / eşitleme için bir klasör gerekli".into(),
+        )
+    };
+    opts.sync.ok_or_else(missing)?;
+    crate::packager::check_cancelled(Some(&opts.cancel))?;
+    let real;
+    let vault = if opts.output_path.is_none() {
+        real = crate::replacement_path(opts.vault_path)?;
+        &real
+    } else {
+        opts.vault_path
+    };
+    let set = validate_options(opts, vault)?;
+    let unlocked = rpm_core::unlock_seekable_with_options(
+        &mut open_vault_reader(vault)?,
+        opts.auth,
+        kdf,
+        opts.threads,
+        opts.allow_expensive_kdf,
+        Some(&opts.cancel),
+    )?;
+    let info = unlocked.vault_info();
+    check_supported(&info)?;
+    let plan = plan_update(opts, &info, set.as_ref(), &mut OutputExclusion::new())?;
+    plan.sync.map(|s| s.plan).ok_or_else(missing)
+}
+
 pub fn update_vault_v5(mut opts: VaultUpdateOptions<'_>) -> Result<VaultUpdateResult> {
     opts.stealth_kdf = &STEALTH_KDF_PARAMS;
     update_vault_v5_with_stealth_kdf(opts)
@@ -915,15 +1092,7 @@ pub fn update_vault_v5_with_stealth_kdf(opts: VaultUpdateOptions<'_>) -> Result<
     } else {
         opts
     };
-    let set = validate_update_paths(
-        opts.vault_path,
-        opts.output_path,
-        opts.split_part_size,
-        opts.force_overwrite_output,
-        opts.add_sources,
-        opts.remove_selectors,
-        opts.dest_prefix,
-    )?;
+    let set = validate_options(&opts, opts.vault_path)?;
     let lock = if opts.output_path.is_none() {
         Some(crate::vault_lock::VaultLock::acquire(
             opts.vault_path,
@@ -951,27 +1120,72 @@ pub fn update_vault_v5_with_stealth_kdf(opts: VaultUpdateOptions<'_>) -> Result<
     };
     let unlocked = unlock(&mut reader, opts.auth)?;
     let info = unlocked.vault_info();
-    if info.container_size.is_some() || info.is_hidden_compartment {
-        return Err(CryptoError::UnsupportedOperation(
-            "updating padded or hidden vaults is not supported".into(),
-        )
-        .into());
-    }
+    check_supported(&info)?;
     if info.is_stealth && opts.output_path.is_none() {
         return Err(StorageError::InvalidInput(
-            "stealth vaults cannot be updated in place; specify an output path".into(),
+            "stealth vaults cannot be updated in place; specify an output path (--output) / Stealth kasaları için bir çıktı yolu belirtin".into(),
         ));
+    }
+    let mut exclusion = OutputExclusion::new();
+    let plan = plan_update(&opts, &info, set.as_ref(), &mut exclusion)?;
+    let exclusion = Arc::new(exclusion);
+    if opts.cancel.load(Relaxed) {
+        return Err(StorageError::Cancelled);
+    }
+    if let Some(scan) = &plan.sync {
+        if opts
+            .on_sync_plan
+            .is_some_and(|confirm| !confirm(&scan.plan))
+            || opts.cancel.load(Relaxed)
+        {
+            return Err(StorageError::Cancelled);
+        }
+        if scan.plan.is_empty() {
+            return Ok(VaultUpdateResult {
+                written: false,
+                output_path: set
+                    .as_ref()
+                    .map(SplitVolumeSet::first_part)
+                    .unwrap_or(opts.vault_path)
+                    .to_owned(),
+                split_parts: set
+                    .as_ref()
+                    .map(SplitVolumeSet::part_paths)
+                    .unwrap_or_default(),
+                skipped_entries: scan.plan.skipped,
+                kept_files: plan.expected.len(),
+                removed_files: 0,
+                replaced_files: 0,
+                added_files: 0,
+                total_files: plan.expected.len(),
+                recovery_phrase: None,
+                recovery_rotated: false,
+                has_recovery: info.has_recovery,
+                repaired_rs_bytes_on_read: 0,
+                vault_id: info.vault_id,
+                wipe_plan: None,
+                wipe_passes: opts.wipe_passes,
+                verification: None,
+                sync: plan.sync.map(|s| s.plan),
+            });
+        }
+    }
+    if let (Some(scan), Some(filter)) = (&plan.sync, &plan.filter) {
+        scan.check_removals(filter, &opts.cancel)?;
     }
     let threads = stage_threads(opts.threads, info.chunk_size)?;
     let kdf = if info.is_stealth {
         *opts.stealth_kdf
     } else {
-        KdfParams {
+        let current = KdfParams {
             memory_kib: info.argon_memory_kib,
             iterations: info.argon_iterations,
             parallelism: info.argon_parallelism,
-        }
-        .for_rekey()
+        };
+        opts.new_kdf
+            .filter(|k| k.memory_kib >= current.memory_kib && k.iterations >= current.iterations)
+            .unwrap_or(current)
+            .for_rekey()
     };
     let (password, keyfile_hash) = match opts.auth {
         Auth::Password {
@@ -979,7 +1193,8 @@ pub fn update_vault_v5_with_stealth_kdf(opts: VaultUpdateOptions<'_>) -> Result<
             keyfile_hash,
         } => (
             opts.output_password.unwrap_or(password),
-            opts.output_keyfile_hash.or(keyfile_hash),
+            opts.output_keyfile_hash
+                .or(keyfile_hash.filter(|_| !opts.allow_clear_keyfile)),
         ),
         Auth::RecoveryKey(_) => {
             if info.has_keyfile && opts.output_keyfile_hash.is_none() && !opts.allow_clear_keyfile {
@@ -1044,19 +1259,6 @@ pub fn update_vault_v5_with_stealth_kdf(opts: VaultUpdateOptions<'_>) -> Result<
         compressed: info.compressed,
         container_size_bytes: None,
     };
-    let mut exclusion = OutputExclusion::new();
-    let plan = plan_update(&opts, &info, set.as_ref(), &mut exclusion)?;
-    let exclusion = Arc::new(exclusion);
-    if let Some(size) = opts.split_part_size {
-        validate_split_bounds(
-            size,
-            (!info.compressed).then_some(plan.target.original_size),
-            info.has_reed_solomon,
-        )?;
-    }
-    if opts.cancel.load(Relaxed) {
-        return Err(StorageError::Cancelled);
-    }
     if let Some(note) = opts.on_low_space {
         let needed = crate::space::vault_size(
             plan.target.original_size,
@@ -1111,6 +1313,8 @@ pub fn update_vault_v5_with_stealth_kdf(opts: VaultUpdateOptions<'_>) -> Result<
     let total = plan.target.original_size;
     (opts.progress)(total, total);
     Ok(VaultUpdateResult {
+        written: true,
+        sync: plan.sync.map(|s| s.plan),
         output_path,
         split_parts,
         skipped_entries: done.skipped,

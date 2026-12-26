@@ -305,9 +305,18 @@ fn padded_and_hidden_rejected_without_modification() {
             update_vault_v5(o),
             Err(StorageError::Crypto(CryptoError::UnsupportedOperation(_)))
         ));
+        let mut full = VaultUpdateOptions::new(&v, pw(password));
+        full.reencrypt = true;
+        full.output_password = Some(b"new");
+        let error = update_vault_v5(full).unwrap_err();
+        assert!(matches!(
+            error,
+            StorageError::Crypto(CryptoError::UnsupportedOperation(_))
+        ));
         assert_eq!(fs::read(&v).unwrap(), bytes);
+        error.to_string()
     };
-    check(b"pw");
+    let refusal = check(b"pw");
     fs::remove_file(&v).unwrap();
     encrypt_hidden_sources_v5(
         &[plain],
@@ -325,8 +334,8 @@ fn padded_and_hidden_rejected_without_modification() {
         |_| {},
     )
     .unwrap();
-    check(b"pw");
-    check(b"secret");
+    assert_eq!(check(b"pw"), refusal);
+    assert_eq!(check(b"secret"), refusal);
 }
 
 #[test]
@@ -790,4 +799,575 @@ fn skipped_links_are_reported_and_not_added_to_wipe_plan() {
     let plan = result.wipe_plan.unwrap();
     assert_eq!(plan.files.len(), 1);
     assert_eq!(plan.files[0].path, regular);
+}
+
+#[test]
+fn full_rotation_changes_payload_and_dek_and_preserves_or_raises_kdf() {
+    let dir = tempfile::tempdir().unwrap();
+    let v = dir.path().join("data.vault");
+    let mut enc = options();
+    enc.compressed = true;
+    enc.kdf = KdfParams {
+        memory_kib: 24 * 1024,
+        iterations: 3,
+        parallelism: 1,
+    };
+    let old = rpm_core::generate_recovery_entropy();
+    enc.recovery_key = Some(old.clone());
+    create(&v, &[write(dir.path().join("data"), b"content")], &enc);
+    let unlock = |pw_bytes: &[u8]| {
+        let mut input = open_vault_reader(&v).unwrap();
+        let rpm_core::UnlockedVault::Outer { dek, hdr_len, .. } =
+            rpm_core::unlock_seekable(&mut input, pw(pw_bytes)).unwrap()
+        else {
+            panic!()
+        };
+        (dek, fs::read(&v).unwrap()[hdr_len as usize..].to_vec())
+    };
+    let (before, bytes) = unlock(b"pw");
+    let mut opts = VaultUpdateOptions::new(&v, pw(b"pw"));
+    opts.reencrypt = true;
+    opts.output_password = Some(b"new");
+    opts.new_kdf = Some(KdfParams {
+        memory_kib: 32 * 1024,
+        iterations: 2,
+        parallelism: 2,
+    });
+    let result = update_vault_v5(opts).unwrap();
+    assert!(result.written && result.recovery_rotated && result.has_recovery);
+    let key = rpm_core::mnemonic_to_entropy(&result.recovery_phrase.unwrap()).unwrap();
+    let (after, payload) = unlock(b"new");
+    assert!(before.as_bytes() != after.as_bytes());
+    assert_ne!(bytes, payload);
+    assert!(info(&v, pw(b"pw")).is_err());
+    assert!(info(&v, Auth::RecoveryKey(&old)).is_err());
+    assert_eq!(read(&v, Auth::RecoveryKey(&key), "data"), b"content");
+    let vault = info(&v, pw(b"new")).unwrap();
+    assert!(vault.compressed);
+    assert_eq!(
+        (vault.argon_memory_kib, vault.argon_iterations),
+        (24 * 1024, 3)
+    );
+    for (memory_kib, expected) in [(20 * 1024, (24 * 1024, 3)), (28 * 1024, (28 * 1024, 4))] {
+        let mut opts = VaultUpdateOptions::new(&v, pw(b"new"));
+        opts.reencrypt = true;
+        opts.new_kdf = Some(KdfParams {
+            memory_kib,
+            iterations: 4,
+            parallelism: 1,
+        });
+        update_vault_v5(opts).unwrap();
+        let vault = info(&v, pw(b"new")).unwrap();
+        assert_eq!((vault.argon_memory_kib, vault.argon_iterations), expected);
+    }
+}
+
+#[test]
+fn full_rotation_split_and_rs_in_place_and_to_output() {
+    for rs in [true, false] {
+        let d = tempfile::tempdir().unwrap();
+        let vault = d.path().join("input.vault");
+        let mut enc = options();
+        enc.reed_solomon = rs;
+        enc.compressed = false;
+        let bytes = vec![42; 150_000];
+        create(&vault, &[write(d.path().join("data"), &bytes)], &enc);
+        let original = fs::read(&vault).unwrap();
+        let output = d.path().join("split.vault");
+        let mut opts = VaultUpdateOptions::new(&vault, pw(b"pw"));
+        opts.output_password = Some(b"new");
+        opts.reencrypt = true;
+        opts.output_path = Some(&output);
+        opts.split_part_size = Some(65536);
+        let split = update_vault_v5(opts).unwrap();
+        assert!(!split.has_recovery && split.recovery_phrase.is_none());
+        assert_eq!(original, fs::read(&vault).unwrap());
+        assert!(split.split_parts.len() > 1);
+        assert_eq!(read(&split.output_path, pw(b"new"), "data"), bytes);
+        let mut opts = VaultUpdateOptions::new(&split.split_parts[1], pw(b"new"));
+        opts.output_password = Some(b"again");
+        opts.reencrypt = true;
+        let updated = update_vault_v5(opts).unwrap();
+        assert_eq!(updated.output_path, split.output_path);
+        assert!(info(&updated.output_path, pw(b"new")).is_err());
+        assert_eq!(
+            info(&updated.output_path, pw(b"again"))
+                .unwrap()
+                .has_reed_solomon,
+            rs
+        );
+        assert_eq!(read(&updated.output_path, pw(b"again"), "data"), bytes);
+    }
+}
+
+fn sync<'a>(
+    v: &'a Path,
+    folder: &'a Path,
+    vault_folder: Option<&'a str>,
+) -> VaultUpdateOptions<'a> {
+    let mut opts = VaultUpdateOptions::new(v, pw(b"pw"));
+    opts.sync = Some(SyncSource {
+        folder,
+        vault_folder,
+    });
+    opts
+}
+
+#[test]
+fn sync_preview_confirmation_and_exact_tree() {
+    let d = tempfile::tempdir().unwrap();
+    let root = d.path();
+    let v = root.join("v");
+    let folder = root.join("Photos");
+    let outside = write(root.join("Other/note"), b"outside");
+    for name in [
+        "same",
+        "sub/a",
+        "gone",
+        "skip/kept",
+        "missing/f.log",
+        "becomes_dir",
+        "becomes_file/old",
+    ] {
+        write(folder.join(name), b"old");
+    }
+    fs::create_dir(folder.join("gone_dir")).unwrap();
+    create(
+        &v,
+        &[folder.clone(), outside.parent().unwrap().to_owned()],
+        &options(),
+    );
+    let original = fs::read(&v).unwrap();
+    for name in [
+        "gone",
+        "becomes_dir",
+        "missing/f.log",
+        "becomes_file/old",
+        "skip/kept",
+    ] {
+        fs::remove_file(folder.join(name)).unwrap();
+    }
+    for name in ["missing", "skip", "gone_dir", "becomes_file"] {
+        fs::remove_dir(folder.join(name)).unwrap();
+    }
+    fs::create_dir(folder.join("new_empty")).unwrap();
+    for name in ["becomes_file", "becomes_dir/new", "sub/a", "sub/new"] {
+        write(folder.join(name), b"updated");
+    }
+    let options = || {
+        let mut o = sync(&v, &folder, None);
+        o.filter.exclude_patterns = vec!["skip/".into(), "*.log".into(), "typo".into()];
+        o
+    };
+    let o = options();
+    let plan = preview_sync(&o).unwrap();
+    // The other two patterns match only files that are gone from the folder.
+    assert_eq!(o.filter.unmatched.take(), ["typo"]);
+    let paths = |entries: &[rpm_core::FileManifestEntry]| {
+        entries.iter().map(|e| e.path.clone()).collect::<Vec<_>>()
+    };
+    assert_eq!(
+        paths(&plan.added),
+        [
+            "Photos/becomes_dir/new",
+            "Photos/becomes_file",
+            "Photos/sub/new"
+        ]
+    );
+    assert_eq!(paths(&plan.changed), ["Photos/sub/a"]);
+    assert_eq!(plan.changed[0].size, 7);
+    assert_eq!(
+        paths(&plan.removed),
+        [
+            "Photos/becomes_dir",
+            "Photos/becomes_file/old",
+            "Photos/gone"
+        ]
+    );
+    assert_eq!((plan.unchanged, plan.kept, plan.skipped), (1, 2, 0));
+    let calls = std::cell::Cell::new(0);
+    let thread = std::thread::current().id();
+    let confirm = |p: &SyncPlan| {
+        assert_eq!(thread, std::thread::current().id());
+        assert_eq!(p, &plan);
+        calls.set(calls.get() + 1);
+        false
+    };
+    let mut o = options();
+    o.on_sync_plan = Some(&confirm);
+    o.on_low_space = Some(&|_| panic!());
+    assert!(matches!(update_vault_v5(o), Err(StorageError::Cancelled)));
+    assert_eq!(calls.get(), 1);
+    assert_eq!(original, fs::read(&v).unwrap());
+    let mut o = options();
+    let ignore_unchanged = |_: &SyncPlan| {
+        fs::remove_file(folder.join("same")).unwrap();
+        true
+    };
+    o.on_sync_plan = Some(&ignore_unchanged);
+    let unmatched = o.filter.unmatched.clone();
+    let result = update_vault_v5(o).unwrap();
+    assert_eq!(unmatched.take(), ["typo"]);
+    assert!(result.written);
+    assert_eq!(result.sync, Some(plan));
+    let expected = [
+        "Other/note",
+        "Photos/becomes_dir/new",
+        "Photos/becomes_file",
+        "Photos/missing/f.log",
+        "Photos/same",
+        "Photos/skip/kept",
+        "Photos/sub/a",
+        "Photos/sub/new",
+    ];
+    assert_eq!(
+        paths(&info(&v, pw(b"pw")).unwrap().metadata.files),
+        expected
+    );
+    let mut reader = open_vault_reader(&v).unwrap();
+    let unlocked = rpm_core::unlock_seekable(&mut reader, pw(b"pw")).unwrap();
+    let mut tar_bytes = zeroize::Zeroizing::new(Vec::new());
+    rpm_core::decrypt_unlocked_stream(&mut reader, &mut *tar_bytes, &unlocked, |_| {}, None)
+        .unwrap();
+    let mut archive = tar::Archive::new(flate2::read::GzDecoder::new(&tar_bytes[..]));
+    let entries: Vec<_> = archive
+        .entries()
+        .unwrap()
+        .map(|e| e.unwrap().path().unwrap().into_owned())
+        .collect();
+    assert!(entries.contains(&PathBuf::from("Photos/new_empty")));
+    assert!(!entries.contains(&PathBuf::from("Photos/gone_dir")));
+    for path in expected {
+        let bytes = match path {
+            "Other/note" => "outside",
+            "Photos/same" | "Photos/skip/kept" | "Photos/missing/f.log" => "old",
+            _ => "updated",
+        };
+        assert_eq!(read(&v, pw(b"pw"), path), bytes.as_bytes());
+    }
+}
+
+#[test]
+fn sync_rejects_missing_empty_unknown_and_conflicting_inputs() {
+    let d = tempfile::tempdir().unwrap();
+    let v = d.path().join("v");
+    let file = write(d.path().join("A/item"), "abc");
+    write(d.path().join("B/file"), "x");
+    create(
+        &v,
+        &[file.parent().unwrap().to_owned(), d.path().join("B")],
+        &options(),
+    );
+    let bytes = fs::read(&v).unwrap();
+    let local = d.path().join("local");
+    for folder in [&local, &file] {
+        assert!(preview_sync(&sync(&v, folder, Some("A"))).is_err());
+    }
+    fs::create_dir(&local).unwrap();
+    let error = preview_sync(&sync(&v, &local, None))
+        .unwrap_err()
+        .to_string();
+    assert!(
+        error.contains("found: A, B") && error.contains("--vault-folder"),
+        "{error}"
+    );
+    for exclude in [false, true] {
+        let mut o = sync(&v, &local, Some("A"));
+        if exclude {
+            write(local.join("x"), "x");
+            o.filter.exclude_patterns = vec!["*".into()];
+        }
+        let err = update_vault_v5(o).unwrap_err();
+        assert!(
+            matches!(err, StorageError::InvalidInput(_))
+                && err.to_string().contains("klasörde dosya yok")
+        );
+    }
+    let removes = ["A".to_owned()];
+    for i in 0..5 {
+        let mut o = sync(&v, &local, Some("A"));
+        match i {
+            0 => o.add_sources = std::slice::from_ref(&file),
+            1 => o.remove_selectors = &removes,
+            2 => o.dest_prefix = Some("prefix"),
+            3 => o.replace_existing = true,
+            _ => o.wipe_added_sources = true,
+        }
+        assert!(matches!(
+            update_vault_v5(o),
+            Err(StorageError::InvalidInput(_))
+        ));
+    }
+    assert_eq!(fs::read(&v).unwrap(), bytes);
+    let result = update_vault_v5(sync(&v, &local, Some("./A/"))).unwrap();
+    assert_eq!(result.sync.unwrap().vault_folder, "A");
+    assert_eq!(read(&v, pw(b"pw"), "A/x"), b"x");
+    assert_eq!(read(&v, pw(b"pw"), "B/file"), b"x");
+}
+
+#[test]
+fn sync_noop_and_source_drift_leave_original_and_destination_untouched() {
+    let d = tempfile::tempdir().unwrap();
+    let v = d.path().join("v");
+    let folder = d.path().join("local");
+    let mut enc = options();
+    enc.recovery_key = Some(rpm_core::generate_recovery_entropy());
+    create(&v, &[write(folder.join("a"), "a")], &enc);
+    let bytes = fs::read(&v).unwrap();
+    let id = info(&v, pw(b"pw")).unwrap().vault_id;
+    fs::create_dir(folder.join("empty")).unwrap();
+    let out = d.path().join("destination/v");
+    let mut o = sync(&v, &folder, Some("."));
+    o.output_path = Some(&out);
+    let r = update_vault_v5(o).unwrap();
+    assert!(
+        !r.written
+            && r.sync.unwrap().is_empty()
+            && r.has_recovery
+            && !r.recovery_rotated
+            && r.recovery_phrase.is_none()
+    );
+    assert_eq!((r.vault_id, r.output_path), (id, v.clone()));
+    for i in 0..3 {
+        let new = write(folder.join("new"), "new");
+        let drift = |_: &SyncPlan| {
+            match i {
+                0 => fs::remove_file(&new).unwrap(),
+                1 => fs::write(&new, "longer").unwrap(),
+                _ => fs::write(folder.join("unexpected"), "unplanned").unwrap(),
+            }
+            true
+        };
+        let mut o = sync(&v, &folder, Some("."));
+        o.on_sync_plan = Some(&drift);
+        assert!(update_vault_v5(o).is_err());
+        assert_eq!(fs::read(&v).unwrap(), bytes);
+        assert!(!out.parent().unwrap().exists());
+    }
+}
+
+#[test]
+fn sync_protects_vault_output_and_hard_links() {
+    let d = tempfile::tempdir().unwrap();
+    let folder = d.path().join("local");
+    let v = folder.join("self.vault");
+    let file = write(folder.join("item"), "data");
+    create(&v, &[file], &options());
+    let original = fs::read(&v).unwrap();
+    let options = || sync(&v, &folder, Some("."));
+    assert!(preview_sync(&options()).is_err());
+    let mut o = options();
+    o.filter.exclude_patterns = vec!["self.vault".into()];
+    assert!(preview_sync(&o).unwrap().is_empty());
+    let out = folder.join("out");
+    o.output_path = Some(&out);
+    assert!(preview_sync(&o).is_err());
+    o.output_path = None;
+    fs::hard_link(&v, folder.join("alias")).unwrap();
+    assert!(preview_sync(&o).is_err());
+    assert!(update_vault_v5(o).is_err());
+    assert_eq!(fs::read(&v).unwrap(), original);
+}
+
+#[cfg(windows)]
+#[test]
+fn sync_case_only_file_and_directory_renames() {
+    let d = tempfile::tempdir().unwrap();
+    let v = d.path().join("v");
+    let folder = d.path().join("Photos");
+    write(folder.join("Dir/a"), "data");
+    write(folder.join("Foo.txt"), "foo");
+    create(&v, std::slice::from_ref(&folder), &options());
+    for (from, to) in [("Dir", "dir"), ("Foo.txt", "foo.txt")] {
+        fs::rename(folder.join(from), folder.join(to)).unwrap();
+    }
+    let result = update_vault_v5(sync(&v, &d.path().join("photos"), None)).unwrap();
+    let plan = result.sync.unwrap();
+    assert_eq!(plan.vault_folder, "Photos");
+    assert_eq!((plan.added.len(), plan.removed.len()), (2, 2));
+    let names = info(&v, pw(b"pw"))
+        .unwrap()
+        .metadata
+        .files
+        .into_iter()
+        .map(|e| e.path)
+        .collect::<Vec<_>>();
+    assert_eq!(names, ["Photos/dir/a", "Photos/foo.txt"]);
+    assert_eq!(read(&v, pw(b"pw"), "Photos/dir/a"), b"data");
+}
+
+#[cfg(unix)]
+#[test]
+fn sync_never_follows_links_or_removes_their_old_files() {
+    use std::os::unix::fs::symlink;
+    let d = tempfile::tempdir().unwrap();
+    let v = d.path().join("v");
+    let folder = d.path().join("local");
+    write(folder.join("dir/a"), "data");
+    write(folder.join("file"), "old");
+    create(&v, std::slice::from_ref(&folder), &options());
+    fs::remove_dir_all(folder.join("dir")).unwrap();
+    fs::remove_file(folder.join("file")).unwrap();
+    symlink("missing", folder.join("file")).unwrap();
+    symlink(d.path(), folder.join("dir")).unwrap();
+    symlink(&folder, d.path().join("link")).unwrap();
+    write(folder.join("new"), "add");
+    assert!(preview_sync(&sync(&v, &d.path().join("link"), Some("local"))).is_err());
+    let p = update_vault_v5(sync(&v, &folder, None))
+        .unwrap()
+        .sync
+        .unwrap();
+    assert_eq!((p.kept, p.skipped, p.removed.len()), (2, 2, 0));
+    assert_eq!(read(&v, pw(b"pw"), "local/dir/a"), b"data");
+    assert_eq!(read(&v, pw(b"pw"), "local/file"), b"old");
+}
+
+#[test]
+fn sync_keeps_files_whose_folder_became_a_link_even_after_approval() {
+    let d = tempfile::tempdir().unwrap();
+    let v = d.path().join("v");
+    let folder = d.path().join("local");
+    let elsewhere = d.path().join("elsewhere");
+    fs::create_dir(&elsewhere).unwrap();
+    write(folder.join("moved/a"), "data");
+    write(folder.join("gone"), "old");
+    create(&v, std::slice::from_ref(&folder), &options());
+    let before = fs::read(&v).unwrap();
+    fs::remove_dir_all(folder.join("moved")).unwrap();
+    fs::remove_file(folder.join("gone")).unwrap();
+    write(folder.join("new"), "add");
+    // The user moves the folder to another disk and leaves a link to it.
+    let link = || {
+        #[cfg(unix)]
+        std::os::unix::fs::symlink(&elsewhere, folder.join("moved")).unwrap();
+        #[cfg(windows)]
+        assert!(std::process::Command::new("cmd")
+            .args(["/c", "mklink", "/J"])
+            .args([&folder.join("moved"), &elsewhere])
+            .output()
+            .unwrap()
+            .status
+            .success());
+    };
+    let late = |plan: &SyncPlan| {
+        assert_eq!((plan.removed.len(), plan.kept), (2, 0));
+        link();
+        true
+    };
+    let mut o = sync(&v, &folder, None);
+    o.on_sync_plan = Some(&late);
+    let err = update_vault_v5(o).unwrap_err().to_string();
+    assert!(err.contains("changed after scan"), "{err}");
+    assert_eq!(fs::read(&v).unwrap(), before);
+
+    let plan = update_vault_v5(sync(&v, &folder, None))
+        .unwrap()
+        .sync
+        .unwrap();
+    assert_eq!((plan.removed.len(), plan.kept, plan.skipped), (1, 1, 1));
+    assert_eq!(plan.removed[0].path, "local/gone");
+    assert_eq!(read(&v, pw(b"pw"), "local/moved/a"), b"data");
+}
+
+#[cfg(unix)]
+#[test]
+fn sync_stops_at_an_unreadable_folder() {
+    use std::os::unix::fs::PermissionsExt;
+    let d = tempfile::tempdir().unwrap();
+    let v = d.path().join("v");
+    let folder = d.path().join("local");
+    write(folder.join("private/a"), "data");
+    write(folder.join("b"), "data");
+    create(&v, std::slice::from_ref(&folder), &options());
+    let before = fs::read(&v).unwrap();
+    let private = folder.join("private");
+    let mode = |mode| fs::set_permissions(&private, fs::Permissions::from_mode(mode)).unwrap();
+    write(folder.join("new"), "add");
+    // Without any access, and with a readable list of files that cannot be opened.
+    for denied in [0o000, 0o400] {
+        mode(denied);
+        let is_root = fs::symlink_metadata(private.join("a")).is_ok();
+        let result = update_vault_v5(sync(&v, &folder, None)).map(|_| ());
+        mode(0o700);
+        if is_root {
+            return;
+        }
+        assert!(result.is_err());
+        assert_eq!(fs::read(&v).unwrap(), before);
+    }
+}
+
+#[test]
+fn nested_sync_respects_mtimes_and_rechecks_deletions_after_approval() {
+    let d = tempfile::tempdir().unwrap();
+    let v = d.path().join("vault");
+    let backup = d.path().join("backup");
+    let folder = backup.join("Photos");
+    let same = write(folder.join("same"), "aaa");
+    let changed = write(folder.join("changed"), "aaa");
+    let removed = write(folder.join("gone"), "aaa");
+    write(backup.join("Photos2/item"), "outside");
+    create(&v, &[backup], &options());
+    let before = fs::read(&v).unwrap();
+    let mtime = fs::metadata(&same).unwrap().modified().unwrap();
+    for (file, time) in [
+        (&same, mtime),
+        (&changed, mtime + std::time::Duration::from_secs(60)),
+    ] {
+        fs::write(file, "bbb").unwrap();
+        fs::File::options()
+            .write(true)
+            .open(file)
+            .unwrap()
+            .set_modified(time)
+            .unwrap();
+    }
+    fs::remove_file(&removed).unwrap();
+    let options = || sync(&v, &folder, Some("backup/Photos"));
+    let undo = |plan: &SyncPlan| {
+        assert_eq!(plan.unchanged, 1);
+        assert_eq!(plan.changed[0].path, "backup/Photos/changed");
+        assert_eq!(plan.removed[0].path, "backup/Photos/gone");
+        fs::write(&removed, "back").unwrap();
+        true
+    };
+    let mut o = options();
+    o.on_sync_plan = Some(&undo);
+    assert!(update_vault_v5(o).is_err());
+    assert_eq!(before, fs::read(&v).unwrap());
+    fs::remove_file(&removed).unwrap();
+    let result = update_vault_v5(options()).unwrap();
+    assert_eq!(
+        (
+            result.kept_files,
+            result.replaced_files,
+            result.removed_files
+        ),
+        (2, 1, 1)
+    );
+    assert_eq!(read(&v, pw(b"pw"), "backup/Photos/same"), b"aaa");
+    assert_eq!(read(&v, pw(b"pw"), "backup/Photos/changed"), b"bbb");
+    assert_eq!(read(&v, pw(b"pw"), "backup/Photos2/item"), b"outside");
+}
+
+#[test]
+fn stealth_full_rotation_ignores_proposed_kdf() {
+    let d = tempfile::tempdir().unwrap();
+    let v = d.path().join("opaque");
+    let out = d.path().join("new");
+    let mut enc = options();
+    enc.stealth = true;
+    create(&v, &[write(d.path().join("item"), "data")], &enc);
+    let mut opts = VaultUpdateOptions::new(&v, pw(b"pw"));
+    opts.reencrypt = true;
+    opts.output_password = Some(b"new");
+    opts.output_path = Some(&out);
+    opts.new_kdf = Some(KdfParams::default());
+    opts.stealth_kdf = &enc.kdf;
+    update_vault_v5_with_stealth_kdf(opts).unwrap();
+    assert_eq!(read(&out, pw(b"new"), "item"), b"data");
+    assert!(matches!(
+        info(&out, pw(b"pw")),
+        Err(CryptoError::AuthenticationFailed)
+    ));
 }

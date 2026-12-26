@@ -1,6 +1,8 @@
 //! CLI orchestration for streaming updates. Recovery publication precedes any wipe.
 use super::*;
-use rpm_storage::{UpdateRecoveryMode, VaultUpdateOptions, VaultUpdateResult};
+use rpm_storage::{
+    SyncPlan, SyncSource, UpdateRecoveryMode, VaultUpdateOptions, VaultUpdateResult,
+};
 
 #[derive(clap::Args, Debug)]
 #[command(group(clap::ArgGroup::new("unlock_recovery").args(["recovery","recovery_stdin"]).conflicts_with_all(["keep","export","keyfile"])))]
@@ -12,14 +14,27 @@ pub struct UpdateArgs {
     #[command(flatten)]
     credentials: CredentialsArgs,
     #[command(flatten)]
-    export: ExportArgs,
+    rebuild: RebuildArgs,
     #[command(flatten)]
     runtime: RuntimeArgs,
 }
 
-#[derive(clap::Args, Debug)]
+#[derive(clap::Args, Debug, Default)]
+#[command(group(clap::ArgGroup::new("local").args(["add","sync"])))]
 struct FilesArgs {
     vault: PathBuf,
+    /// Mirror a local folder, including deletions, using sizes and modification times.
+    #[arg(long, value_name="DIR", conflicts_with_all=["add","remove"])]
+    sync: Option<PathBuf>,
+    /// Folder in the vault (default: local folder name). Use . for the whole vault.
+    #[arg(long, requires = "sync", value_name = "PATH")]
+    vault_folder: Option<String>,
+    /// Show the sync plan without writing anything.
+    #[arg(long, requires = "sync", conflicts_with = "yes")]
+    dry_run: bool,
+    /// Apply the sync plan without prompting.
+    #[arg(long, requires = "sync")]
+    yes: bool,
     /// Append local files or directories.
     #[arg(long, num_args=1..,value_name="PATH")]
     add: Vec<PathBuf>,
@@ -31,24 +46,16 @@ struct FilesArgs {
     /// Replace exact path matches from --add.
     #[arg(long, requires = "add")]
     replace: bool,
-    /// Exclude globs relative to each added source root.
-    #[arg(long,num_args=1..,value_name="PATTERN",requires="add")]
+    /// Exclude globs relative to each added source or the synced folder.
+    #[arg(long,num_args=1..,value_name="PATTERN",requires="local")]
     exclude: Vec<String>,
-    #[arg(long, requires = "add")]
+    #[arg(long, requires = "local")]
     exclude_dev_junk: bool,
-    #[arg(long, requires = "add")]
+    #[arg(long, requires = "local")]
     no_rpmignore: bool,
-    /// Write another vault. Required for Stealth. Otherwise update in place.
-    #[arg(short, long, value_name = "PATH")]
-    output: Option<PathBuf>,
-    #[arg(long,requires="output",value_name="MiB",value_parser=clap::value_parser!(u64).range(1..=MAX_CONTAINER_MIB))]
-    split_mb: Option<u64>,
-    /// Allow replacing an explicit single non-Stealth output or recovery documents.
-    #[arg(long)]
-    force: bool,
 }
 
-#[derive(clap::Args, Debug)]
+#[derive(clap::Args, Debug, Default)]
 struct CredentialsArgs {
     #[arg(long, value_name = "PATH")]
     keyfile: Option<PathBuf>,
@@ -85,12 +92,29 @@ struct CredentialsArgs {
 
 impl CredentialsArgs {
     fn output_keyfile(&self) -> Option<&Path> {
-        self.new_keyfile.as_deref().or(self.keyfile.as_deref())
+        self.new_keyfile
+            .as_deref()
+            .or(self.keyfile.as_deref().filter(|_| !self.clear_keyfile))
     }
 }
 
 #[derive(clap::Args, Debug)]
-struct ExportArgs {
+pub struct RebuildArgs {
+    /// Write another vault. Required for Stealth. Otherwise update in place.
+    #[arg(short, long, value_name = "PATH")]
+    output: Option<PathBuf>,
+    #[arg(long,requires="output",value_name="MiB",value_parser=clap::value_parser!(u64).range(1..=MAX_CONTAINER_MIB))]
+    split_mb: Option<u64>,
+    /// Allow replacing an explicit single non-Stealth output or recovery documents.
+    #[arg(long)]
+    force: bool,
+    #[arg(long,default_value_t=0,value_parser=clap::value_parser!(u16).range(0..=MAX_PIPELINE_THREADS_I64))]
+    threads: u16,
+    #[arg(long,value_enum,default_value_t=ProgressMode::Auto)]
+    progress: ProgressMode,
+    /// Emit a JSON summary. Unsaved fresh words or shares go to stderr.
+    #[arg(long)]
+    json: bool,
     /// Save fresh recovery words. Export requests add recovery if absent.
     #[arg(long, value_name = "PATH")]
     recovery_out: Option<PathBuf>,
@@ -115,48 +139,103 @@ struct RuntimeArgs {
     wipe: bool,
     #[arg(long)]
     allow_expensive_kdf: bool,
-    #[arg(long,default_value_t=0,value_parser=clap::value_parser!(u16).range(0..=MAX_PIPELINE_THREADS_I64))]
-    threads: u16,
-    #[arg(long,value_enum,default_value_t=ProgressMode::Auto)]
-    progress: ProgressMode,
-    /// Emit a JSON summary. Unsaved fresh words or shares go to stderr.
-    #[arg(long)]
-    json: bool,
 }
 
 impl UpdateArgs {
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn full(
+        vault: PathBuf,
+        keyfile: Option<PathBuf>,
+        new_keyfile: Option<PathBuf>,
+        clear_keyfile: bool,
+        password_stdin: bool,
+        allow_expensive_kdf: bool,
+        allow_weak_password: bool,
+        rebuild: RebuildArgs,
+    ) -> Self {
+        Self {
+            files: FilesArgs {
+                vault,
+                ..Default::default()
+            },
+            credentials: CredentialsArgs {
+                keyfile,
+                new_keyfile,
+                clear_keyfile,
+                password_stdin,
+                ..Default::default()
+            },
+            runtime: RuntimeArgs {
+                allow_expensive_kdf,
+                allow_weak_password,
+                wipe: false,
+            },
+            rebuild,
+        }
+    }
+
     #[allow(clippy::too_many_arguments)]
     pub(super) fn run(
         mut self,
         stdin: &mut impl BufRead,
         stdout: &mut impl Write,
         stderr: &mut impl Write,
-        kdf: &KdfParams,
+        kdf_override: Option<KdfParams>,
+        full: bool,
         tty: bool,
         pre_recovery: Option<impl FnOnce()>,
         pre_wipe: Option<impl FnOnce()>,
         cancel: Arc<AtomicBool>,
     ) -> Result<i32, StorageError> {
-        let split = self.files.split_mb.map(|n| n * MIB);
-        if self.files.output.is_none() {
+        let kdf = &kdf_override.unwrap_or(rpm_core::STEALTH_KDF_PARAMS);
+        let sync = self.files.sync.as_deref().map(|folder| SyncSource {
+            folder,
+            vault_folder: self.files.vault_folder.as_deref(),
+        });
+        let ask = sync.is_some() && !self.files.yes && !self.files.dry_run;
+        if ask
+            && (self.credentials.password_stdin
+                || self.credentials.recovery_stdin
+                || self.credentials.keep_recovery_stdin)
+        {
+            return Err(StorageError::InvalidInput(
+                "--sync with secrets from stdin needs --yes or --dry-run".into(),
+            ));
+        }
+        let split = self.rebuild.split_mb.map(|n| n * MIB);
+        if self.rebuild.output.is_none() {
             self.files.vault = rpm_storage::replacement_path(&self.files.vault)?;
         }
-        let set = rpm_storage::repack::validate_update_paths(
-            &self.files.vault,
-            self.files.output.as_deref(),
-            split,
-            self.files.force,
-            &self.files.add,
-            &self.files.remove,
-            self.files.dest_prefix.as_deref(),
-        )?;
+        let set = if full || sync.is_some() {
+            rpm_storage::repack::validate_rebuild_paths(
+                &self.files.vault,
+                self.rebuild.output.as_deref(),
+                split,
+                self.rebuild.force,
+            )?
+        } else {
+            rpm_storage::repack::validate_update_paths(
+                &self.files.vault,
+                self.rebuild.output.as_deref(),
+                split,
+                self.rebuild.force,
+                &self.files.add,
+                &self.files.remove,
+                self.files.dest_prefix.as_deref(),
+            )?
+        };
         let source = set
             .as_ref()
             .map_or(self.files.vault.as_path(), |s| s.base.as_path());
-        let out = self.files.output.as_deref().unwrap_or(source);
-        let split_output = split.is_some() || (self.files.output.is_none() && set.is_some());
+        let out = self.rebuild.output.as_deref().unwrap_or(source);
+        let split_output = split.is_some() || (self.rebuild.output.is_none() && set.is_some());
         let keyfile_path = self.credentials.output_keyfile();
-        if let Some(key) = keyfile_path {
+        for key in keyfile_path.into_iter().chain(
+            self.credentials
+                .keyfile
+                .as_deref()
+                .filter(|p| Some(*p) != keyfile_path),
+        ) {
             rpm_storage::workflow::check_rekey_keyfile(&self.files.vault, key)?;
             check_encrypt_output_conflicts(out, split_output, Some(key), None, &[])?;
             if self.runtime.wipe && self.files.add.iter().any(|p| path_is_within_dir(key, p)) {
@@ -168,65 +247,100 @@ impl UpdateArgs {
         let label = out.file_name().map(|s| s.to_string_lossy());
         let shares = shares::Plan::new(
             label.as_deref(),
-            self.export.recovery_shares.map_or(0, |(_, n)| n),
-            self.export.recovery_shares_dir.as_deref(),
-            self.export.recovery_shares_sheets_dir.as_deref(),
+            self.rebuild.recovery_shares.map_or(0, |(_, n)| n),
+            self.rebuild.recovery_shares_dir.as_deref(),
+            self.rebuild.recovery_shares_sheets_dir.as_deref(),
         );
         let protected: Vec<_> = self
             .files
             .add
             .iter()
             .map(PathBuf::as_path)
+            .chain(self.files.sync.as_deref())
+            .chain(self.credentials.keyfile.as_deref())
             .chain(keyfile_path)
             .collect();
         let check_targets = |actual: &[PathBuf]| {
             let targets = || {
-                self.export
+                self.rebuild
                     .recovery_out
                     .iter()
-                    .chain(&self.export.recovery_sheet)
+                    .chain(&self.rebuild.recovery_sheet)
                     .chain(shares.paths())
                     .map(PathBuf::as_path)
             };
             rpm_storage::check_share_targets(targets(), out, split_output, &protected, actual)?;
-            if self.files.output.is_some() {
+            if self.rebuild.output.is_some() {
                 rpm_storage::check_share_targets(targets(), source, set.is_some(), &[], &[])?;
             }
             Ok::<_, StorageError>(())
         };
-        check_targets(&[])?;
-        for (flag, target) in [
-            ("--recovery-out", &self.export.recovery_out),
-            ("--recovery-sheet", &self.export.recovery_sheet),
-        ] {
-            if let Some(path) = target {
-                validate_recovery_target(flag, path, self.files.force)
-                    .map_err(StorageError::InvalidInput)?;
+        let prepare = || -> Result<(), StorageError> {
+            check_targets(&[])?;
+            for (flag, target) in [
+                ("--recovery-out", &self.rebuild.recovery_out),
+                ("--recovery-sheet", &self.rebuild.recovery_sheet),
+            ] {
+                if let Some(path) = target {
+                    validate_recovery_target(flag, path, self.rebuild.force)
+                        .map_err(StorageError::InvalidInput)?;
+                }
             }
-        }
-        shares
-            .prepare(self.files.force)
-            .map_err(StorageError::InvalidInput)?;
+            shares
+                .prepare(self.rebuild.force)
+                .map_err(StorageError::InvalidInput)?;
 
-        let keyfile = load_keyfile(keyfile_path).map_err(StorageError::InvalidInput)?;
+            Ok(())
+        };
+        if sync.is_none() {
+            prepare()?;
+        }
+        let old_keyfile = load_keyfile(self.credentials.keyfile.as_deref())
+            .map_err(StorageError::InvalidInput)?;
+        let keyfile = if keyfile_path == self.credentials.keyfile.as_deref() {
+            old_keyfile.clone()
+        } else {
+            load_keyfile(keyfile_path).map_err(StorageError::InvalidInput)?
+        };
         let recovery = self.credentials.recovery || self.credentials.recovery_stdin;
         let piped = self.credentials.password_stdin;
-        let password = if recovery {
+        let password = if recovery && self.files.dry_run && !piped {
+            Zeroizing::new(String::new())
+        } else if recovery {
+            let new = read_secret_line("New password: ", piped, true, stdin)
+                .map_err(StorageError::InvalidInput)?;
+            if !self.files.dry_run {
+                check_weak_password_policy("New password", &new, self.runtime.allow_weak_password)
+                    .map_err(StorageError::InvalidInput)?;
+            }
+            new
+        } else {
+            VaultPassword::read(
+                if full {
+                    "Current password: "
+                } else {
+                    "Password: "
+                },
+                piped,
+                stdin,
+            )
+            .map_err(StorageError::InvalidInput)?
+            .for_vault(
+                &self.files.vault,
+                old_keyfile.as_ref(),
+                kdf,
+                self.runtime.allow_expensive_kdf,
+                stderr,
+            )
+        };
+        let new_password = if full {
             let new = read_secret_line("New password: ", piped, true, stdin)
                 .map_err(StorageError::InvalidInput)?;
             check_weak_password_policy("New password", &new, self.runtime.allow_weak_password)
                 .map_err(StorageError::InvalidInput)?;
-            new
+            Some(new)
         } else {
-            VaultPassword::read("Password: ", piped, stdin)
-                .map_err(StorageError::InvalidInput)?
-                .for_vault(
-                    &self.files.vault,
-                    keyfile.as_ref(),
-                    kdf,
-                    self.runtime.allow_expensive_kdf,
-                    stderr,
-                )
+            None
         };
         let unlock_key = recovery
             .then(|| shares::read_recovery_key(self.credentials.recovery_stdin, stdin))
@@ -235,30 +349,36 @@ impl UpdateArgs {
             Some(key) => Auth::RecoveryKey(key),
             None => Auth::Password {
                 password: password.as_bytes(),
-                keyfile_hash: keyfile.as_ref(),
+                keyfile_hash: old_keyfile.as_ref(),
             },
         };
         let mut opts = VaultUpdateOptions::new(&self.files.vault, auth);
-        opts.output_path = self.files.output.as_deref();
-        opts.force_overwrite_output = self.files.force;
+        opts.output_path = self.rebuild.output.as_deref();
+        opts.force_overwrite_output = self.rebuild.force;
         opts.split_part_size = split;
-        opts.output_password = Some(password.as_bytes());
+        opts.reencrypt = full;
+        if full {
+            opts.new_kdf = kdf_override;
+        }
+        opts.sync = sync;
+        opts.output_password = Some(new_password.as_ref().unwrap_or(&password).as_bytes());
         opts.output_keyfile_hash = keyfile.as_ref();
         opts.allow_clear_keyfile = self.credentials.clear_keyfile;
-        opts.recovery_mode =
-            if self.credentials.keep_recovery || self.credentials.keep_recovery_stdin {
-                UpdateRecoveryMode::ReuseProvided(shares::read_recovery_key(
-                    self.credentials.keep_recovery_stdin,
-                    stdin,
-                )?)
-            } else if self.export.recovery_out.is_some()
-                || self.export.recovery_sheet.is_some()
-                || self.export.recovery_shares.is_some()
-            {
-                UpdateRecoveryMode::UseExplicitFresh(generate_recovery_entropy())
-            } else {
-                UpdateRecoveryMode::GenerateFresh
-            };
+        opts.recovery_mode = if self.files.dry_run {
+            UpdateRecoveryMode::GenerateFresh
+        } else if self.credentials.keep_recovery || self.credentials.keep_recovery_stdin {
+            UpdateRecoveryMode::ReuseProvided(shares::read_recovery_key(
+                self.credentials.keep_recovery_stdin,
+                stdin,
+            )?)
+        } else if self.rebuild.recovery_out.is_some()
+            || self.rebuild.recovery_sheet.is_some()
+            || self.rebuild.recovery_shares.is_some()
+        {
+            UpdateRecoveryMode::UseExplicitFresh(generate_recovery_entropy())
+        } else {
+            UpdateRecoveryMode::GenerateFresh
+        };
         opts.add_sources = &self.files.add;
         opts.dest_prefix = self.files.dest_prefix.as_deref();
         opts.remove_selectors = &self.files.remove;
@@ -271,21 +391,78 @@ impl UpdateArgs {
         };
         let filter = opts.filter.clone();
         opts.wipe_added_sources = self.runtime.wipe;
-        let threads = usize::from(self.runtime.threads);
+        let threads = usize::from(self.rebuild.threads);
         opts.threads = threads;
         opts.allow_expensive_kdf = self.runtime.allow_expensive_kdf.into();
         opts.cancel = Arc::clone(&cancel);
-        let reporter = CliProgressReporter::new(self.runtime.progress, tty, "Updating");
+        opts.stealth_kdf = kdf;
+        if self.files.dry_run {
+            let plan = if *kdf == rpm_core::STEALTH_KDF_PARAMS {
+                rpm_storage::preview_sync(&opts)?
+            } else {
+                rpm_storage::preview_sync_with_stealth_kdf(&opts)?
+            };
+            if self.rebuild.json {
+                let mut json = plan_json(&plan);
+                json["dry_run"] = true.into();
+                writeln!(stdout, "{json}")?;
+            } else {
+                print_plan(stdout, &plan)?;
+                writeln!(stdout, "Dry run, vault not changed.")?;
+            }
+            warn_unmatched(stderr, &filter);
+            return Ok(0);
+        }
+        let reporter = CliProgressReporter::new(
+            self.rebuild.progress,
+            tty,
+            if full { "Re-encrypting" } else { "Updating" },
+        );
         opts.progress = reporter.callback();
         let warnings = std::cell::RefCell::new(&mut *stderr);
         let on_low_space = |low| super::warn_low_space(&mut **warnings.borrow_mut(), Some(low));
         opts.on_low_space = Some(&on_low_space);
+        let io = RefCell::new((&mut *stdin, &mut *stdout));
+        let failure = RefCell::new(None);
+        let declined = std::cell::Cell::new(false);
+        let confirm = |plan: &SyncPlan| {
+            let run = || -> Result<bool, StorageError> {
+                let mut err = warnings.borrow_mut();
+                let (input, output) = &mut *io.borrow_mut();
+                if !self.rebuild.json {
+                    print_plan(output, plan)?;
+                } else if ask && !plan.is_empty() {
+                    print_plan(&mut **err, plan)?;
+                }
+                if !plan.is_empty() {
+                    if ask && !approve(input, &mut **err)? {
+                        declined.set(true);
+                        return Ok(false);
+                    }
+                    prepare()?;
+                }
+                Ok(true)
+            };
+            match run() {
+                Ok(ok) => ok,
+                Err(e) => {
+                    *failure.borrow_mut() = Some(e);
+                    false
+                }
+            }
+        };
+        opts.on_sync_plan = Some(&confirm);
         let result = if *kdf == rpm_core::STEALTH_KDF_PARAMS {
             rpm_storage::update_vault_v5(opts)
         } else {
-            opts.stealth_kdf = kdf;
             rpm_storage::update_vault_v5_with_stealth_kdf(opts)
         };
+        if declined.get() {
+            return Ok(1);
+        }
+        if let Some(err) = failure.into_inner() {
+            return Err(err);
+        }
         let result = result.inspect_err(|_| reporter.finish(stderr))?;
         let mut recovery_error = None;
         let outputs = if result.split_parts.is_empty() {
@@ -293,25 +470,26 @@ impl UpdateArgs {
         } else {
             &result.split_parts
         };
-        let print_shares = self.export.recovery_shares.is_some() && shares.paths().next().is_none();
+        let print_shares =
+            self.rebuild.recovery_shares.is_some() && shares.paths().next().is_none();
         if let Some(phrase) = &result.recovery_phrase {
             let save = || -> Result<(), StorageError> {
                 if let Some(hook) = pre_recovery {
                     hook();
                 }
-                if self.export.recovery_out.is_some()
-                    || self.export.recovery_sheet.is_some()
+                if self.rebuild.recovery_out.is_some()
+                    || self.rebuild.recovery_sheet.is_some()
                     || shares.paths().next().is_some()
                 {
                     check_targets(outputs)?;
                 }
-                let mut stream: &mut dyn Write = if self.runtime.json { stderr } else { stdout };
+                let mut stream: &mut dyn Write = if self.rebuild.json { stderr } else { stdout };
                 self.publish(&result, phrase, &shares, &mut stream)?;
                 stream.flush()?;
                 Ok(())
             };
             if let Err(err) = save() {
-                if self.runtime.json
+                if self.rebuild.json
                     || writeln!(
                         stdout,
                         "IMPORTANT - Recovery phrase (save these 24 words):\n  {}",
@@ -328,7 +506,7 @@ impl UpdateArgs {
         }
         reporter.finish(stderr);
         warn_unmatched(stderr, &filter);
-        if self.files.output.is_none() && !result.split_parts.is_empty() {
+        if result.written && self.rebuild.output.is_none() && !result.split_parts.is_empty() {
             warn_split_backups(&result.output_path, stderr);
         }
         if result.skipped_entries > 0 {
@@ -368,30 +546,49 @@ impl UpdateArgs {
             let report = SecureWiper::new(result.wipe_passes).wipe_packed_plan(plan, Some(&cancel));
             wipe_exit = emit_wipe_result(stderr, report, "updated");
         }
-        if self.runtime.json {
-            writeln!(
-                stdout,
-                "{}",
-                serde_json::json!({
-                    "output_path":result.output_path.to_string_lossy(),"split_parts":result.split_parts.iter().map(|p|p.to_string_lossy()).collect::<Vec<_>>(),
-                    "skipped_entries":result.skipped_entries,"vault_id":result.vault_id,"kept_files":result.kept_files,"added_files":result.added_files,
-                    "removed_files":result.removed_files,"replaced_files":result.replaced_files,"total_files":result.total_files,
-                    "has_recovery":result.has_recovery,"recovery_rotated":result.recovery_rotated,
-                    "repaired_rs_bytes_on_read":result.repaired_rs_bytes_on_read,
-                })
-            )?;
+        if self.rebuild.json {
+            let mut json = serde_json::json!({
+                "written":result.written,
+                "output_path":result.output_path.to_string_lossy(),"split_parts":result.split_parts.iter().map(|p|p.to_string_lossy()).collect::<Vec<_>>(),
+                "skipped_entries":result.skipped_entries,"vault_id":result.vault_id,"kept_files":result.kept_files,"added_files":result.added_files,
+                "removed_files":result.removed_files,"replaced_files":result.replaced_files,"total_files":result.total_files,
+                "has_recovery":result.has_recovery,"recovery_rotated":result.recovery_rotated,
+                "repaired_rs_bytes_on_read":result.repaired_rs_bytes_on_read,
+            });
+            if let Some(plan) = &result.sync {
+                json["sync"] = plan_json(plan);
+            }
+            writeln!(stdout, "{json}")?;
         } else {
-            let report: &mut dyn Write = if print_shares { stderr } else { stdout };
-            writeln!(
-                report,
-                "Updated {} ({} kept, {} added, {} replaced, {} removed, {} total)",
-                result.output_path.display(),
-                result.kept_files,
-                result.added_files,
-                result.replaced_files,
-                result.removed_files,
-                result.total_files
-            )?;
+            let report: &mut dyn Write = if print_shares && result.written {
+                stderr
+            } else {
+                stdout
+            };
+            if !result.written {
+                writeln!(
+                    report,
+                    "Already up to date: {}",
+                    result.output_path.display()
+                )?;
+            } else if full {
+                writeln!(
+                    report,
+                    "Re-encrypted with a new key: {}",
+                    result.output_path.display()
+                )?;
+            } else {
+                writeln!(
+                    report,
+                    "Updated {} ({} kept, {} added, {} replaced, {} removed, {} total)",
+                    result.output_path.display(),
+                    result.kept_files,
+                    result.added_files,
+                    result.replaced_files,
+                    result.removed_files,
+                    result.total_files
+                )?;
+            }
             if result.recovery_rotated {
                 writeln!(
                     report,
@@ -409,39 +606,133 @@ impl UpdateArgs {
         shares: &shares::Plan<'_>,
         stream: &mut impl Write,
     ) -> Result<(), StorageError> {
-        if let Some(path) = &self.export.recovery_out {
-            write_recovery_text_file(path, phrase, self.files.force)?;
+        if let Some(path) = &self.rebuild.recovery_out {
+            write_recovery_text_file(path, phrase, self.rebuild.force)?;
         }
-        if let Some(path) = &self.export.recovery_sheet {
+        if let Some(path) = &self.rebuild.recovery_sheet {
             let label = result.output_path.file_name().map(|s| s.to_string_lossy());
             let info = RecoverySheetInfo {
                 phrase,
                 vault_label: label.as_deref(),
                 created_at_utc: None,
                 has_keyfile: self.credentials.output_keyfile().is_some(),
-                language: self.export.recovery_sheet_lang.into(),
+                language: self.rebuild.recovery_sheet_lang.into(),
             };
-            if self.files.force {
+            if self.rebuild.force {
                 write_recovery_sheet_html(path, &info)?;
             } else {
                 write_recovery_sheet_html_new(path, &info)?;
             }
         }
-        if let Some((m, n)) = self.export.recovery_shares {
+        if let Some((m, n)) = self.rebuild.recovery_shares {
             let generated = rpm_core::split_recovery_entropy(&mnemonic_to_entropy(phrase)?, m, n)?;
             shares.publish(
                 &generated,
                 self.credentials.output_keyfile().is_some(),
-                self.export.recovery_sheet_lang.into(),
-                self.files.force,
+                self.rebuild.recovery_sheet_lang.into(),
+                self.rebuild.force,
                 stream,
             )?;
-        } else if self.export.recovery_out.is_none() && self.export.recovery_sheet.is_none() {
+        } else if self.rebuild.recovery_out.is_none() && self.rebuild.recovery_sheet.is_none() {
             writeln!(
                 stream,
                 "IMPORTANT - Recovery phrase (save these 24 words):\n  {phrase}"
             )?;
         }
         Ok(())
+    }
+}
+
+fn plan_json(plan: &SyncPlan) -> serde_json::Value {
+    fn paths(entries: &[rpm_core::FileManifestEntry]) -> Vec<&str> {
+        entries.iter().map(|e| e.path.as_str()).collect()
+    }
+    serde_json::json!({
+        "vault_folder":plan.vault_folder, "added":paths(&plan.added),
+        "changed":paths(&plan.changed), "removed":paths(&plan.removed),
+        "unchanged":plan.unchanged, "kept":plan.kept, "skipped":plan.skipped
+    })
+}
+
+fn print_plan(out: &mut impl Write, plan: &SyncPlan) -> std::io::Result<()> {
+    for (mark, entries) in [
+        ('+', &plan.added),
+        ('~', &plan.changed),
+        ('-', &plan.removed),
+    ] {
+        for entry in entries {
+            writeln!(out, "{mark} {}", entry.path.escape_debug())?;
+        }
+    }
+    writeln!(
+        out,
+        "{} to add, {} to replace, {} to remove, {} unchanged, {} kept (excluded or skipped here)",
+        plan.added.len(),
+        plan.changed.len(),
+        plan.removed.len(),
+        plan.unchanged,
+        plan.kept
+    )?;
+    out.flush()
+}
+
+fn approve(stdin: &mut impl BufRead, stderr: &mut impl Write) -> std::io::Result<bool> {
+    write!(stderr, "Apply these changes? [y/N]: ")?;
+    stderr.flush()?;
+    let mut answer = Vec::new();
+    stdin.read_until(b'\n', &mut answer)?;
+    let answer = answer.trim_ascii();
+    let yes = answer.eq_ignore_ascii_case(b"y") || answer.eq_ignore_ascii_case(b"yes");
+    if !yes {
+        writeln!(stderr, "Vault not changed.")?;
+    }
+    Ok(yes)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn confirmation_defaults_to_no_and_consumes_only_one_line() {
+        for (line, expected) in [
+            ("", false),
+            ("\n", false),
+            ("no\n", false),
+            ("yes!\n", false),
+            ("Y\n", true),
+            ("YeS\nno\n", true),
+        ] {
+            let mut err = vec![];
+            let mut input = line.as_bytes();
+            assert_eq!(approve(&mut input, &mut err).unwrap(), expected);
+            assert!(err.starts_with(b"Apply these changes? [y/N]: "));
+            assert_eq!(err.ends_with(b"Vault not changed.\n"), !expected);
+            if line.contains("no\n") && expected {
+                assert_eq!(input, b"no\n");
+            }
+        }
+    }
+
+    #[test]
+    fn plan_escapes_terminal_controls() {
+        let plan = SyncPlan {
+            vault_folder: ".".into(),
+            added: vec![rpm_core::FileManifestEntry {
+                path: "a\n\t\u{1b}[2J".into(),
+                size: 0,
+                modified_unix: 0,
+            }],
+            changed: vec![],
+            removed: vec![],
+            unchanged: 0,
+            kept: 0,
+            skipped: 0,
+        };
+        let mut out = vec![];
+        print_plan(&mut out, &plan).unwrap();
+        let s = String::from_utf8(out).unwrap();
+        assert_eq!(s.lines().count(), 2);
+        assert!(!s.contains(['\t', '\u{1b}']));
     }
 }

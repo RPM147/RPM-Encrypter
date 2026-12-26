@@ -385,6 +385,82 @@ fn update_split_and_wipe() {
     });
 }
 
+// These operations retain the sources, so compare each verified member directly.
+fn check_copy(c: &Case, vault: &str, password: &str, added: bool) {
+    c.check_big("s/big.bin", BIG, 1).unwrap();
+    assert_eq!(c.read("s/note.txt"), b"note");
+    for name in ["s/big.bin", "s/note.txt"]
+        .into_iter()
+        .chain(added.then_some("s/add.bin"))
+    {
+        let bytes = rpm_storage::extract_entry_to_memory_v5(
+            &c.path(vault),
+            rpm_core::Auth::Password {
+                password: password.as_bytes(),
+                keyfile_hash: None,
+            },
+            name,
+            BIG * 1024 * 1024,
+            std::sync::Arc::new(|_, _| {}),
+            Default::default(),
+        )
+        .unwrap();
+        assert!(bytes.as_slice() == c.read(name), "wrong bytes for {name}");
+    }
+}
+
+#[test]
+fn sync() {
+    const ARGS: &[&str] = &[
+        "update",
+        "s.vault",
+        "--sync",
+        "s",
+        "--yes",
+        "--password-stdin",
+    ];
+    kill_at_many_moments(Command {
+        name: "update --sync",
+        prepare: |c| {
+            vault(c);
+            c.write_big("s/add.bin", ADDED, 2);
+        },
+        args: ARGS,
+        input: &[PW],
+        marker: Some(".rpm_tmp_"),
+        check: |c, _| {
+            let added = c.listing("s.vault", PW).unwrap().contains("s/add.bin");
+            c.check_big("s/add.bin", ADDED, 2).unwrap();
+            check_copy(c, "s.vault", PW, added);
+            c.run(ARGS, &[PW]).ok();
+            check_copy(c, "s.vault", PW, true);
+        },
+    });
+}
+
+#[test]
+fn full_rekey_split() {
+    const ARGS: &[&str] = &["rekey", "s.vault.001", "--full", "--password-stdin"];
+    kill_at_many_moments(Command {
+        name: "split full rekey",
+        prepare: split_vault,
+        args: ARGS,
+        input: &[PW, NEW_PW],
+        marker: Some(".rpm_bak_"),
+        check: |c, _| {
+            recover(c);
+            let password = if c.listing("s.vault.001", PW).is_some() {
+                PW
+            } else {
+                NEW_PW
+            };
+            check_copy(c, "s.vault.001", password, false);
+            c.run(ARGS, &[password, "third-Test-1204k"]).ok();
+            check_copy(c, "s.vault.001", "third-Test-1204k", false);
+        },
+    });
+}
+
 #[test]
 fn rekey_split() {
     kill_at_many_moments(Command {

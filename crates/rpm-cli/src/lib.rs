@@ -163,7 +163,7 @@ impl ExclusionArgs {
 
 #[derive(Subcommand, Debug)]
 pub enum Commands {
-    /// Add, replace or remove entries without extracting plaintext to disk.
+    /// Add, replace, remove or sync entries without extracting plaintext to disk.
     Update(update::UpdateArgs),
     /// Check vault health without a password (read-only unless --auto-repair).
     Audit(audit::AuditArgs),
@@ -341,14 +341,22 @@ pub enum Commands {
         #[arg(long, value_name = "N", default_value_t = 0, value_parser = clap::value_parser!(u16).range(0..=MAX_PIPELINE_THREADS_I64))]
         threads: u16,
     },
-    /// Rotate a vault password (and optionally keyfile) in O(1) without decrypting payload.
+    /// Rotate a vault password and optionally its keyfile.
     ///
-    /// Security note: rekey only re-wraps the existing Data Encryption Key (DEK); it does NOT
-    /// rotate the DEK or the 24-word recovery slot. If an attacker already holds both an older
-    /// copy of the vault and the old password (or the leaked recovery phrase), they can still
-    /// recover the DEK and decrypt the rekeyed vault. After a credential compromise, decrypt and
-    /// re-encrypt into a fresh vault instead.
+    /// Plain rekey re-wraps the same DEK and keeps the recovery words. Someone
+    /// with the old password and an old copy can still recover that DEK.
+    /// After a compromise use rekey --full to replace the DEK and recovery words.
+    /// Old copies still open with the old password or words.
+    #[command(group(clap::ArgGroup::new("full_options").multiple(true)
+        .args(["output","split_mb","force","recovery_out","recovery_sheet","recovery_shares",
+               "recovery_shares_dir","recovery_shares_sheets_dir","recovery_sheet_lang","threads","progress","json"])
+        .requires("full")))]
     Rekey {
+        /// Re-encrypt the payload with a fresh key. Stealth needs --output.
+        #[arg(long)]
+        full: bool,
+        #[command(flatten)]
+        rebuild: update::RebuildArgs,
         vault: PathBuf,
         #[arg(long)]
         keyfile: Option<PathBuf>,
@@ -1056,7 +1064,8 @@ where
             stdin,
             stdout,
             stderr,
-            &kdf,
+            kdf_override,
+            false,
             stderr_is_tty,
             pre_recovery_hook,
             pre_wipe_hook,
@@ -2119,6 +2128,8 @@ where
             }
         }
         Commands::Rekey {
+            full,
+            rebuild,
             vault,
             keyfile,
             new_keyfile,
@@ -2127,6 +2138,35 @@ where
             allow_expensive_kdf,
             allow_weak_password,
         } => {
+            if full {
+                let args = update::UpdateArgs::full(
+                    vault,
+                    keyfile,
+                    new_keyfile,
+                    clear_keyfile,
+                    password_stdin,
+                    allow_expensive_kdf,
+                    allow_weak_password,
+                    rebuild,
+                );
+                return match args.run(
+                    stdin,
+                    stdout,
+                    stderr,
+                    kdf_override,
+                    true,
+                    stderr_is_tty,
+                    pre_recovery_hook,
+                    pre_wipe_hook,
+                    cancel,
+                ) {
+                    Ok(code) => code,
+                    Err(err) => {
+                        let _ = writeln!(stderr, "Error re-keying: {err}");
+                        exit_code_for_storage_error(&err)
+                    }
+                };
+            }
             if !vault.is_file() {
                 vault_not_found(stderr, &vault);
                 return 1;
@@ -2219,12 +2259,18 @@ where
                     let _ = writeln!(stdout, "Re-keyed: {}", vault.display());
                     let _ = writeln!(
                         stderr,
-                        "Note: rekey re-wrapped the existing DEK only; the 24-word recovery slot and DEK are unchanged. If the old password + an old vault copy or the recovery phrase leaked, decrypt and re-encrypt into a fresh vault."
+                        "Note: rekey kept the existing DEK and recovery words. After a compromise use rekey --full to replace both. Old vault copies still open with the old password or words."
                     );
                     0
                 }
                 Err(err) => {
                     let _ = writeln!(stderr, "Error re-keying: {err}");
+                    if matches!(
+                        err,
+                        StorageError::Crypto(CryptoError::UnsupportedOperation(_))
+                    ) {
+                        let _ = writeln!(stderr, "Hint: rekey --full works for Reed-Solomon vaults and, with --output, for Stealth vaults.");
+                    }
                     exit_code_for_storage_error(&err)
                 }
             }

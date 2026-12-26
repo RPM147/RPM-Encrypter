@@ -334,6 +334,53 @@ fn rekey() {
 }
 
 #[test]
+fn sync() {
+    const ARGS: &[&str] = &[
+        "update",
+        "s.vault",
+        "--sync",
+        "s",
+        "--yes",
+        "--password-stdin",
+    ];
+    fill_the_disk(Command {
+        name: "update --sync",
+        prepare: |c| {
+            vault(c);
+            c.write_big("s/add.bin", ADDED, 2);
+        },
+        args: ARGS,
+        input: &[PW],
+        output: "./s.vault",
+        undone: |c, _| {
+            assert_sources(c);
+            c.check_big("s/add.bin", ADDED, 2).unwrap();
+            not_updated(c, "s.vault", ARGS);
+        },
+        done: |c| assert!(has_added(c, "s.vault")),
+    });
+}
+
+#[test]
+fn full_rekey_split() {
+    const ARGS: &[&str] = &["rekey", "s.vault.001", "--full", "--password-stdin"];
+    fill_the_disk(Command {
+        name: "split full rekey",
+        prepare: split_vault,
+        args: ARGS,
+        input: &[PW, NEW_PW],
+        output: "./s.vault",
+        undone: |c, _| {
+            assert_sources(c);
+            assert_opens(c, "s.vault.001", PW);
+            c.run(ARGS, &[PW, NEW_PW]).ok();
+            assert_opens(c, "s.vault.001", NEW_PW);
+        },
+        done: |c| assert_opens(c, "s.vault.001", NEW_PW),
+    });
+}
+
+#[test]
 fn rekey_split() {
     const ARGS: &[&str] = &["rekey", "s.vault.001", "--password-stdin"];
     fill_the_disk(Command {

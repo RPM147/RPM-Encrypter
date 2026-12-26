@@ -18,9 +18,10 @@ pub mod launch;
 pub mod packager;
 pub mod pipe;
 pub mod repack;
+mod sync;
 pub use repack::{
-    update_vault_v5, update_vault_v5_with_stealth_kdf, UpdateRecoveryMode, VaultUpdateOptions,
-    VaultUpdateResult,
+    preview_sync, preview_sync_with_stealth_kdf, update_vault_v5, update_vault_v5_with_stealth_kdf,
+    SyncPlan, SyncSource, UpdateRecoveryMode, VaultUpdateOptions, VaultUpdateResult,
 };
 mod preview;
 pub use preview::{

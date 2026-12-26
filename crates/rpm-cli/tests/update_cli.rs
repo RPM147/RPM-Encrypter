@@ -645,3 +645,140 @@ fn exclude_options_never_apply_to_removals() {
         assert!(err.contains("--add"));
     }
 }
+
+#[test]
+fn sync_requires_consent_before_reading_any_secret() {
+    let d = tempfile::tempdir().unwrap();
+    let v = d.path().join("v");
+    create(&v, false);
+    for secret in [
+        "--password-stdin",
+        "--recovery-stdin",
+        "--keep-recovery-stdin",
+    ] {
+        let mut input = Cursor::new("unread");
+        let mut err = Vec::new();
+        let code = rpm_cli::run_cli_args(
+            ["cli", "update", v.to_str().unwrap(), "--sync", ".", secret],
+            &mut input,
+            &mut vec![],
+            &mut err,
+            Some(KdfParams::fast_test()),
+        );
+        assert_eq!(code, 1);
+        assert_eq!(input.position(), 0);
+        assert!(String::from_utf8(err)
+            .unwrap()
+            .contains("--sync with secrets from stdin needs --yes or --dry-run"));
+    }
+    for args in [
+        &["--sync", ".", "--add", "x"][..],
+        &["--sync", ".", "--remove", "x"],
+        &["--vault-folder", "x"],
+        &["--yes"],
+        &["--dry-run"],
+        &["--sync", ".", "--dry-run", "--yes"],
+    ] {
+        run(&v, args, "unread", 2);
+    }
+}
+
+#[test]
+fn sync_dry_run_real_and_noop_have_consistent_reports() {
+    let d = tempfile::tempdir().unwrap();
+    let v = d.path().join("v");
+    let words = create(&v, false);
+    let before = fs::read(&v).unwrap();
+    let dir = d.path().join("local");
+    fs::create_dir(&dir).unwrap();
+    fs::write(dir.join("a"), "changed").unwrap();
+    fs::write(dir.join("b"), "new").unwrap();
+    fs::write(dir.join("ignore"), "ignore").unwrap();
+    let output = d.path().join("missing/out");
+    let recovery = d.path().join("missing/words");
+    let args = [
+        "--sync",
+        dir.to_str().unwrap(),
+        "--vault-folder",
+        ".",
+        "--exclude",
+        "ignore",
+        "--no-rpmignore",
+        "--exclude-dev-junk",
+    ];
+    let call = |extra: &[&str]| run(&v, &[&args[..], extra].concat(), "pw\n", 0);
+    let (text, _) = call(&[
+        "--dry-run",
+        "--output",
+        output.to_str().unwrap(),
+        "--recovery-out",
+        v.to_str().unwrap(),
+    ]);
+    assert!(text.contains("+ b\n~ a\n- old.log\n1 to add, 1 to replace, 1 to remove, 0 unchanged, 0 kept (excluded or skipped here)\nDry run, vault not changed."),"{text}");
+    let (json, err) = call(&[
+        "--dry-run",
+        "--json",
+        "--recovery-out",
+        recovery.to_str().unwrap(),
+    ]);
+    let mut preview: serde_json::Value = serde_json::from_str(&json).unwrap();
+    assert_eq!(
+        preview,
+        serde_json::json!({"dry_run":true,"vault_folder":".","added":["b"],"changed":["a"],"removed":["old.log"],"unchanged":0,"kept":0,"skipped":0})
+    );
+    assert!(!err.contains("to add"));
+    assert_eq!(fs::read(&v).unwrap(), before);
+    assert!(!output.parent().unwrap().exists());
+    let (json, err) = call(&["--yes", "--json"]);
+    assert!(
+        !err.contains("to add") && err.contains("24 words") && !err.contains(&words),
+        "{err}"
+    );
+    let result: serde_json::Value = serde_json::from_str(&json).unwrap();
+    preview.as_object_mut().unwrap().remove("dry_run");
+    assert_eq!(result["sync"], preview);
+    assert_eq!(result["written"], true);
+    assert_eq!(read(&v, b"pw", "a"), b"changed");
+    assert_eq!(read(&v, b"pw", "b"), b"new");
+    let after = fs::read(&v).unwrap();
+    let (text, _) = call(&[
+        "--yes",
+        "-o",
+        output.to_str().unwrap(),
+        "--recovery-out",
+        recovery.to_str().unwrap(),
+    ]);
+    assert!(text.contains(&format!("Already up to date: {}", v.display())));
+    let (json, err) = call(&["--yes", "--json"]);
+    let r: serde_json::Value = serde_json::from_str(&json).unwrap();
+    assert_eq!(r["written"], false);
+    assert_eq!(r["sync"]["unchanged"], 2);
+    assert_eq!(r["vault_id"], result["vault_id"]);
+    assert!(!err.contains("24 words"));
+    assert_eq!(after, fs::read(&v).unwrap());
+    assert!(!output.parent().unwrap().exists());
+}
+
+#[test]
+fn stealth_sync_preview_and_explicit_output() {
+    let d = tempfile::tempdir().unwrap();
+    let v = d.path().join("opaque");
+    create(&v, true);
+    let original = fs::read(&v).unwrap();
+    let folder = d.path().join("local");
+    fs::create_dir(&folder).unwrap();
+    fs::write(folder.join("new"), "data").unwrap();
+    let out = d.path().join("second");
+    let args = ["--sync", folder.to_str().unwrap(), "--vault-folder", "."];
+    let (plan, _) = run(&v, &[&args[..], &["--dry-run"]].concat(), "pw\n", 0);
+    assert!(plan.contains("+ new"));
+    run(&v, &[&args[..], &["--yes"]].concat(), "pw\n", 1);
+    run(
+        &v,
+        &[&args[..], &["--yes", "-o", out.to_str().unwrap()]].concat(),
+        "pw\n",
+        0,
+    );
+    assert_eq!(read(&out, b"pw", "new"), b"data");
+    assert_eq!(original, fs::read(&v).unwrap());
+}

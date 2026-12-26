@@ -2,6 +2,38 @@
 
 > **English** (default) · [Türkçe](CHANGELOG.tr.md)
 
+## v4.12.0
+
+A vault can now be kept in step with a folder, and after a leaked password its contents can be encrypted again without decrypting them to the disk first. Vaults can also hold more than 64 GiB. Vault Format v5 is unchanged and existing vaults keep opening.
+
+**Changes that may affect scripts**
+
+- A vault with more than 64 GiB of contents cannot be opened by versions before 4.12.0. The program says so when it creates one. Smaller vaults open in the earlier versions as before.
+- The JSON output of `update` has a new `written` field.
+
+**Sync a vault with a folder**
+
+- `update --sync <folder>` and **Sync with a folder** in **Vault → Inspect** make a folder in the vault the same as a folder on your computer. New files are added, changed ones replaced, and files that no longer exist are deleted from the vault.
+- You see all changes and confirm them before the vault is written. `--dry-run` only shows them, and `--yes` skips the question in scripts.
+- Excluded files, links and everything outside of the folder stay in the vault. An empty or missing folder is refused, so a drive that is not connected cannot empty a backup.
+- If nothing changed, the vault is not written and its 24 words stay the same.
+
+**Change the key completely**
+
+- `rekey --full` and **Encrypt the contents again too** in **Vault → Change key** encrypt all files again with a new key and issue 24 new words. Nothing is written to the disk unencrypted. Use this if the password or the words leaked.
+- It also works for vaults with Reed-Solomon, and for Stealth vaults into a new file. Their key could not be changed before. Fixed-size and hidden vaults still have to be decrypted and encrypted again.
+- Copies of the vault that you made earlier still open with the old password, so delete them.
+
+**Large vaults**
+
+- The contents of a vault can be up to 16 TiB instead of 64 GiB. The limit of a fixed-size vault stays at 64 GiB.
+- Above 64 GiB, extraction stops if a vault contains more data than its own file list says.
+
+**Security**
+
+- Known vulnerabilities in the libraries are now looked for every week, not only when the code changes.
+- Libraries were updated to their latest compatible versions.
+
 ## v4.11.0
 
 The app has a new interface with less text: drop your files, enter a password and click one button. Everything it could do before is still there. Vault Format v5 and the command line are unchanged.

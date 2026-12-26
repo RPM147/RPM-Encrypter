@@ -3470,7 +3470,7 @@ dependencies = [
 
 [[package]]
 name = "rpm-cli"
-version = "4.11.0"
+version = "4.12.0"
 dependencies = [
  "clap",
  "ctrlc",
@@ -3488,7 +3488,7 @@ dependencies = [
 
 [[package]]
 name = "rpm-core"
-version = "4.11.0"
+version = "4.12.0"
 dependencies = [
  "aes-gcm",
  "argon2",
@@ -3508,7 +3508,7 @@ dependencies = [
 
 [[package]]
 name = "rpm-gui"
-version = "4.11.0"
+version = "4.12.0"
 dependencies = [
  "arboard",
  "eframe",
@@ -3526,7 +3526,7 @@ dependencies = [
 
 [[package]]
 name = "rpm-storage"
-version = "4.11.0"
+version = "4.12.0"
 dependencies = [
  "directories",
  "flate2",

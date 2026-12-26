@@ -2,6 +2,38 @@
 
 > [English](CHANGELOG.md) (varsayılan) · **Türkçe**
 
+## v4.12.0
+
+Bir kasa artık bir klasörle eşit tutulabilir ve parola sızarsa içeriği, önce diske çözülmeden yeniden şifrelenebilir. Kasalar 64 GiB’tan fazla içerik de alabilir. Kasa Biçimi v5 değişmedi, eski kasalar açılmaya devam eder.
+
+**Betikleri etkileyebilecek değişiklikler**
+
+- İçeriği 64 GiB’ı aşan bir kasayı 4.12.0’dan önceki sürümler açamaz. Program böyle bir kasa oluştururken bunu söyler. Daha küçük kasalar eski sürümlerde önceki gibi açılır.
+- `update` komutunun JSON çıktısına `written` alanı eklendi.
+
+**Kasayı klasörle eşitleme**
+
+- `update --sync <klasör>` ve **Kasa → İncele** ekranındaki **Klasörle eşitle**, kasadaki bir klasörü bilgisayarınızdaki klasörle aynı yapar. Yeni dosyalar eklenir, değişenler yenilenir, artık olmayanlar kasadan silinir.
+- Kasa yazılmadan önce bütün değişiklikleri görür ve onaylarsınız. `--dry-run` yalnızca gösterir, `--yes` betiklerde soruyu atlar.
+- Dışlanan dosyalar, bağlantılar ve klasörün dışındaki her şey kasada kalır. Boş veya bulunamayan klasör reddedilir, bu yüzden takılı olmayan bir disk yedeği boşaltamaz.
+- Hiçbir şey değişmediyse kasa yazılmaz ve 24 kelimesi aynı kalır.
+
+**Anahtarı tamamen değiştirme**
+
+- `rekey --full` ve **Kasa → Anahtar değiştir** ekranındaki **İçeriği de yeniden şifrele**, bütün dosyaları yeni bir anahtarla yeniden şifreler ve yeni 24 kelime verir. Diske şifresiz hiçbir şey yazılmaz. Parola veya kelimeler sızdıysa bunu kullanın.
+- Reed-Solomon kasalarda ve yeni bir dosyaya yazarak Stealth kasalarda da çalışır. Bu kasaların anahtarı önceden değiştirilemiyordu. Sabit boyutlu ve gizli kasaları yine çözüp yeniden şifrelemek gerekir.
+- Kasanın daha önce aldığınız kopyaları eski parolayla açılmaya devam eder, bu yüzden onları silin.
+
+**Büyük kasalar**
+
+- Bir kasanın içeriği 64 GiB yerine 16 TiB’a kadar çıkabilir. Sabit boyutlu kasanın sınırı 64 GiB olarak kaldı.
+- 64 GiB’ın üzerinde, kasa kendi dosya listesinde yazandan fazla veri içeriyorsa çıkarma durur.
+
+**Güvenlik**
+
+- Kütüphanelerdeki bilinen güvenlik açıkları artık yalnızca kod değişince değil, her hafta aranır.
+- Kütüphaneler uyumlu en son sürümlerine güncellendi.
+
 ## v4.11.0
 
 Uygulamanın arayüzü yenilendi ve çok daha az yazı içeriyor: dosyaları bırakın, parolayı yazın, tek düğmeye basın. Önceki özelliklerin hepsi duruyor. Kasa Biçimi v5 ve komut satırı değişmedi.

@@ -33,7 +33,7 @@ This document records the **non-negotiable architectural, cryptographic, and gov
 
 ### `INV-06` — Plausible Deniability Parity & `rekey` Restrictions
 - Standard padded containers (`container_size`) and padded containers containing a hidden compartment (`RPMH`) **must** produce bit-level-identical outer `VaultHeader` shapes (`zero` hidden-vault flags), identical outer error semantics, and identical container byte distributions (`OsRng` padding).
-- Padded, Hidden, Stealth, and Reed-Solomon containers **must** reject `rekey` with `UnsupportedOperation` (protecting plausible deniability and preventing desynchronized outer/RS parity).
+- Padded, Hidden, Stealth, and Reed-Solomon containers **must** reject plain `rekey` with `UnsupportedOperation` (protecting plausible deniability and preventing desynchronized outer/RS parity). `rekey --full` and `update` rebuild the whole vault, so they accept unpadded Reed-Solomon vaults, and unpadded Stealth vaults into a new file. They **must** refuse padded and hidden containers with one identical error.
 
 ---
 
@@ -46,20 +46,21 @@ This document records the **non-negotiable architectural, cryptographic, and gov
 - Zero telemetry, zero analytics, zero network clients.
 
 ### `INV-08` — Hostile Archive Extraction Bounds
-- Both disk extraction and RAM-only preview **must** sanitize every tar entry path against traversal (`..`, root prefixes, Windows drive letters, NUL bytes), skip or reject symlinks and hardlinks, skip the target vault file if nested in source paths, and enforce `UnpackLimits` (`max_path_depth = 128`, `max_file_count = 500_000`, `max_total_bytes = 64 GiB`).
+- Both disk extraction and RAM-only preview **must** sanitize every tar entry path against traversal (`..`, root prefixes, Windows drive letters, NUL bytes), skip or reject symlinks and hardlinks, skip the target vault file if nested in source paths, and enforce `UnpackLimits` (`max_path_depth = 128`, `max_file_count = 500_000`, `max_total_bytes = 16 TiB`). Above `64 GiB`, extraction **must not** write more bytes than the authenticated metadata declares. A vault with more than `64 GiB` of contents does not open in versions before `4.12.0`, and creating one **must** say so.
 - The operating system decides which file names it can hold, not a fixed list. Encryption **must** refuse a name that this system cannot extract again. `update` applies naming rules only to added files, so names that are already in a vault never block it.
 
 ### `INV-09` — CI Gates, Dependency Auditing & Solo-Dev `main` Safe Mode
 - CI runs `cargo fmt --all -- --check`, `cargo clippy --locked --workspace --all-targets -- -D warnings`, `cargo test --locked --workspace --lib`, `cargo test --locked --workspace` (Windows + Linux), and `cargo-deny`.
 - Before every release, `hardening.yml` **must** pass on the candidate commit: process failures and kills on exFAT, FAT32, SMB, NFS, SSH and FUSE disks, a disk detached during a replacement, full disks, coverage-guided fuzzing and the Linux window. The `fuzz/` crate stays outside the workspace, so the program gets no fuzzing dependency.
 - Third-party actions in every workflow **must** be pinned to a commit. The release build **must not** use a build cache.
-- Dependency updates are applied explicitly on `main` via `cargo update` (no automated Dependabot PR branches), with `cargo-deny` enforcing RustSec advisory, license, and source checks on every push.
+- Dependency updates are applied explicitly on `main` via `cargo update` (no automated Dependabot PR branches), with `cargo-deny` enforcing RustSec advisory, license, and source checks on every push and every week.
 - **GitHub `main` Branch Ruleset (Solo-Dev Safe Mode):** Configured under **Repository Settings -> Rules -> Rulesets** targeting the **Default branch (`main`)** with **Restrict deletions** and **Block force pushes** enabled (enforcement **Active**), keeping direct fast-forward pushes ergonomic for solo releases while preventing accidental history loss.
 
 ### `INV-10` — In-Place Replacement, Wiping & Interruption
 - In-place `update`, `rekey` and `repair` **must** lock the vault file itself (no sidecar file), publish only if every input is still the same unchanged file, keep its permissions, and follow a final symlink to the real file.
 - Once a new vault is published, later cleanup problems **must not** turn the result into an error or hide its recovery words. Until then, the split journal **must** be able to restore the previous parts, also when the disk was reconnected or its file system changed the file identities. Recovery **must not** delete a new version whose parts are all in place, and never deletes a backup part. A previous part is moved with a single rename, never by adding one name and removing the other.
-- Re-Key **must not** lower the Argon2id memory or iterations of a vault.
+- Re-Key, with or without `--full`, **must not** lower the Argon2id memory or iterations of a vault.
+- `update --sync` **must** show or report every deletion before it writes, and deletes a file from the vault only if it is really gone from the folder. Excluded, skipped or unreadable files and an empty or missing folder **must never** count as deletions. If the folder no longer matches the approved plan, the vault stays unchanged.
 - A full disk **must** make the command fail without changing the old vault or a source, and without leaving staging files. The free-space check only warns and **must not** block an operation.
 - Once overwriting a source file has begun, cancellation **must** finish the current pass and delete that file. A source is either intact or gone. `--wipe` starts only after the recovery output was written.
 - Ctrl+C and closing the window **must** let staging directories be removed before the process ends. Only a second request may exit immediately. When the system is about to end the process, staging files **must** be deleted without overwriting them first.

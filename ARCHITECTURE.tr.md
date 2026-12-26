@@ -67,7 +67,7 @@ Vault Format **v5**, `VAULT_VERSION = 5` olarak dondurulmuştur:
 +-------------------+-----------+-----------------------------------------------+
 ```
 
-- Dolgusuz, dolgulu ve gizli Stealth kasalar **sıfır** doğrulanmamış imza dizgesi, uzunluk alanı veya KDF ayarı taşır. Tüm Stealth kasalar sabit OWASP Argon2id taban profilini (`64 MiB`, `3` yineleme, `4` şerit) zorunlu kılar, yanlış parola/keyfile durumunda tekdüze biçimde `AuthenticationFailed` döner, `rekey` işlemini (`UnsupportedOperation`) reddeder, parolasız denetimlerde yalnızca SHA-256 + dosya boyutu bildirir ve doğrudan `create_new` ile yazar (asla `.rpm_tmp_*` kardeş dosyaları üzerinden yazmaz).
+- Dolgusuz, dolgulu ve gizli Stealth kasalar **sıfır** doğrulanmamış imza dizgesi, uzunluk alanı veya KDF ayarı taşır. Tüm Stealth kasalar sabit OWASP Argon2id taban profilini (`64 MiB`, `3` yineleme, `4` şerit) zorunlu kılar, yanlış parola/keyfile durumunda tekdüze biçimde `AuthenticationFailed` döner, düz `rekey` işlemini (`UnsupportedOperation`) reddeder (`rekey --full` dolgusuz kasa için yeni bir dosya yazar), parolasız denetimlerde yalnızca SHA-256 + dosya boyutu bildirir ve doğrudan `create_new` ile yazar (asla `.rpm_tmp_*` kardeş dosyaları üzerinden yazmaz).
 
 ### 4. İsteğe Bağlı Reed-Solomon Bit-Rot Sarmalayıcısı (`RPMR`)
 

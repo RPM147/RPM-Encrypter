@@ -67,7 +67,7 @@ Vault Format **v5** is frozen at `VAULT_VERSION = 5`:
 +-------------------+-----------+-----------------------------------------------+
 ```
 
-- Unpadded, padded, and hidden Stealth vaults carry **zero** unauthenticated magic strings, lengths, or KDF settings. All Stealth vaults enforce the fixed OWASP Argon2id baseline (`64 MiB`, `3` iterations, `4` lanes), return `AuthenticationFailed` uniformly on wrong password/keyfile, refuse `rekey` (`UnsupportedOperation`), report SHA-256 + file size on passwordless checks, and write directly via `create_new` (never via sibling `.rpm_tmp_*` files).
+- Unpadded, padded, and hidden Stealth vaults carry **zero** unauthenticated magic strings, lengths, or KDF settings. All Stealth vaults enforce the fixed OWASP Argon2id baseline (`64 MiB`, `3` iterations, `4` lanes), return `AuthenticationFailed` uniformly on wrong password/keyfile, refuse plain `rekey` (`UnsupportedOperation`; `rekey --full` writes a new unpadded file), report SHA-256 + file size on passwordless checks, and write directly via `create_new` (never via sibling `.rpm_tmp_*` files).
 
 ### 4. Optional Reed-Solomon Bit-Rot Wrapper (`RPMR`)
 

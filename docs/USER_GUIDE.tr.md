@@ -57,7 +57,9 @@ Formun altındaki **Seçenekler** bölümünde bulunurlar. Bölüm kapalıyken a
 | Gizli kasa | Aynı dosyanın içine ikinci bir kasa saklar | Sabit kasa boyutu gerekir. Sonraki bölüme bakın. |
 | Şifreledikten sonra kaynakları sil | Asıl dosyaların üzerine yazıp siler | SSD’lerde fiziksel silme garanti edilmez. |
 
-Reed-Solomon, Stealth veya sabit boyut kullanan kasaların anahtarı sonradan değiştirilemez.
+Reed-Solomon veya Stealth kullanan bir kasanın anahtarı sonradan ancak içerik yeniden şifrelenerek değiştirilebilir, [Parolayı değiştirme](#parolayı-değiştirme) bölümüne bakın. Sabit boyutlu bir kasanın anahtarı değiştirilemez.
+
+**Büyük kasalar:** Bir kasa en fazla 500.000 dosyada 16 TiB içerik alabilir. 4.12.0’dan önceki sürümler içeriği 64 GiB’ı aşan kasaları açamaz. Böyle bir kasa oluştururken program bunu söyler.
 
 **Profiller:** Sayfanın sağ üstündeki **Profil** menüsü seçenekleri birlikte ayarlar. Hazır olanlar *Günlük yedek*, *Uzun ömürlü arşiv* ve *En yüksek gizlilik*. Kendi seçeneklerinizi de bir adla kaydedebilirsiniz. Parola ve kurtarma cümlesi profile kaydedilmez.
 
@@ -98,19 +100,30 @@ Kasayı **Kasa → Çöz** ekranına bırakın, parolayı yazın ve **Çöz** d�
 - **Yapıyı denetle:** Parola istemez. Kasanın yapısına, onarılabilir bozulmalara ve SHA-256 değerine bakar. İçeriğin şifresini doğrulamaz.
 - **Diğer işlemler (⋯):** Reed-Solomon korumalı bir kasayı parolasız onarır, denetimi veya onarımı kuyruğa ekler.
 
-## Kasaya dosya ekleme veya silme
+## Kasaya dosya ekleme, silme veya eşitleme
 
-**Kasa → İncele** ekranında **Dosya ekle veya sil** bölümünü açın. Eklenecek dosyaları seçin, silinecekleri her satıra bir tane yazın ve **Kasayı güncelle** düğmesine basın. Dosya listesinde işaretlediklerinizi **Kasadan sil...** ile bu bölüme aktarabilirsiniz.
+**Kasa → İncele** ekranında **Dosya ekle, sil veya eşitle** bölümünü açın. Eklenecek dosyaları seçin, silinecekleri her satıra bir tane yazın ve **Kasayı güncelle** düğmesine basın. Dosya listesinde işaretlediklerinizi **Kasadan sil...** ile bu bölüme aktarabilirsiniz.
 
 Dosyalar diske şifresiz yazılmaz. Kasa her güncellemede yeni bir anahtar ve yeni 24 kelime alır. Eski kelimeler geçerli kalsın isterseniz **Eski 24 kelime geçerli kalsın** seçeneğini açın. Sabit boyutlu ve gizli kasalar güncellenemez. Stealth kasa için yeni bir dosya seçmeniz gerekir.
+
+### Klasörle eşitleme
+
+**Klasörle eşitle**, kasadaki bir klasörü bilgisayarınızdaki klasörle aynı yapar. Düzenli yenilediğiniz yedekler için kullanışlıdır. Klasörü seçin ve **Değişiklikleri göster** düğmesine basın. Hangi dosyaların ekleneceğini, değişeceğini ve silineceğini görürsünüz. Kasa ancak onayladıktan sonra değişir.
+
+- Kasadaki aynı adlı klasör kullanılır. Adı farklıysa **Kasadaki klasör** alanına yazın. Tek nokta (`.`) bütün kasa demektir.
+- Bir dosyanın değiştiği boyut ve tarihinden anlaşılır. Klasörden yalnızca yeni ve değişen dosyalar okunur.
+- Dışlanan dosyalar, bağlantılar ve o klasörün dışındaki her şey kasada kalır. Boş veya bulunamayan klasör reddedilir, bu yüzden takılı olmayan bir disk yedeğinizi boşaltamaz.
+- Kasanın tamamı yeniden yazılır, bu yüzden büyük bir kasada küçük bir değişiklik bile zaman alır.
 
 ## Parolayı değiştirme
 
 **Kasa → Anahtar değiştir** ekranında kasayı seçin, şimdiki parolayı ve yeni parolayı yazın, **Anahtarı değiştir** düğmesine basın. Anahtar dosyasını koruyabilir, değiştirebilir veya kaldırabilirsiniz.
 
-Yalnızca standart kasalarda çalışır. İçerik yeniden şifrelenmez ama dosya kopyalanır, bu yüzden diskte yaklaşık bir kasa kadar boş yer gerekir. Yeni parola **Ayarlar**’daki Argon2id değerlerini kullanır. Kasanın kendi değerleri daha yüksekse onlar korunur.
+Başka seçenek açmazsanız yalnızca standart kasalarda çalışır. İçerik yeniden şifrelenmez ama dosya kopyalanır, bu yüzden diskte yaklaşık bir kasa kadar boş yer gerekir. Yeni parola **Ayarlar**’daki Argon2id değerlerini kullanır. Kasanın kendi değerleri daha yüksekse onlar korunur.
 
-> **Güvenlik notu:** İçeriği şifreleyen anahtar (DEK) ve 24 kelime aynı kalır. Kasanın eski bir kopyasını ve eski parolayı veya 24 kelimeyi ele geçiren biri kasayı yine açabilir. Parola ya da kelimeler sızdıysa **kasayı çözüp yeniden şifreleyin**.
+> **Güvenlik notu:** İçeriği şifreleyen anahtar (DEK) ve 24 kelime aynı kalır. Kasanın eski bir kopyasını ve eski parolayı veya 24 kelimeyi ele geçiren biri kasayı yine açabilir.
+
+**Parola veya 24 kelime sızdıysa** **İçeriği de yeniden şifrele** seçeneğini açın. Bütün dosyalar yeni bir anahtarla yeniden şifrelenir, kasa yeni 24 kelime alır ve diske şifresiz hiçbir şey yazılmaz. Kasanın daha önce aldığınız kopyaları eski parolayla açılmaya devam eder, bu yüzden onları silin. Reed-Solomon kasalarda ve yeni bir dosya seçerseniz Stealth kasalarda da çalışır. Sabit boyutlu veya gizli bir kasayı çözüp yeniden şifrelemeniz gerekir.
 
 ## Araçlar
 
@@ -225,6 +238,11 @@ Değişiklikler hemen kaydedilir, ayrıca bir kaydet düğmesi yoktur.
 # Dolgusuz kasayı diske düz metin yazmadan yerinde güncelle (dosya ekle, değiştir, glob ile kaldır)
 ./rpm-encrypter-cli update ./Belgeler.vault --add ./2026-fatura.pdf --remove "eski/*.tmp" --threads 4
 
+# Kasadaki klasörü yerel klasörle aynı yap: önce bak, sonra uygula (--yes soruyu atlar)
+./rpm-encrypter-cli update ./Belgeler.vault --sync ./Belgeler --dry-run
+./rpm-encrypter-cli update ./Belgeler.vault --sync ./Belgeler
+./rpm-encrypter-cli update ./Belgeler.vault --sync ./Belgeler-2026 --vault-folder Belgeler --exclude "*.tmp"
+
 # Kurtarma cümlesiyle güncelle ve yeni parola belirle (anahtar dosyalı kasada son iki seçenekten biri gerekir)
 ./rpm-encrypter-cli update ./Belgeler.vault --add ./2026-fatura.pdf --recovery --new-keyfile ./yeni.key   # veya --clear-keyfile
 
@@ -236,8 +254,11 @@ Değişiklikler hemen kaydedilir, ayrıca bir kaydet düğmesi yoktur.
 # Parola istemeden yapısal bütünlük + SHA-256 kontrolü (RS kasalarda --threads desteklenir)
 ./rpm-encrypter-cli inspect ./Belgeler.vault --integrity-only --threads 4
 
-# Aynı anahtar dosyasını kullanarak parolayı değiştir (dolgusuz kasalarda)
+# Aynı anahtar dosyasını kullanarak parolayı değiştir (yalnızca standart kasalarda)
 ./rpm-encrypter-cli rekey ./Belgeler.vault --keyfile ./anahtar.key
+
+# Sızıntıdan sonra: içeriği yeni bir anahtar ve yeni 24 kelimeyle yeniden şifrele (Stealth kasada -o gerekir)
+./rpm-encrypter-cli rekey ./Belgeler.vault --full --recovery-sheet ./yeni-kelimeler.html
 ```
 
 `encrypt`, `decrypt`, `inspect`, `repair` ve `diff` komutlarında `--threads <0..=64>` seçeneği sınırlı bellekli paralel AEAD ve Reed-Solomon boru hattı iş parçacığı sayısını belirler (`0` = otomatik çekirdek tespiti, `1` = tek iş parçacığı). `encrypt` ve `decrypt` komutlarında `--progress` seçeneği, hız ve tahmini kalan süre bilgilerinin standart hata akışına (`stderr`) ne zaman yazılacağını belirler. `auto` varsayılandır ve yalnızca etkileşimli terminalde gösterir. `always` çıktı yönlendirilse de gösterir. `never` ilerleme bilgisini kapatır.
@@ -250,6 +271,8 @@ Windows’ta `--exclude` hem `alt/dosya.txt` hem `alt\dosya.txt` yazımını kab
 
 **Boru ile parola verme:** `--password-stdin` her parola için bir satır okur. Windows PowerShell, gönderilen metnin başına görünmez bir bayt sırası işareti (BOM) koyabilir. Program bunu yok sayar. 4.10.4’ten önceki sürümler işareti yeni parolanın parçası yapıyordu. Böyle bir kasa aynı betikle açılmaya devam eder ve bir not, parolayı `rekey` ile yeniden belirlemenizi önerir.
 
+**Betiklerde `--sync`:** `--password-stdin` ile program soru soramaz, bu yüzden `--yes` veya `--dry-run` ekleyin. Hiçbir şey değişmediyse kasa yazılmaz ve 24 kelimesi aynı kalır. Yalnızca boş klasörlerin değişmesi değişiklik sayılmaz.
+
 **Bağlantılar ve dosya adları:** Klasördeki bağlantılar uyarıyla atlanır. Yalnızca bağlantı seçerseniz şifreleme başlamaz, gerçek klasörü seçin. Sisteminizin oluşturamadığı bir ad, örneğin Windows’ta `nul`, şifreleme başlamadan reddedilir. Linux’ta oluşturulan bir kasada `a:b.txt` gibi Windows’un oluşturamadığı adlar bulunabilir. Böyle bir dosyayı `cat` ile okuyun veya kasayı Linux’ta çıkarın.
 
 **Boş alan:** Hedef diskte yer yetmeyebilecekse program yazmaya başlamadan önce uyarır, sonra devam eder. Kasayı yerinde değiştirmek yeni kopyanın tamamı kadar boş yer ister, çünkü yeni kasa bitene kadar eskisi silinmez. Disk dolarsa komut hata verir, eski kasa ve dosyalarınız olduğu gibi kalır.
@@ -258,11 +281,11 @@ Windows’ta `--exclude` hem `alt/dosya.txt` hem `alt\dosya.txt` yazımını kab
 
 ## Windows için WinGet manifesti oluşturma
 
-Windows ZIP paketini ve `SHA256SUMS.txt` dosyasını `dist/` klasörüne koyun. Proje kökünde PowerShell ile aşağıdaki komutları çalıştırın. Betik, manifestleri `dist/winget/RPM147.RPMEncrypter/4.11.0/` klasörüne yazar.
+Windows ZIP paketini ve `SHA256SUMS.txt` dosyasını `dist/` klasörüne koyun. Proje kökünde PowerShell ile aşağıdaki komutları çalıştırın. Betik, manifestleri `dist/winget/RPM147.RPMEncrypter/4.12.0/` klasörüne yazar.
 
 ```powershell
-.\packaging\winget\generate-manifests.ps1 -Version 4.11.0
-winget validate --manifest .\dist\winget\RPM147.RPMEncrypter\4.11.0
+.\packaging\winget\generate-manifests.ps1 -Version 4.12.0
+winget validate --manifest .\dist\winget\RPM147.RPMEncrypter\4.12.0
 ```
 
 WinGet’e gönderim adımları için paketleme belgesine bakın. [WinGet paketleme belgesi](../packaging/winget/README.tr.md)

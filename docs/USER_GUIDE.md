@@ -57,7 +57,9 @@ They are under **Options** at the bottom of the form. While the section is close
 | Hidden vault | Keeps a second vault inside the same file | Needs a fixed vault size. See the next section. |
 | Wipe originals after encrypting | Overwrites and deletes the original files | Physical erasure is not guaranteed on SSDs. |
 
-The key of a vault that uses Reed-Solomon, Stealth mode or a fixed size cannot be changed later.
+The key of a vault with Reed-Solomon or Stealth mode can only be changed later by encrypting its contents again, see [Changing the password](#changing-the-password). The key of a vault with a fixed size cannot be changed.
+
+**Large vaults:** A vault can hold up to 16 TiB in at most 500,000 files. Versions before 4.12.0 cannot open a vault with more than 64 GiB of contents, and the program says so when you create one.
 
 **Profiles:** The **Profile** menu at the top right of the page sets several options at once. *Daily backup*, *Long-term archive* and *Maximum privacy* are built in, and you can save your own options under a name. Passwords and recovery phrases are never part of a profile.
 
@@ -98,19 +100,30 @@ The extracted files are not encrypted.
 - **Check structure:** Needs no password. It checks the structure of the vault, damage that can be repaired, and the SHA-256. It does not authenticate the contents.
 - **More actions (⋯):** Repairs a vault with Reed-Solomon protection without the password, and puts a check or a repair into the queue.
 
-## Adding or deleting files in a vault
+## Adding, deleting or syncing files in a vault
 
-Open **Add or delete files** on **Vault → Inspect**. Choose the files to add, write the ones to delete one per line, and click **Update vault**. **Delete from vault...** copies the files that you checked in the list into this section.
+Open **Add, delete or sync files** on **Vault → Inspect**. Choose the files to add, write the ones to delete one per line, and click **Update vault**. **Delete from vault...** copies the files that you checked in the list into this section.
 
 No file is written to the disk unencrypted. Every update gives the vault a new key and 24 new words. Turn on **Keep the old 24 words** if the old ones should stay valid. Vaults with a fixed size and hidden vaults cannot be updated. A Stealth vault needs a new file.
+
+### Syncing with a folder
+
+**Sync with a folder** makes a folder in the vault the same as a folder on your computer. This is handy for a backup that you renew regularly. Choose the folder and click **Show changes**. You see which files will be added, replaced and deleted. The vault changes only after you confirm.
+
+- The folder in the vault with the same name is used. If it has another name, write it into **Folder in the vault**. A single dot (`.`) stands for the whole vault.
+- Size and date tell whether a file changed. Only new and changed files are read from the folder.
+- Excluded files, links and everything outside that folder stay in the vault. An empty or missing folder is refused, so a drive that is not connected cannot empty your backup.
+- The whole vault is written again, so a large vault takes a while even for a small change.
 
 ## Changing the password
 
 Choose the vault on **Vault → Change key**, enter the current and the new password, and click **Change key**. You can keep, replace or remove the keyfile.
 
-This works only for standard vaults. The contents are not encrypted again, but the file is copied, so the disk needs about as much free space as the vault. The new password uses the Argon2id values from **Settings**. If the vault has higher values, it keeps them.
+Without further options this works only for standard vaults. The contents are not encrypted again, but the file is copied, so the disk needs about as much free space as the vault. The new password uses the Argon2id values from **Settings**. If the vault has higher values, it keeps them.
 
-> **Security note:** The key that encrypts the contents (DEK) and the 24 words stay the same. Someone who has an old copy of the vault and the old password, or the 24 words, can still open it. If the password or the words leaked, **decrypt the vault and encrypt it again**.
+> **Security note:** The key that encrypts the contents (DEK) and the 24 words stay the same. Someone who has an old copy of the vault and the old password, or the 24 words, can still open it.
+
+**If the password or the 24 words leaked**, turn on **Encrypt the contents again too**. All files are encrypted again with a new key, the vault gets 24 new words, and nothing is written to the disk unencrypted. Copies of the vault that you made earlier still open with the old password, so delete them. This also works for vaults with Reed-Solomon, and for Stealth vaults if you choose a new file. A vault with a fixed size or a hidden vault has to be decrypted and encrypted again.
 
 ## Tools
 
@@ -225,6 +238,11 @@ Examples below assume a terminal opened in the extracted release folder with `./
 # Update a non-padded vault in place with zero plaintext on disk (add, replace, remove globs)
 ./rpm-encrypter-cli update ./Docs.vault --add ./2026-receipt.pdf --remove "old/*.tmp" --threads 4
 
+# Make the folder in the vault the same as a local folder: look first, then apply (--yes skips the question)
+./rpm-encrypter-cli update ./Docs.vault --sync ./Docs --dry-run
+./rpm-encrypter-cli update ./Docs.vault --sync ./Docs
+./rpm-encrypter-cli update ./Docs.vault --sync ./Docs-2026 --vault-folder Docs --exclude "*.tmp"
+
 # Update with the recovery phrase and set a new password (a vault with a keyfile needs one of the last two options)
 ./rpm-encrypter-cli update ./Docs.vault --add ./2026-receipt.pdf --recovery --new-keyfile ./new.key   # or --clear-keyfile
 
@@ -236,8 +254,11 @@ Examples below assume a terminal opened in the extracted release folder with `./
 # Passwordless structural integrity + SHA-256 verification (supports --threads for RS vaults)
 ./rpm-encrypter-cli inspect ./Docs.vault --integrity-only --threads 4
 
-# Rotate password keeping the same keyfile (non-padded vaults only)
+# Rotate password keeping the same keyfile (standard vaults only)
 ./rpm-encrypter-cli rekey ./Docs.vault --keyfile ./my.key
+
+# After a leak: encrypt the contents again with a new key and 24 new words (a Stealth vault needs -o)
+./rpm-encrypter-cli rekey ./Docs.vault --full --recovery-sheet ./new-words.html
 ```
 
 For `encrypt`, `decrypt`, `inspect`, `repair`, and `diff`, `--threads <0..=64>` controls worker threads for the bounded-memory AEAD and Reed-Solomon pipeline (`0` = auto-detect logical CPUs, `1` = single-threaded). For `encrypt` and `decrypt`, `--progress` controls live throughput and ETA on `stderr`: `auto` (default, TTY only), `always`, or `never`.
@@ -250,6 +271,8 @@ On Windows, `--exclude` accepts both `sub/file.txt` and `sub\file.txt`. In `.rpm
 
 **Piped passwords:** `--password-stdin` reads one line per password. Windows PowerShell can put an invisible byte order mark in front of piped text. The program ignores it. Versions before 4.10.4 made it part of a new password. Such a vault still opens with the same script, and a note suggests setting the password again with `rekey`.
 
+**Scripts with `--sync`:** With `--password-stdin` the program cannot ask, so add `--yes` or `--dry-run`. If nothing changed, the vault is not written and keeps its 24 words. Changes of empty folders alone do not count.
+
 **Links and file names:** Links inside a folder are skipped with a warning. If you select nothing but links, encryption stops, so select the real folder. A name that your system cannot create, such as `nul` on Windows, is refused before encryption starts. A vault made on Linux can hold names that Windows cannot create, such as `a:b.txt`. Read such a file with `cat`, or extract the vault on Linux.
 
 **Free space:** Before writing, the program warns if the target disk may be too small, and then continues. Changing a vault in place needs room for a complete new copy, because the old vault stays until the new one is finished. If the disk fills up, the command fails and the old vault and your files stay as they were.
@@ -258,11 +281,11 @@ On Windows, `--exclude` accepts both `sub/file.txt` and `sub\file.txt`. In `.rpm
 
 ## Generating WinGet manifests (Windows)
 
-Place the Windows ZIP package and `SHA256SUMS.txt` into `dist/`, then run from the repository root in PowerShell to emit manifests under `dist/winget/RPM147.RPMEncrypter/4.11.0/`:
+Place the Windows ZIP package and `SHA256SUMS.txt` into `dist/`, then run from the repository root in PowerShell to emit manifests under `dist/winget/RPM147.RPMEncrypter/4.12.0/`:
 
 ```powershell
-.\packaging\winget\generate-manifests.ps1 -Version 4.11.0
-winget validate --manifest .\dist\winget\RPM147.RPMEncrypter\4.11.0
+.\packaging\winget\generate-manifests.ps1 -Version 4.12.0
+winget validate --manifest .\dist\winget\RPM147.RPMEncrypter\4.12.0
 ```
 
 See [WinGet packaging guide](../packaging/winget/README.md) for submission details.

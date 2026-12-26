@@ -64,12 +64,14 @@ RPM Encrypter kombinasyonel test kiti, dört workspace paketindeki (`rpm-core`, 
   Yazan her komutu birçok farklı anda zorla kapatır. Sonrasında kasa açılmalı, kurtarmadan önce eksiksiz olan kasa eksiksiz kalmalı, her kaynak ya sağlam ya da kasada olmalı, açık veri yalnızca `audit`’in bildirdiği klasörlerde bulunmalıdır. `RPM_KILL_POINTS` sayıyı, `RPM_KILL_SEED` anları belirler.
 - **Dolu Disk ([disk_full.rs](../crates/rpm-cli/tests/disk_full.rs)):**
   Küçük bir diski doldurur ve yazan her komutu yetersiz alanla, sınırın tam yakınında da çalıştırır. Komut uyarıp hata vermeli, eski kasa ve kaynaklar olduğu gibi kalmalı, geçici dosya kalmamalı ve yer açılınca aynı komut çalışmalıdır. `RPM_TEST_SMALL_DISK`, 32–512 MiB’lik bir diskteki klasördür. Verilmezse senaryolar `SKIPPED` olarak yazılır.
+- **Büyük Kasa ([large_vault.rs](../crates/rpm-cli/tests/large_vault.rs)):**
+  65 GiB içerikli bir kasa oluşturur, okur, eşitler ve çıkarır. Eski sürümlerle ilgili notu tam 64 GiB sınırında da denetler. Birkaç dakika sürdüğü için yalnızca `-- --ignored` ile ve Linux’taki sağlamlaştırma iş akışında çalışır. `RPM_TEST_NO_COMPRESS=1` sıkıştırmadan dener, bunun için 65 GiB boş alan gerekir.
 - **Uygulama Açılış Hatası ([startup_failure.rs](../crates/rpm-gui/tests/startup_failure.rs)):**
   Windows’ta gerçek uygulamayı kullanılabilir ekran kartı sürücüsü olmadan başlatır ve mesaj kutusunu okur.
 - **Kapsam İzleyen Fuzz Testi ([fuzz/](../fuzz/src/lib.rs)):**
   Beş `cargo-fuzz` hedefi: kasa dosyaları, çözülmüş arşivler, parça günlükleri, dosya listeleri ve metin girdileri. Fuzz için Linux ve nightly Rust gerekir. `cargo test --manifest-path fuzz/Cargo.toml` aynı kodu her sistemde başlangıç örnekleriyle çalıştırır.
 - **Sağlamlaştırma İş Akışı ([hardening.yml](../.github/workflows/hardening.yml)):**
-  Her hafta ve her sürümden önce: exFAT, FAT32, SMB/CIFS, NFS, SSH (sabit bağlantısız) ve FUSE disklerinde süreç testleri, yazma sırasında ayrılan disk ([remount.rs](../crates/rpm-cli/tests/remount.rs)), dolu NTFS, ext4, exFAT ve FAT32 diskleri, uzun fuzz turu ve sanal Linux ekranında masaüstü penceresi.
+  Her hafta ve her sürümden önce: exFAT, FAT32, SMB/CIFS, NFS, SSH (sabit bağlantısız) ve FUSE disklerinde süreç testleri, yazma sırasında ayrılan disk ([remount.rs](../crates/rpm-cli/tests/remount.rs)), dolu NTFS, ext4, exFAT ve FAT32 diskleri, uzun fuzz turu, 65 GiB içerikli bir kasa ve sanal Linux ekranında masaüstü penceresi. Haftalık çalışma, kütüphanelerdeki bilinen güvenlik açıklarını da arar.
 - **Tepe RAM ve Tek-Geçiş I/O Regresyon Kilidi ([perf_and_memory_guard.rs](../crates/rpm-core/tests/perf_and_memory_guard.rs)):**
   `16 MiB` Standart, RS ve Stealth akışlarında sınırlı O(1) heap belleği ile `~1×` tek okuma geçişi I/O sınırını korur; ayrıca `.\scripts\run-benchmarks.ps1` üzerinden `--release` hız tablosunu üretir.
 

@@ -396,6 +396,8 @@ impl UpdateArgs {
         opts.allow_expensive_kdf = self.runtime.allow_expensive_kdf.into();
         opts.cancel = Arc::clone(&cancel);
         opts.stealth_kdf = kdf;
+        let print_shares =
+            self.rebuild.recovery_shares.is_some() && shares.paths().next().is_none();
         if self.files.dry_run {
             let plan = if *kdf == rpm_core::STEALTH_KDF_PARAMS {
                 rpm_storage::preview_sync(&opts)?
@@ -407,8 +409,12 @@ impl UpdateArgs {
                 json["dry_run"] = true.into();
                 writeln!(stdout, "{json}")?;
             } else {
-                print_plan(stdout, &plan)?;
-                writeln!(stdout, "Dry run, vault not changed.")?;
+                let report: &mut dyn Write = if print_shares { stderr } else { stdout };
+                print_plan(report, &plan)?;
+                writeln!(report, "Dry run, vault not changed.")?;
+            }
+            if plan.needs_output {
+                writeln!(stderr, "Writing a Stealth vault requires --output. / Stealth kasa yazmak için --output gerekli.")?;
             }
             warn_unmatched(stderr, &filter);
             return Ok(0);
@@ -430,7 +436,7 @@ impl UpdateArgs {
                 let mut err = warnings.borrow_mut();
                 let (input, output) = &mut *io.borrow_mut();
                 if !self.rebuild.json {
-                    print_plan(output, plan)?;
+                    print_plan(if print_shares { &mut **err } else { *output }, plan)?;
                 } else if ask && !plan.is_empty() {
                     print_plan(&mut **err, plan)?;
                 }
@@ -470,8 +476,6 @@ impl UpdateArgs {
         } else {
             &result.split_parts
         };
-        let print_shares =
-            self.rebuild.recovery_shares.is_some() && shares.paths().next().is_none();
         if let Some(phrase) = &result.recovery_phrase {
             let save = || -> Result<(), StorageError> {
                 if let Some(hook) = pre_recovery {
@@ -569,11 +573,7 @@ impl UpdateArgs {
             }
             writeln!(stdout, "{json}")?;
         } else {
-            let report: &mut dyn Write = if print_shares && result.written {
-                stderr
-            } else {
-                stdout
-            };
+            let report: &mut dyn Write = if print_shares { stderr } else { stdout };
             if !result.written {
                 writeln!(
                     report,
@@ -663,7 +663,7 @@ fn plan_json(plan: &SyncPlan) -> serde_json::Value {
     })
 }
 
-fn print_plan(out: &mut impl Write, plan: &SyncPlan) -> std::io::Result<()> {
+fn print_plan(out: &mut dyn Write, plan: &SyncPlan) -> std::io::Result<()> {
     for (mark, entries) in [
         ('+', &plan.added),
         ('~', &plan.changed),
@@ -726,6 +726,7 @@ mod tests {
     #[test]
     fn plan_escapes_terminal_controls() {
         let plan = SyncPlan {
+            needs_output: false,
             vault_folder: ".".into(),
             added: vec![rpm_core::FileManifestEntry {
                 path: "a\n\t\u{1b}[2J".into(),

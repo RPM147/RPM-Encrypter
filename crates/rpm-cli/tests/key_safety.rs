@@ -467,3 +467,28 @@ fn full_rekey_recovery_publication_failure_preserves_the_new_words() {
     )
     .unwrap();
 }
+
+#[test]
+fn full_rekey_allows_an_empty_folder() {
+    let d = tempfile::tempdir().unwrap();
+    let vault = d.path().join("empty.vault");
+    let folder = d.path().join("docs");
+    fs::create_dir(&folder).unwrap();
+    rpm_storage::encrypt_sources_v5(
+        &[folder],
+        &vault,
+        b"old",
+        &EncryptOptions {
+            kdf: KdfParams::fast_test(),
+            ..Default::default()
+        },
+        Arc::new(|_, _| {}),
+        Arc::default(),
+        |_| {},
+    )
+    .unwrap();
+    let (out, _) = rekey(&vault, &["--full", "--json"], "old\nnext\n", 0);
+    let json: serde_json::Value = serde_json::from_str(&out).unwrap();
+    assert_eq!(json["written"], true);
+    assert_eq!(json["total_files"], 0);
+}

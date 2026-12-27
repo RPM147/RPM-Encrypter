@@ -48,7 +48,7 @@ fn single_char(mut iter: impl Iterator<Item = char>) -> Option<char> {
 }
 
 #[cfg(windows)]
-fn fold_windows_char(c: char) -> char {
+pub(crate) fn fold_windows_char(c: char) -> char {
     match single_char(c.to_lowercase()) {
         Some(low) if low != c && single_char(low.to_uppercase()) == Some(c) => low,
         _ => c,

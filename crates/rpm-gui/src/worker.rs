@@ -245,7 +245,7 @@ fn load_optional_keyfile(path: Option<&Path>) -> Result<Option<SecretKey>, Stora
     Ok(Some(hash_keyfile_reader(&mut f)?))
 }
 
-fn keyfile_error_msg(err: &StorageError, lang: AppLanguage) -> String {
+pub(crate) fn keyfile_error_msg(err: &StorageError, lang: AppLanguage) -> String {
     match lang {
         AppLanguage::Tr => format!("Anahtar dosyası hatası: {err}"),
         AppLanguage::En => format!("Keyfile error: {err}"),
@@ -723,17 +723,41 @@ fn append_encrypt_notes(
     status: &mut String,
     skipped: &AtomicUsize,
     renamed: Option<String>,
+    content_bytes: u64,
+    hidden_bytes: u64,
     lang: AppLanguage,
+    mut log: impl FnMut(String),
 ) -> bool {
     let skipped = skipped.load(Ordering::Relaxed);
     if skipped > 0 {
         let label = crate::i18n::strings(lang).upd_skipped;
         status.push_str(&format!(". {label}: {skipped}"));
     }
-    if let Some(note) = &renamed {
+    let mut warning = skipped > 0;
+    if let Some(note) = renamed {
         status.push_str(&format!(". {note}"));
+        // The next job in the queue replaces the status at once.
+        log(note);
+        warning = true;
     }
-    skipped > 0 || renamed.is_some()
+    warning |= append_large_vault_note(status, content_bytes.max(hidden_bytes), lang, log);
+    warning
+}
+
+fn append_large_vault_note(
+    status: &mut String,
+    bytes: u64,
+    lang: AppLanguage,
+    log: impl FnOnce(String),
+) -> bool {
+    if !rpm_storage::too_large_for_old_versions(bytes) {
+        return false;
+    }
+    let note = crate::i18n::strings(lang).large_vault_note;
+    status.push('\n');
+    status.push_str(note);
+    log(note.into());
+    true
 }
 
 fn format_safety_error(err: StorageError, overlap: bool, lang: AppLanguage) -> String {
@@ -1317,11 +1341,17 @@ pub(crate) fn spawn_encrypt_scoped_with_keyfile_hash(
                         keys_match,
                     );
                 }
-                if let Some(note) = &renamed {
-                    // The next job in the queue replaces the status at once.
-                    send_scoped(&tx, &ctx, scope, WorkerUpdate::Log(note.clone()));
-                }
-                let notes = append_encrypt_notes(&mut status, &skipped, renamed, lang);
+                let notes = append_encrypt_notes(
+                    &mut status,
+                    &skipped,
+                    renamed,
+                    meta.original_size,
+                    0,
+                    lang,
+                    |note| {
+                        send_scoped(&tx, &ctx, scope, WorkerUpdate::Log(note));
+                    },
+                );
                 send_scoped(
                     &tx,
                     &ctx,
@@ -1825,11 +1855,17 @@ pub(crate) fn spawn_encrypt_hidden_scoped_with_keyfile_hashes(
                         keys_match,
                     );
                 }
-                if let Some(note) = &renamed {
-                    // The next job in the queue replaces the status at once.
-                    send_scoped(&tx, &ctx, scope, WorkerUpdate::Log(note.clone()));
-                }
-                let notes = append_encrypt_notes(&mut status, &skipped, renamed, lang);
+                let notes = append_encrypt_notes(
+                    &mut status,
+                    &skipped,
+                    renamed,
+                    decoy_meta.original_size,
+                    hidden_meta.original_size,
+                    lang,
+                    |note| {
+                        send_scoped(&tx, &ctx, scope, WorkerUpdate::Log(note));
+                    },
+                );
                 send_scoped(
                     &tx,
                     &ctx,
@@ -4109,6 +4145,36 @@ mod tests {
     use rpm_storage::encrypt_sources_v5_with_threads_and_wipe_plan;
 
     #[test]
+    fn encryption_notes_use_final_content_size() {
+        for lang in [AppLanguage::En, AppLanguage::Tr] {
+            let limit = 64 << 30;
+            for (outer, hidden, expected) in [
+                (limit, 0, false),
+                (limit + 1, 0, true),
+                (limit, limit, false),
+                (1, limit + 1, true),
+                (limit + 1, 1, true),
+            ] {
+                let mut status = String::new();
+                let mut logs = vec![];
+                let warned = append_encrypt_notes(
+                    &mut status,
+                    &AtomicUsize::new(0),
+                    None,
+                    outer,
+                    hidden,
+                    lang,
+                    |note| logs.push(note),
+                );
+                let note = crate::i18n::strings(lang).large_vault_note;
+                assert_eq!(warned, expected);
+                assert_eq!(status.contains(note), expected);
+                assert_eq!(logs.iter().any(|line| line == note), expected);
+            }
+        }
+    }
+
+    #[test]
     fn split_backup_warning_precedes_rekey_done_in_both_languages() {
         let dir = tempfile::tempdir().unwrap();
         let src = dir.path().join("src");
@@ -4931,9 +4997,19 @@ pub(crate) fn spawn_update_scoped(
     spawn_guarded_worker(tx.clone(), ctx.clone(), scope, lang, move || {
         let send = |msg| send_scoped(&tx, &ctx, scope, msg);
         let s = crate::i18n::strings(lang);
+        let fresh = matches!(request.words, UpdateWords::Fresh(_));
+        let failure = |mut message: String| {
+            if fresh {
+                message.push('\n');
+                message.push_str(s.upd_invalid_words);
+                WorkerUpdate::FreshWordsError(message)
+            } else {
+                WorkerUpdate::Error(message)
+            }
+        };
         let keyfile = match load_optional_keyfile(request.keyfile.as_deref()) {
             Ok(key) => key,
-            Err(e) => return send(WorkerUpdate::Error(keyfile_error_msg(&e, lang))),
+            Err(e) => return send(failure(keyfile_error_msg(&e, lang))),
         };
         let auth = match &request.words {
             UpdateWords::Unlock(key) => Auth::RecoveryKey(key),
@@ -4958,7 +5034,7 @@ pub(crate) fn spawn_update_scoped(
             UpdateWords::Generate if request.previewing() => {
                 rpm_storage::UpdateRecoveryMode::GenerateFresh
             }
-            UpdateWords::Generate => return send(WorkerUpdate::Error(s.status_cancelled.into())),
+            UpdateWords::Generate => return send(failure(s.status_cancelled.into())),
         };
         let changed = std::cell::Cell::new(false);
         let confirm;
@@ -4977,16 +5053,14 @@ pub(crate) fn spawn_update_scoped(
                 if let Some(path) = new_keyfile {
                     if let Err(e) = rpm_storage::workflow::check_rekey_keyfile(&request.vault, path)
                     {
-                        return send(WorkerUpdate::Error(rekey_failure(&e, lang, true)));
+                        return send(failure(rekey_failure(&e, lang, true)));
                     }
                     if new_keyfile == &request.keyfile {
                         opts.output_keyfile_hash = keyfile.as_ref();
                     } else {
                         new_hash = match load_optional_keyfile(Some(path)) {
                             Ok(key) => key,
-                            Err(e) => {
-                                return send(WorkerUpdate::Error(keyfile_error_msg(&e, lang)))
-                            }
+                            Err(e) => return send(failure(keyfile_error_msg(&e, lang))),
                         };
                         opts.output_keyfile_hash = new_hash.as_ref();
                     }
@@ -5000,7 +5074,7 @@ pub(crate) fn spawn_update_scoped(
                 if let Some(path) = &request.keyfile {
                     if let Err(e) = rpm_storage::workflow::check_rekey_keyfile(&request.vault, path)
                     {
-                        return send(WorkerUpdate::Error(e.to_string()));
+                        return send(failure(e.to_string()));
                     }
                 }
                 opts.sync = Some(rpm_storage::SyncSource {
@@ -5039,6 +5113,7 @@ pub(crate) fn spawn_update_scoped(
         opts.on_low_space = Some(&on_low_space);
         let outcome = if request.previewing() {
             match rpm_storage::preview_sync(&opts) {
+                Ok(plan) if plan.needs_output => return send(failure(s.sync_needs_output.into())),
                 Ok(plan) => {
                     let prompt = (!plan.is_empty()).then(|| {
                         Box::new(SyncPrompt {
@@ -5057,9 +5132,9 @@ pub(crate) fn spawn_update_scoped(
         let result = match outcome {
             Ok(result) if !result.written => return send(WorkerUpdate::SyncPreview(None)),
             Ok(result) => result,
-            Err(_) if changed.get() => return send(WorkerUpdate::Error(s.sync_changed.into())),
+            Err(_) if changed.get() => return send(failure(s.sync_changed.into())),
             Err(e) if is_storage_cancelled(&e) || cancel.load(Ordering::Relaxed) => {
-                return send(WorkerUpdate::Error(cancelled_status_msg(lang)))
+                return send(failure(cancelled_status_msg(lang)))
             }
             Err(StorageError::Crypto(CryptoError::ExpensiveKdf {
                 memory_kib,
@@ -5076,8 +5151,8 @@ pub(crate) fn spawn_update_scoped(
                     retry: ExpensiveKdfRetry::Update(Box::new(request)),
                 }))
             }
-            Err(err) if full => return send(WorkerUpdate::Error(rekey_failure(&err, lang, true))),
-            Err(err) => return send(WorkerUpdate::Error(err.to_string())),
+            Err(err) if full => return send(failure(rekey_failure(&err, lang, true))),
+            Err(err) => return send(failure(err.to_string())),
         };
         log_unmatched_excludes(&request.filter, lang, &tx, &ctx, scope);
         // The vault is committed. Even a failed readback or cancelled wipe must
@@ -5128,11 +5203,10 @@ pub(crate) fn spawn_update_scoped(
                 result.total_files
             ),
         };
-        let mut summary = format!("{status}\n{counts}\n{}", result.output_path.display());
-        if !full && rpm_storage::too_large_for_old_versions(result.content_bytes) {
-            summary = format!("{summary}\n{}", s.large_vault_note);
-            send(WorkerUpdate::Log(s.large_vault_note.into()));
-        }
+        append_large_vault_note(&mut status, result.content_bytes, lang, |note| {
+            send(WorkerUpdate::Log(note))
+        });
+        let summary = format!("{status}\n{counts}\n{}", result.output_path.display());
         send(WorkerUpdate::UpdateDone {
             sync: result.sync.is_some(),
             summary,

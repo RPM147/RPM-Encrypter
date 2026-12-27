@@ -547,6 +547,7 @@ pub enum WorkerUpdate {
     },
     ExpensiveKdfRequired(ExpensiveKdfPrompt),
     Error(String),
+    FreshWordsError(String),
     /// Epoch- and job-fenced wrapper emitted by GUI-owned background workers so
     /// stale updates from cancelled/abandoned workers or cleared sessions are
     /// discarded deterministically in `RpmApp::drain_updates`.
@@ -603,6 +604,12 @@ pub enum ExpensiveKdfRetry {
         new_keyfile: Option<PathBuf>,
         new_kdf: KdfParams,
     },
+}
+
+impl ExpensiveKdfRetry {
+    pub(crate) fn fresh_words(&self) -> bool {
+        matches!(self, Self::Update(request) if matches!(request.words, UpdateWords::Fresh(_)))
+    }
 }
 
 impl std::fmt::Debug for ExpensiveKdfRetry {
@@ -2797,6 +2804,14 @@ impl AppState {
         }
     }
 
+    pub(crate) fn cancel_kdf_prompt(&mut self) -> bool {
+        let Some(prompt) = self.expensive_kdf_prompt.take() else {
+            return false;
+        };
+        self.set_status(self.strings().cancelled(prompt.retry.fresh_words()), false);
+        true
+    }
+
     pub fn dismiss_modals(&mut self) -> bool {
         let had_pending = self.inspect.preview_pending.is_some();
         let mut closed = self.clear_preview_and_busy();
@@ -2808,19 +2823,15 @@ impl AppState {
             self.show_shell_install_modal = false;
             closed = true;
         }
-        if self.expensive_kdf_prompt.take().is_some() {
-            let msg = self.strings().status_cancelled;
-            self.set_status(msg, false);
-            closed = true;
-        }
-        if self.update.recovery_prompt.take().is_some() || self.update.sync_prompt.take().is_some()
-        {
-            self.set_status(self.strings().status_cancelled, false);
-            closed = true;
-        }
         if self.encrypt.recovery_prompt.take().is_some() {
             let msg = self.strings().status_enc_cancelled;
             self.set_status(msg, false);
+            closed = true;
+        }
+        closed |= self.cancel_kdf_prompt();
+        let fresh = self.update.recovery_prompt.take().is_some();
+        if fresh || self.update.sync_prompt.take().is_some() {
+            self.set_status(self.strings().cancelled(fresh), false);
             closed = true;
         }
         closed

@@ -175,7 +175,13 @@ fn full_rekey_changes_credentials_preserves_files_and_inspect_form() {
         }
         if mode == "fixed" {
             assert!(app.state.is_error);
-            assert_eq!(app.state.status, app.state.strings().rek_full_unsupported);
+            assert_eq!(
+                app.state.status,
+                format!(
+                    "{}\n{INVALID_WORDS}",
+                    app.state.strings().rek_full_unsupported
+                )
+            );
             assert_eq!(fs::read(&vault).unwrap(), before);
             continue;
         }
@@ -291,7 +297,10 @@ fn sync_compares_then_applies_only_the_approved_plan() {
         assert!(app.state.expensive_kdf_prompt.is_none());
         if drift {
             assert!(app.state.is_error);
-            assert_eq!(app.state.status, app.state.strings().sync_changed);
+            assert_eq!(
+                app.state.status,
+                format!("{}\n{INVALID_WORDS}", app.state.strings().sync_changed)
+            );
             assert_eq!(fs::read(&vault).unwrap(), before);
             fs::remove_file(folder.join("extra")).unwrap();
             continue;
@@ -373,6 +382,7 @@ fn sync_noop_error_cancel_and_session_cleanup() {
     assert!(!app.state.update.confirming());
     preview(&ctx, &mut app, "wrong");
     assert!(app.state.is_error && !app.state.update.confirming());
+    assert!(!app.state.status.contains(INVALID_WORDS));
     fs::write(folder.join("two"), "new").unwrap();
     app.state.inspect.password = "unlock".into();
     let job = update::prepare(&mut app.state).unwrap().unwrap();
@@ -462,4 +472,172 @@ fn sync_with_recovery_goes_straight_from_plan_to_update() {
     assert!(
         matches!(&job.kind, UpdateKind::Edit { removals, .. } if removals.as_slice() == ["docs/two"])
     );
+}
+
+const INVALID_WORDS: &str = "The new 24 words are not valid. The vault was not changed.";
+
+#[test]
+fn stealth_sync_needs_output_before_any_prompt() {
+    let ctx = egui::Context::default();
+    let dir = tempfile::tempdir().unwrap();
+    let vault = dir.path().join("opaque");
+    let folder = dir.path().join("docs");
+    fs::create_dir(&folder).unwrap();
+    fs::write(folder.join("one"), "old").unwrap();
+    let mut app = create(
+        &vault,
+        folder.clone(),
+        &EncryptOptions {
+            stealth: true,
+            kdf: rpm_core::STEALTH_KDF_PARAMS,
+            ..Default::default()
+        },
+    );
+    app.state.update.sync = true;
+    app.state.update.sync_folder = folder.display().to_string();
+    for lang in [AppLanguage::En, AppLanguage::Tr] {
+        app.state.set_language(lang);
+        preview(&ctx, &mut app, "unlock");
+        assert!(
+            app.state.is_error && !app.state.update.confirming(),
+            "{}",
+            app.state.status
+        );
+        assert!(app
+            .state
+            .status
+            .contains(&format!("\"{}\"", app.state.strings().upd_output)));
+        assert!(!app.state.status.contains(INVALID_WORDS));
+        fs::write(folder.join("new"), "new").unwrap();
+    }
+}
+
+#[test]
+fn full_rekey_checks_paths_before_taking_form() {
+    let ctx = egui::Context::default();
+    let dir = tempfile::tempdir().unwrap();
+    let vault = dir.path().join("a.vault");
+    let output = dir.path().join("taken");
+    let missing = dir.path().join("missing");
+    let empty = dir.path().join("empty");
+    fs::write(&empty, []).unwrap();
+    fs::write(&vault, "vault").unwrap();
+    fs::write(&output, "existing").unwrap();
+    for (out, old, new) in [
+        (Some(&output), None, None),
+        (None, Some(&missing), None),
+        (None, None, Some(&missing)),
+        (None, Some(&vault), None),
+        (None, None, Some(&vault)),
+        (None, Some(&empty), None),
+        (None, None, Some(&empty)),
+    ] {
+        let mut app = isolated_app();
+        app.state.set_language(AppLanguage::En);
+        let r = &mut app.state.rekey;
+        r.vault_path = vault.display().to_string();
+        r.output_path = out.map(|p| p.display().to_string()).unwrap_or_default();
+        r.full = true;
+        r.current_password = "unlock".into();
+        r.new_password = "changed".into();
+        r.confirm_password = "changed".into();
+        r.allow_weak_new_password = true;
+        r.keep_same_keyfile = false;
+        r.current_keyfile = old.cloned();
+        r.new_keyfile = new.cloned();
+        rekey::start(&ctx, &mut app.state, &app.tx, &app.cancel);
+        assert!(app.state.is_error && !app.state.busy && !app.state.update.confirming());
+        if old == Some(&empty) || new == Some(&empty) {
+            let error = rpm_core::hash_keyfile_reader(&mut std::io::empty())
+                .err()
+                .unwrap();
+            assert_eq!(app.state.status, format!("Keyfile error: {error}"));
+        }
+        let r = &app.state.rekey;
+        assert_eq!(r.current_password, "unlock");
+        assert_eq!(r.new_password, "changed");
+        assert_eq!(r.confirm_password, "changed");
+        assert_eq!(r.current_keyfile.as_ref(), old);
+        assert_eq!(r.new_keyfile.as_ref(), new);
+    }
+}
+
+#[test]
+fn fresh_words_are_invalid_on_failure_or_cancellation() {
+    let ctx = egui::Context::default();
+    let dir = tempfile::tempdir().unwrap();
+    let vault = dir.path().join("a.vault");
+    let file = dir.path().join("file");
+    let extra = dir.path().join("extra");
+    fs::write(&file, "old").unwrap();
+    fs::write(&extra, "new").unwrap();
+    let mut app = create(
+        &vault,
+        file,
+        &EncryptOptions {
+            kdf: expensive(),
+            ..Default::default()
+        },
+    );
+    let before = fs::read(&vault).unwrap();
+    for action in [
+        "dialog", "both", "cancel", "keyfile", "kdf", "wrong", "success",
+    ] {
+        app.state.inspect.password = if action == "wrong" { "wrong" } else { "unlock" }.into();
+        app.state.update.add_sources = vec![extra.clone()];
+        assert!(update::prepare(&mut app.state).unwrap().is_none());
+        let pending = app.state.update.recovery_prompt.as_mut().unwrap();
+        if action == "both" {
+            app.state.encrypt.recovery_prompt = Some(crate::state::RecoveryPrompt {
+                phrase: String::new(),
+                entropy: rpm_core::generate_recovery_entropy(),
+                confirmed: false,
+                queue_after_confirm: false,
+                planned_output: None,
+                share_threshold: 2,
+                share_total: 3,
+                share_status: None,
+                share_status_error: false,
+            });
+        }
+        if matches!(action, "dialog" | "both") {
+            assert!(app.state.dismiss_modals());
+            assert!(app.state.encrypt.recovery_prompt.is_none());
+        } else {
+            pending.prompt.confirmed = true;
+            let mut job = update::take_confirmed(&mut app.state).unwrap();
+            if action == "keyfile" {
+                job.keyfile = Some(dir.path().join("missing"));
+            }
+            update::launch(&ctx, &mut app.state, &app.tx, &app.cancel, job);
+            if action == "cancel" {
+                app.request_cancel();
+            }
+            wait(&ctx, &mut app);
+            if action == "kdf" {
+                assert!(app.state.dismiss_modals());
+            } else if matches!(action, "wrong" | "success") {
+                approve_kdf(&ctx, &mut app);
+            }
+        }
+        if action == "success" {
+            assert!(!app.state.is_error && !app.state.status.contains(INVALID_WORDS));
+            assert_ne!(fs::read(&vault).unwrap(), before);
+        } else {
+            assert_eq!(fs::read(&vault).unwrap(), before);
+            assert!(
+                app.state.status.ends_with(INVALID_WORDS),
+                "{action}: {}",
+                app.state.status
+            );
+            if matches!(action, "dialog" | "both" | "cancel" | "kdf") {
+                assert!(app
+                    .state
+                    .status
+                    .starts_with(app.state.strings().status_cancelled));
+            } else {
+                assert!(app.state.is_error);
+            }
+        }
+    }
 }

@@ -541,9 +541,24 @@ impl RpmApp {
             } else {
                 p.text
             };
-            let text = egui::RichText::new(&card.text).color(color);
-            ui.add(egui::Label::new(text).truncate())
-                .on_hover_text(&card.text);
+            let line = |ui: &mut egui::Ui, text: egui::RichText| {
+                ui.add(egui::Label::new(text.color(color)).truncate())
+                    .on_hover_text(&card.text);
+            };
+            let Some((first, second)) = card.text.split_once('\n') else {
+                return line(ui, egui::RichText::new(&card.text));
+            };
+            let gap = 2.0;
+            let height = ui.text_style_height(&egui::TextStyle::Body)
+                + ui.text_style_height(&egui::TextStyle::Small)
+                + gap;
+            let size = vec2(ui.available_width(), height);
+            let layout = egui::Layout::top_down(egui::Align::Min);
+            ui.allocate_ui_with_layout(size, layout, |ui| {
+                ui.spacing_mut().item_spacing.y = gap;
+                line(ui, egui::RichText::new(first));
+                line(ui, egui::RichText::new(second).small());
+            });
         });
     }
 
@@ -948,6 +963,43 @@ mod tests {
             heights.push(app.last_status_bar_height);
         }
         assert!(heights[30..].iter().all(|h| *h == CARD_HEIGHT + 16.0));
+    }
+
+    #[test]
+    fn the_second_line_of_a_message_is_readable_in_the_smallest_window() {
+        for s in [&i18n::TR, &i18n::EN] {
+            let ctx = egui::Context::default();
+            crate::fonts::configure_test_fonts(&ctx, true);
+            let mut app = isolated_app();
+            let reason = "a reason that is far too long for the width of this window ".repeat(3);
+            let text = format!("{reason}\n{}", s.upd_invalid_words);
+            app.state.set_status(text, true);
+            let mut seen = Vec::new();
+            for frame in 0..60 {
+                let input = egui::RawInput {
+                    time: Some(f64::from(frame) / 60.0),
+                    screen_rect: Some(Rect::from_min_size(pos2(0.0, 0.0), vec2(573.0, 373.0))),
+                    ..Default::default()
+                };
+                let mut out = ctx.run_ui(input, |ui| app.render_ui(ui));
+                out.textures_delta.clear();
+                seen.clear();
+                for shape in &out.shapes {
+                    if let egui::Shape::Text(t) = &shape.shape {
+                        let glyphs = t.galley.rows.iter().flat_map(|row| row.glyphs.iter());
+                        let shown: String = glyphs.map(|g| g.chr).collect();
+                        let bottom = t.pos.y + t.galley.rect.bottom();
+                        seen.push((shown, bottom <= shape.clip_rect.bottom()));
+                    }
+                }
+            }
+            let (words, _) = s.upd_invalid_words.split_once(". ").unwrap();
+            assert!(
+                seen.iter().any(|(t, whole)| *whole && t.starts_with(words)),
+                "{seen:?}"
+            );
+            assert_eq!(app.last_status_bar_height, CARD_HEIGHT + 16.0);
+        }
     }
 
     #[test]

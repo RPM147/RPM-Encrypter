@@ -646,7 +646,7 @@ pub(crate) fn recovery_modal(
     );
     if actions.cancel {
         state.update.recovery_prompt = None;
-        state.set_status(s.status_cancelled, false);
+        state.set_status(s.cancelled(true), false);
         return;
     }
     let lang = state.config.language;
@@ -790,6 +790,7 @@ mod tests {
         };
         let mut state = AppState::from_config(Default::default(), None);
         let plan = rpm_storage::SyncPlan {
+            needs_output: false,
             vault_folder: ".".into(),
             removed: vec![entry("gone")],
             changed: vec![entry("edited")],

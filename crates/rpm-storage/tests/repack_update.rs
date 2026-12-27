@@ -1271,6 +1271,26 @@ fn sync_keeps_files_whose_folder_became_a_link_even_after_approval() {
 
 #[cfg(unix)]
 #[test]
+fn sync_skips_an_excluded_unreadable_folder() {
+    use std::os::unix::fs::PermissionsExt;
+    let d = tempfile::tempdir().unwrap();
+    let v = d.path().join("v");
+    let folder = d.path().join("local");
+    let private = folder.join("private");
+    write(private.join("a"), "data");
+    create(&v, std::slice::from_ref(&folder), &options());
+    write(folder.join("new"), "add");
+    let mut opts = sync(&v, &folder, None);
+    opts.filter.exclude_patterns.push("private/".into());
+    fs::set_permissions(&private, fs::Permissions::from_mode(0o000)).unwrap();
+    let result = update_vault_v5(opts);
+    fs::set_permissions(&private, fs::Permissions::from_mode(0o700)).unwrap();
+    assert_eq!(result.unwrap().sync.unwrap().kept, 1);
+    assert_eq!(read(&v, pw(b"pw"), "local/private/a"), b"data");
+}
+
+#[cfg(unix)]
+#[test]
 fn sync_stops_at_an_unreadable_folder() {
     use std::os::unix::fs::PermissionsExt;
     let d = tempfile::tempdir().unwrap();
@@ -1370,4 +1390,269 @@ fn stealth_full_rotation_ignores_proposed_kdf() {
         info(&out, pw(b"pw")),
         Err(CryptoError::AuthenticationFailed)
     ));
+}
+
+#[cfg(windows)]
+#[test]
+fn sync_keeps_distinct_windows_names() {
+    for excluded in [false, true] {
+        let d = tempfile::tempdir().unwrap();
+        let v = d.path().join("v");
+        let folder = d.path().join("docs");
+        let pairs = [
+            ("\u{212a}.txt", "k.txt"),
+            ("\u{212b}.txt", "å.txt"),
+            ("İ.txt", "i\u{307}.txt"),
+        ];
+        for (old, _) in pairs {
+            write(folder.join(old), "old");
+        }
+        create(&v, std::slice::from_ref(&folder), &options());
+        let mut opts = sync(&v, &folder, None);
+        for (old, new) in pairs {
+            if excluded {
+                fs::remove_file(folder.join(old)).unwrap();
+                opts.filter.exclude_patterns.push(old.into());
+            }
+            write(folder.join(new), "new");
+        }
+        let plan = update_vault_v5(opts).unwrap().sync.unwrap();
+        assert!(plan.removed.is_empty());
+        assert_eq!(plan.kept, if excluded { 3 } else { 0 });
+        for (old, new) in pairs {
+            assert_eq!(read(&v, pw(b"pw"), &format!("docs/{old}")), b"old");
+            assert_eq!(read(&v, pw(b"pw"), &format!("docs/{new}")), b"new");
+        }
+    }
+}
+
+#[cfg(windows)]
+#[test]
+fn sync_does_not_select_a_distinct_windows_root() {
+    let d = tempfile::tempdir().unwrap();
+    let v = d.path().join("v");
+    let folder = d.path().join("\u{212a}");
+    write(folder.join("a"), "old");
+    create(&v, &[folder], &options());
+    let other = d.path().join("k");
+    write(other.join("b"), "new");
+    assert!(preview_sync(&sync(&v, &other, None)).is_err());
+}
+
+#[cfg(windows)]
+#[test]
+fn sync_excluded_case_rename_is_a_collision() {
+    let d = tempfile::tempdir().unwrap();
+    let v = d.path().join("v");
+    let folder = d.path().join("docs");
+    let old = write(folder.join("README.txt"), "old");
+    create(&v, std::slice::from_ref(&folder), &options());
+    let before = fs::read(&v).unwrap();
+    fs::rename(old, folder.join("readme.txt")).unwrap();
+    let mut opts = sync(&v, &folder, None);
+    opts.filter.exclude_patterns.push("README.txt".into());
+    let err = update_vault_v5(opts).unwrap_err();
+    assert!(err.to_string().contains("same name"), "{err}");
+    assert_eq!(fs::read(&v).unwrap(), before);
+    let result = update_vault_v5(sync(&v, &folder, None)).unwrap();
+    assert_eq!(result.sync.unwrap().removed[0].path, "docs/README.txt");
+    assert_eq!(
+        info(&v, pw(b"pw")).unwrap().metadata.files[0].path,
+        "docs/readme.txt"
+    );
+}
+
+#[cfg(windows)]
+#[test]
+fn sync_rechecks_protected_rename_after_approval() {
+    let d = tempfile::tempdir().unwrap();
+    let v = d.path().join("v");
+    let folder = d.path().join("Photos");
+    write(folder.join("Sub/README"), "old");
+    create(&v, std::slice::from_ref(&folder), &options());
+    let before = fs::read(&v).unwrap();
+    fs::rename(folder.join("Sub"), folder.join("sub")).unwrap();
+    fs::rename(folder.join("sub/README"), folder.join("sub/readme")).unwrap();
+    let mut opts = sync(&v, &folder, None);
+    opts.filter.exclude_patterns.push("SUB/README".into());
+    let rename = |plan: &SyncPlan| {
+        assert_eq!(plan.removed[0].path, "Photos/Sub/README");
+        fs::rename(folder.join("sub"), folder.join("SUB")).unwrap();
+        true
+    };
+    opts.on_sync_plan = Some(&rename);
+    let err = update_vault_v5(opts).unwrap_err();
+    assert!(
+        err.to_string().contains("folder changed after scan"),
+        "{err}"
+    );
+    assert_eq!(fs::read(&v).unwrap(), before);
+}
+
+#[cfg(windows)]
+#[test]
+fn sync_respects_inner_rules_after_nested_case_renames() {
+    let d = tempfile::tempdir().unwrap();
+    let v = d.path().join("v");
+    let folder = d.path().join("Photos");
+    let secret = write(folder.join("A/B/secret.dat"), "keep");
+    create(&v, std::slice::from_ref(&folder), &options());
+    fs::remove_file(secret).unwrap();
+    fs::rename(folder.join("A"), folder.join("a")).unwrap();
+    fs::rename(folder.join("a/B"), folder.join("a/b")).unwrap();
+    write(folder.join("a/.rpmignore"), "B/*.dat");
+    write(folder.join("a/b/new"), "new");
+    let plan = update_vault_v5(sync(&v, &folder, None))
+        .unwrap()
+        .sync
+        .unwrap();
+    assert_eq!(plan.kept, 1);
+    assert!(plan.removed.is_empty());
+    assert_eq!(read(&v, pw(b"pw"), "Photos/A/B/secret.dat"), b"keep");
+}
+
+#[cfg(windows)]
+#[test]
+fn sync_protects_a_file_replaced_by_an_excluded_directory() {
+    let d = tempfile::tempdir().unwrap();
+    let v = d.path().join("v");
+    let folder = d.path().join("Photos");
+    let file = write(folder.join("Sub/foo"), "keep");
+    create(&v, std::slice::from_ref(&folder), &options());
+    let before = fs::read(&v).unwrap();
+    fs::remove_file(file).unwrap();
+    fs::rename(folder.join("Sub"), folder.join("sub")).unwrap();
+    fs::create_dir(folder.join("sub/foo")).unwrap();
+    write(folder.join(".rpmignore"), "Sub/foo/");
+    write(folder.join("new"), "new");
+    let plan = preview_sync(&sync(&v, &folder, None)).unwrap();
+    assert_eq!(plan.kept, 1);
+    assert!(plan.removed.is_empty());
+    let err = update_vault_v5(sync(&v, &folder, None)).unwrap_err();
+    assert!(err.to_string().contains("same name"), "{err}");
+    assert_eq!(fs::read(&v).unwrap(), before);
+}
+
+#[cfg(windows)]
+#[test]
+fn sync_distinguishes_present_and_gone_under_renamed_folders() {
+    for (rule, name, present, kept) in [
+        ("*.tmp", "ok.tmp", true, false),
+        ("*.tmp", "ok.tmp", false, false),
+        ("Sub/*.dat", "x.dat", true, false),
+        ("Sub/*.dat", "x.dat", false, true),
+        ("Sub/", "x.dat", true, false),
+        ("Sub/", "x.dat", false, true),
+    ] {
+        let d = tempfile::tempdir().unwrap();
+        let v = d.path().join("v");
+        let folder = d.path().join("Photos");
+        let file = write(folder.join("Sub").join(name), "old");
+        create(&v, std::slice::from_ref(&folder), &options());
+        fs::remove_file(file).unwrap();
+        fs::rename(folder.join("Sub"), folder.join("sub")).unwrap();
+        write(folder.join(".rpmignore"), rule);
+        if name == "ok.tmp" {
+            write(folder.join("sub/.rpmignore"), "!ok.tmp");
+        }
+        if present {
+            write(folder.join("sub").join(name), "new");
+        }
+        write(folder.join("other"), "other");
+        let plan = update_vault_v5(sync(&v, &folder, None))
+            .unwrap_or_else(|e| panic!("{rule}, present={present}: {e}"))
+            .sync
+            .unwrap();
+        assert_eq!(plan.kept, usize::from(kept), "{rule}, present={present}");
+        assert_eq!(plan.removed.len(), usize::from(!kept));
+        if present {
+            assert_eq!(read(&v, pw(b"pw"), &format!("Photos/sub/{name}")), b"new");
+        } else if kept {
+            assert_eq!(read(&v, pw(b"pw"), &format!("Photos/Sub/{name}")), b"old");
+        }
+    }
+}
+
+#[cfg(windows)]
+#[test]
+fn sync_uses_real_directory_spelling_for_ignore_rules() {
+    for (file, rule) in [
+        ("sub/.rpmignore", "*.dat"),
+        (".rpmignore", "sub/*.dat"),
+        (".rpmignore", "Sub/*.dat"),
+    ] {
+        let d = tempfile::tempdir().unwrap();
+        let v = d.path().join("v");
+        let folder = d.path().join("Photos");
+        let secret = write(folder.join("Sub/secret.dat"), "keep");
+        create(&v, std::slice::from_ref(&folder), &options());
+        fs::remove_file(secret).unwrap();
+        fs::rename(folder.join("Sub"), folder.join("sub")).unwrap();
+        write(folder.join(file), rule);
+        write(folder.join("sub/new"), "new");
+        let plan = update_vault_v5(sync(&v, &folder, None))
+            .unwrap()
+            .sync
+            .unwrap();
+        assert_eq!(plan.kept, 1, "{file}");
+        assert!(plan.removed.is_empty());
+        let out = d.path().join("out");
+        decrypt_vault_v5(&v, &out, pw(b"pw"), Arc::new(|_, _| {}), Arc::default()).unwrap();
+        assert_eq!(
+            fs::read(out.join("Photos/sub/secret.dat")).unwrap(),
+            b"keep"
+        );
+        assert_eq!(fs::read(out.join("Photos/sub/new")).unwrap(), b"new");
+    }
+}
+
+#[test]
+fn sync_rejects_same_size_edit_after_approval() {
+    let d = tempfile::tempdir().unwrap();
+    let v = d.path().join("v");
+    let folder = d.path().join("docs");
+    let file = write(folder.join("a"), "old");
+    create(&v, std::slice::from_ref(&folder), &options());
+    let before = fs::read(&v).unwrap();
+    fs::write(&file, "plan").unwrap();
+    let drift = |plan: &SyncPlan| {
+        let time = std::time::UNIX_EPOCH
+            + std::time::Duration::from_secs(plan.changed[0].modified_unix + 60);
+        fs::write(&file, "late").unwrap();
+        fs::File::options()
+            .write(true)
+            .open(&file)
+            .unwrap()
+            .set_modified(time)
+            .unwrap();
+        true
+    };
+    let mut opts = sync(&v, &folder, None);
+    opts.on_sync_plan = Some(&drift);
+    let err = update_vault_v5(opts).unwrap_err();
+    assert!(
+        err.to_string().contains("folder changed after scan"),
+        "{err}"
+    );
+    assert_eq!(fs::read(&v).unwrap(), before);
+    update_vault_v5(sync(&v, &folder, None)).unwrap();
+    assert_eq!(read(&v, pw(b"pw"), "docs/a"), b"late");
+}
+
+#[test]
+fn full_rotation_preserves_empty_directories() {
+    let d = tempfile::tempdir().unwrap();
+    let v = d.path().join("v");
+    let folder = d.path().join("docs");
+    fs::create_dir_all(folder.join("empty/nested")).unwrap();
+    create(&v, &[folder], &options());
+    let mut opts = VaultUpdateOptions::new(&v, pw(b"pw"));
+    opts.reencrypt = true;
+    opts.output_password = Some(b"new");
+    let result = update_vault_v5(opts).unwrap();
+    assert!(result.written);
+    assert_eq!(result.total_files, 0);
+    let out = d.path().join("out");
+    decrypt_vault_v5(&v, &out, pw(b"new"), Arc::new(|_, _| {}), Arc::default()).unwrap();
+    assert!(out.join("docs/empty/nested").is_dir());
 }

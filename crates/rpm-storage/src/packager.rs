@@ -254,6 +254,14 @@ fn sorted_children(
     Ok(children)
 }
 
+fn modified_unix(meta: &fs::Metadata) -> u64 {
+    meta.modified()
+        .ok()
+        .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
+        .map(|d| d.as_secs())
+        .unwrap_or(0)
+}
+
 #[allow(clippy::too_many_arguments)]
 fn collect_recursive(
     root: &Path,
@@ -339,16 +347,10 @@ fn collect_recursive(
                 limits.max_total_bytes
             )));
         }
-        let mtime = meta
-            .modified()
-            .ok()
-            .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
-            .map(|d| d.as_secs())
-            .unwrap_or(0);
         entries.push(FileManifestEntry {
             path: arc_path.replace('\\', "/"),
             size: meta.len(),
-            modified_unix: mtime,
+            modified_unix: modified_unix(&meta),
         });
         return Ok(());
     }
@@ -833,8 +835,8 @@ struct PackState<'a, 'm> {
     total_bytes: u64,
     cancel: Option<&'a AtomicBool>,
     excluded: Option<&'a OutputExclusion>,
-    unchanged: Option<&'a HashSet<String>>,
-    expected_files: Option<&'a mut HashMap<&'m str, u64>>,
+    sync: Option<&'a crate::sync::Scan>,
+    expected_files: Option<&'a mut HashMap<&'m str, &'m FileManifestEntry>>,
     wipe_plan: Option<&'a mut PackedWipePlan>,
     on_skip: &'a mut dyn FnMut(&str),
     on_source_bytes: &'a mut dyn FnMut(u64),
@@ -871,8 +873,8 @@ fn append_recursive<W: Write>(
     }
     if meta.is_file() {
         if state
-            .unchanged
-            .is_some_and(|paths| paths.contains(arc_path))
+            .sync
+            .is_some_and(|scan| scan.unchanged.contains(arc_path))
         {
             return Ok(());
         }
@@ -905,10 +907,17 @@ fn append_recursive<W: Write>(
             )));
         }
         let file_len = fmeta.len();
+        let mut sync_mtime = None;
         if let Some(expected) = state.expected_files.as_deref_mut() {
             match expected.remove(arc_path) {
-                Some(manifest_len) if manifest_len == file_len => {}
-                Some(manifest_len) => {
+                Some(entry) if entry.size == file_len => {
+                    sync_mtime = state.sync.map(|_| entry.modified_unix);
+                    if sync_mtime.is_some_and(|mtime| mtime != modified_unix(&fmeta)) {
+                        return Err(crate::sync::changed(fs_path));
+                    }
+                }
+                Some(entry) => {
+                    let manifest_len = entry.size;
                     return Err(io::Error::new(
                         io::ErrorKind::InvalidData,
                         format!(
@@ -983,7 +992,11 @@ fn append_recursive<W: Write>(
         }
         // Detect concurrent file growth (#13): `file.take(file_len)` stops at `file_len`,
         // so check both final file metadata length and an explicit 1-byte EOF probe.
-        let final_len = finished_file.metadata()?.len();
+        let final_meta = finished_file.metadata()?;
+        if sync_mtime.is_some_and(|mtime| mtime != modified_unix(&final_meta)) {
+            return Err(crate::sync::changed(fs_path));
+        }
+        let final_len = final_meta.len();
         if final_len != file_len {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidData,
@@ -1237,10 +1250,10 @@ pub(crate) fn append_sources_filtered<W: Write>(
         None => assign_unique_roots(sources),
     };
     let mut plan = PackedWipePlan::default();
-    let mut expected_map: Option<HashMap<&str, u64>> = expected_manifest.map(|entries| {
+    let mut expected_map = expected_manifest.map(|entries| {
         entries
             .iter()
-            .map(|e| (e.path.as_str(), e.size))
+            .map(|e| (e.path.as_str(), e))
             .collect::<HashMap<_, _>>()
     });
     let mut state = PackState {
@@ -1252,7 +1265,7 @@ pub(crate) fn append_sources_filtered<W: Write>(
         total_bytes: 0,
         cancel,
         excluded,
-        unchanged: sync.map(|s| &s.unchanged),
+        sync,
         expected_files: expected_map.as_mut(),
         wipe_plan: capture_wipe_plan.then_some(&mut plan),
         on_skip: &mut on_skip,
@@ -2171,6 +2184,53 @@ mod tests {
         assert!(
             err3.to_string().contains("disappeared"),
             "expected disappeared-file error, got: {err3}"
+        );
+    }
+
+    #[test]
+    fn sync_checks_mtime_after_packing() {
+        use super::*;
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("file");
+        fs::write(&file, "data").unwrap();
+        let source = crate::SyncSource {
+            folder: dir.path(),
+            vault_folder: Some("."),
+        };
+        let auth = rpm_core::Auth::Password {
+            password: b"pw",
+            keyfile_hash: None,
+        };
+        let opts = crate::VaultUpdateOptions::new(dir.path(), auth);
+        let (scan, filter) = crate::sync::Scan::new(source, &opts, &HashMap::new()).unwrap();
+        let time =
+            UNIX_EPOCH + std::time::Duration::from_secs(scan.plan.added[0].modified_unix + 60);
+        let err = append_sources_filtered(
+            &filter,
+            &[],
+            &mut Builder::new(io::sink()),
+            "",
+            Some(&scan),
+            UnpackLimits::default(),
+            None,
+            None,
+            Some(&scan.plan.added),
+            false,
+            |_| Ok(true),
+            |_| {},
+            |_| {
+                File::options()
+                    .write(true)
+                    .open(&file)
+                    .unwrap()
+                    .set_modified(time)
+                    .unwrap();
+            },
+        )
+        .unwrap_err();
+        assert!(
+            err.to_string().contains("folder changed after scan"),
+            "{err}"
         );
     }
 

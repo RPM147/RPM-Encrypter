@@ -156,6 +156,7 @@ impl RpmApp {
                 }
                 other => other,
             };
+            let fresh_words_failed = matches!(msg, WorkerUpdate::FreshWordsError(_));
             match msg {
                 WorkerUpdate::Scoped { .. } => unreachable!("unwrapped above"),
                 WorkerUpdate::SourceScanDone { gen, outer, hidden } => {
@@ -535,6 +536,10 @@ impl RpmApp {
                         && self.is_active_job_cancelled()
                     {
                         self.finish_cancelled_done(false);
+                        if prompt.retry.fresh_words() {
+                            self.state
+                                .set_status(self.state.strings().cancelled(true), false);
+                        }
                         continue;
                     }
                     let was_queued = self.state.active_queue_job.take().is_some();
@@ -565,7 +570,7 @@ impl RpmApp {
                     };
                     self.state.set_status(status, false);
                 }
-                WorkerUpdate::Error(err) => {
+                WorkerUpdate::Error(err) | WorkerUpdate::FreshWordsError(err) => {
                     let was_queued = self.state.active_queue_job.take().is_some();
                     self.state.active_queue_job_kind = None;
                     let was_cancelled = self.is_active_job_cancelled();
@@ -583,7 +588,7 @@ impl RpmApp {
                         let msg = if err == s.repair_cancelled {
                             err
                         } else {
-                            s.status_cancelled.to_string()
+                            s.cancelled(fresh_words_failed)
                         };
                         self.state.set_status(msg, false);
                     } else {
@@ -1062,9 +1067,7 @@ impl RpmApp {
             (proceed_expensive_kdf, cancel_expensive_kdf) = clicks;
         }
         if cancel_expensive_kdf {
-            self.state.expensive_kdf_prompt = None;
-            let msg = self.state.strings().status_cancelled;
-            self.state.set_status(msg, false);
+            self.state.cancel_kdf_prompt();
         } else if proceed_expensive_kdf {
             if let Some(mut prompt) = self.state.expensive_kdf_prompt.take() {
                 for consent in prompt.approvals.iter_mut() {

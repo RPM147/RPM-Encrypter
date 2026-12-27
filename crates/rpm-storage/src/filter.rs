@@ -429,6 +429,11 @@ impl FrozenPathFilter {
             .collect()
     }
     pub fn excludes(&self, root: &Path, path: &Path, is_dir: bool) -> bool {
+        self.excludes_as(root, path, path, is_dir)
+    }
+
+    /// Within each scope, consult the vault spelling only if the current one has no answer.
+    pub(crate) fn excludes_as(&self, root: &Path, path: &Path, old: &Path, is_dir: bool) -> bool {
         if self.trees.is_empty() && self.explicit.is_empty() && self.preset.is_empty() {
             return false;
         }
@@ -439,20 +444,38 @@ impl FrozenPathFilter {
             return false;
         };
         let normalized = with_slashes(rel);
-        if let Some(v) = explicit_decision(&self.explicit, &normalized, is_dir) {
+        let old = (!std::ptr::eq(path, old) && path != old).then_some(old);
+        let previous = old
+            .and_then(|p| p.strip_prefix(root).ok())
+            .map(with_slashes);
+        if let Some(v) = explicit_decision(&self.explicit, &normalized, is_dir)
+            .or_else(|| explicit_decision(&self.explicit, previous.as_deref()?, is_dir))
+        {
             return v;
         }
         if let Some(tree) = self.trees.get(root) {
+            let mut old_parent = old;
             for parent in path.ancestors().skip(1).take_while(|p| p.starts_with(root)) {
+                old_parent = old_parent.and_then(Path::parent);
                 if let Some(rules) = tree.get(parent) {
-                    let local = with_slashes(path.strip_prefix(parent).unwrap());
-                    if let Some(v) = decision(rules, &local, is_dir) {
+                    let local = path.strip_prefix(parent).unwrap();
+                    let fallback = || {
+                        let other = old?.strip_prefix(old_parent?).ok()?;
+                        if other == local {
+                            return None;
+                        }
+                        decision(rules, &with_slashes(other), is_dir)
+                    };
+                    if let Some(v) = decision(rules, &with_slashes(local), is_dir).or_else(fallback)
+                    {
                         return v;
                     }
                 }
             }
         }
-        decision(&self.preset, &normalized, is_dir).unwrap_or(false)
+        decision(&self.preset, &normalized, is_dir)
+            .or_else(|| decision(&self.preset, previous.as_deref()?, is_dir))
+            .unwrap_or(false)
     }
 }
 
@@ -611,6 +634,51 @@ mod tests {
         assert!(!rows.matches("d.txt"));
         assert!(Glob::new(r"literal\*", false).matches("literal*"));
     }
+
+    #[test]
+    fn renamed_paths_prefer_current_spelling_within_each_scope() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path();
+        let sub = root.join("a");
+        fs::create_dir(&sub).unwrap();
+        fs::write(root.join(".rpmignore"), "*.tmp\n!a/b/outer\nA/B/outer").unwrap();
+        fs::write(
+            sub.join(".rpmignore"),
+            "B/old\n!B/keep.tmp\n!b/current\nB/current",
+        )
+        .unwrap();
+        let mut builder = PathFilterBuilder::new(&PathFilterConfig {
+            exclude_patterns: vec!["A/B/explicit".into(), "!a/b/both".into(), "A/B/both".into()],
+            use_dev_preset: true,
+            ..Default::default()
+        })
+        .unwrap();
+        builder.load_directory(root, root).unwrap();
+        builder.load_directory(root, &sub).unwrap();
+        let filter = builder.freeze();
+        for (name, excluded) in [
+            ("explicit", true),
+            ("both", false),
+            ("keep.tmp", false),
+            ("current", false),
+            ("outer", false),
+            ("old", true),
+            ("other.tmp", true),
+        ] {
+            assert_eq!(
+                filter.excludes_as(
+                    root,
+                    &root.join("a/b").join(name),
+                    &root.join("A/B").join(name),
+                    false
+                ),
+                excluded,
+                "{name}"
+            );
+        }
+        assert!(filter.excludes_as(root, &sub.join("Target"), &root.join("A/target"), true));
+    }
+
     #[test]
     fn bom_before_first_rule_or_comment() {
         let tmp = tempfile::tempdir().unwrap();

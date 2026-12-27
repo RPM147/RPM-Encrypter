@@ -1,5 +1,6 @@
 //! Change the password and the keyfile of a vault.
 
+use std::io::Read;
 use std::path::PathBuf;
 use std::sync::atomic::AtomicBool;
 use std::sync::{mpsc, Arc};
@@ -21,7 +22,7 @@ struct Request {
 
 /// Take the form if it is complete. Its passwords are gone from it afterwards.
 fn take_request(state: &mut AppState, s: &'static Strings) -> Result<Request, String> {
-    let vault = PathBuf::from(state.rekey.vault_path.trim());
+    let mut vault = PathBuf::from(state.rekey.vault_path.trim());
     if !vault.is_file() {
         return Err(crate::i18n::missing_vault(&vault, state.config.language));
     }
@@ -41,6 +42,31 @@ fn take_request(state: &mut AppState, s: &'static Strings) -> Result<Request, St
     } else {
         r.new_keyfile.clone()
     };
+    if r.full {
+        let output = r.output_path.trim();
+        let output = (!output.is_empty()).then(|| std::path::Path::new(output));
+        if output.is_none() {
+            vault = rpm_storage::replacement_path(&vault).map_err(|e| e.to_string())?;
+        }
+        rpm_storage::repack::validate_rebuild_paths(&vault, output, None, false)
+            .map_err(|e| e.to_string())?;
+        let keyfile_error = |err| worker::keyfile_error_msg(&err, state.config.language);
+        let changed_key = new_keyfile
+            .iter()
+            .filter(|_| new_keyfile != r.current_keyfile);
+        for path in r.current_keyfile.iter().chain(changed_key) {
+            rpm_storage::workflow::check_rekey_keyfile(&vault, path).map_err(keyfile_error)?;
+            let mut byte = Zeroizing::new([0u8; 1]);
+            let n = std::fs::File::open(path)
+                .and_then(|mut file| file.read(&mut *byte))
+                .map_err(|e| keyfile_error(e.into()))?;
+            if n == 0 {
+                return Err(keyfile_error(
+                    rpm_core::CryptoError::InvalidFormat("keyfile cannot be empty".into()).into(),
+                ));
+            }
+        }
+    }
     let request = Request {
         vault,
         old_password: Zeroizing::new(std::mem::take(&mut r.current_password)),
@@ -261,6 +287,8 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let vault = dir.path().join("a.vault");
         std::fs::write(&vault, b"test").unwrap();
+        let key = dir.path().join("key");
+        std::fs::write(&key, [42; 64]).unwrap();
         for lang in [AppLanguage::Tr, AppLanguage::En] {
             for bound in [true, false] {
                 let mut state = AppState::from_config(Default::default(), None);
@@ -273,9 +301,9 @@ mod tests {
                 r.new_password = "new".into();
                 r.confirm_password = "new".into();
                 r.allow_weak_new_password = true;
-                r.current_keyfile = (!bound).then(|| "old.key".into());
+                r.current_keyfile = (!bound).then(|| key.clone());
                 r.keep_same_keyfile = false;
-                r.new_keyfile = bound.then(|| "new.key".into());
+                r.new_keyfile = bound.then(|| key.clone());
                 start(
                     &egui::Context::default(),
                     &mut state,
@@ -293,6 +321,7 @@ mod tests {
                 );
                 page.click(s.btn_cancel);
                 assert!(!page.state.busy && !page.state.update.confirming());
+                assert_eq!(page.state.status, s.cancelled(true));
             }
         }
     }

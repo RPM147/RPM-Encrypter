@@ -188,6 +188,8 @@ pub struct Strings {
     pub sync_title: &'static str,
     pub sync_kept: &'static str,
     pub sync_up_to_date: &'static str,
+    pub upd_invalid_words: &'static str,
+    pub sync_needs_output: &'static str,
     pub sync_changed: &'static str,
     pub sync_choose_folder: &'static str,
     pub upd_add: &'static str,
@@ -685,6 +687,8 @@ pub const TR: Strings = Strings {
     sync_title: "Kasada yapılacak değişiklikler",
     sync_kept: "Dışlandığı veya atlandığı için kasada kalacak dosya",
     sync_up_to_date: "Kasa zaten güncel",
+    upd_invalid_words: "Yeni 24 kelime geçersiz. Kasa değişmedi.",
+    sync_needs_output: "Stealth kasa yerinde güncellenemez. \"Yeni kasa dosyası\" alanından yeni bir dosya seçin.",
     sync_changed: "Klasör bu arada değişti, kasa olduğu gibi kaldı. Değişiklikleri yeniden gösterin.",
     sync_choose_folder: "Eşitlenecek klasörü seçin",
     upd_add: "Eklenecekler",
@@ -1165,6 +1169,8 @@ pub const EN: Strings = Strings {
     sync_title: "Changes to the vault",
     sync_kept: "Files that stay because they are excluded or skipped",
     sync_up_to_date: "The vault is already up to date",
+    upd_invalid_words: "The new 24 words are not valid. The vault was not changed.",
+    sync_needs_output: "A Stealth vault cannot be updated in place. Choose a new file under \"New vault file\".",
     sync_changed: "The folder changed in the meantime, the vault was left as it was. Show the changes again.",
     sync_choose_folder: "Choose the folder to sync",
     upd_add: "To add",
@@ -1464,6 +1470,16 @@ pub const EN: Strings = Strings {
     preflight_truncated: "Too many files, so the size is incomplete.",
     rec_split_title: "Split into shares (Shamir)",
 };
+
+impl Strings {
+    pub(crate) fn cancelled(&self, fresh: bool) -> String {
+        if fresh {
+            format!("{}\n{}", self.status_cancelled, self.upd_invalid_words)
+        } else {
+            self.status_cancelled.into()
+        }
+    }
+}
 
 pub fn strings(lang: AppLanguage) -> &'static Strings {
     match lang {

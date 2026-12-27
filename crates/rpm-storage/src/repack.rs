@@ -176,10 +176,13 @@ pub(crate) fn normalize(raw: &str) -> Result<String> {
 
 /// Two names with the same key would be one file on this system.
 pub(crate) fn name_key(path: &str) -> Cow<'_, str> {
-    if cfg!(windows) {
-        path.to_lowercase().into()
-    } else {
-        path.into()
+    #[cfg(windows)]
+    {
+        Cow::Owned(path.chars().map(crate::split::fold_windows_char).collect())
+    }
+    #[cfg(not(windows))]
+    {
+        Cow::Borrowed(path)
     }
 }
 
@@ -435,6 +438,7 @@ fn protect_paths(
 }
 
 struct Plan {
+    source_limits: UnpackLimits,
     sync: Option<Scan>,
     target: VaultMetadata,
     expected: BTreeMap<String, u64>,
@@ -450,9 +454,13 @@ struct Plan {
 }
 
 impl Plan {
-    fn obsolete_directory(&self, path: &str) -> Result<bool> {
+    fn obsolete_directory(
+        &self,
+        path: &str,
+        names: &mut crate::sync::DirectoryNames,
+    ) -> Result<bool> {
         if let (Some(scan), Some(filter)) = (&self.sync, &self.filter) {
-            return scan.drop_directory(path, filter);
+            return scan.drop_directory(path, filter, names);
         }
         Ok(self.removed_directory(path))
     }
@@ -591,7 +599,12 @@ fn plan_update(
     target.files.extend_from_slice(&additions);
     target.files.sort_unstable_by(|a, b| a.path.cmp(&b.path));
     target.file_count = target.files.len() as u64;
-    if target.file_count == 0 {
+    if target.file_count == 0
+        && !(opts.reencrypt
+            && expected.is_empty()
+            && info.metadata.file_count == 0
+            && opts.add_sources.is_empty())
+    {
         return Err(StorageError::InvalidInput(
             "update would leave vault empty".into(),
         ));
@@ -652,6 +665,7 @@ fn plan_update(
         )?;
     }
     Ok(Plan {
+        source_limits: UnpackLimits::for_contents(info.metadata.original_size),
         sync,
         target,
         expected,
@@ -729,7 +743,7 @@ impl Rebuild<'_> {
     fn stream(&self, mut input: impl Read, output: impl Write) -> Result<(PackedWipePlan, usize)> {
         let mut skipped = 0;
         let plan = self.plan;
-        let limits = UnpackLimits::default();
+        let limits = plan.source_limits;
         let cancel = Some(self.stop.flag.as_ref());
         let mut expected: HashMap<_, _> = plan
             .expected
@@ -738,6 +752,7 @@ impl Rebuild<'_> {
             .collect();
         // Tar can contain up to 500k empty directories with long extension
         // records. Bound retained state independently of their name lengths.
+        let mut names = crate::sync::DirectoryNames::new();
         let mut dirs = HashSet::new();
         let mut keys = HashSet::new();
         let mut directory = |path: &str, added: bool| -> Result<bool> {
@@ -773,7 +788,9 @@ impl Rebuild<'_> {
                         let kind = entry.header().entry_type();
                         let dir = kind == EntryType::Directory;
                         if dir {
-                            if plan.obsolete_directory(&path)? || !directory(&path, false)? {
+                            if plan.obsolete_directory(&path, &mut names)?
+                                || !directory(&path, false)?
+                            {
                                 return Ok(());
                             }
                         } else {
@@ -824,7 +841,7 @@ impl Rebuild<'_> {
                 builder,
                 &plan.prefix,
                 plan.sync.as_ref(),
-                limits,
+                UnpackLimits::default(),
                 cancel,
                 Some(self.exclusion),
                 Some(&plan.additions),
@@ -1070,7 +1087,9 @@ fn preview(opts: &VaultUpdateOptions<'_>, kdf: &KdfParams) -> Result<SyncPlan> {
     let info = unlocked.vault_info();
     check_supported(&info)?;
     let plan = plan_update(opts, &info, set.as_ref(), &mut OutputExclusion::new())?;
-    plan.sync.map(|s| s.plan).ok_or_else(missing)
+    let mut plan = plan.sync.ok_or_else(missing)?.plan;
+    plan.needs_output = info.is_stealth && opts.output_path.is_none();
+    Ok(plan)
 }
 
 pub fn update_vault_v5(mut opts: VaultUpdateOptions<'_>) -> Result<VaultUpdateResult> {
@@ -1341,6 +1360,75 @@ pub fn update_vault_v5_with_stealth_kdf(opts: VaultUpdateOptions<'_>) -> Result<
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn rebuild_bounds_the_source_and_gzip_tail_separately_from_additions() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("test.vault");
+        let file = dir.path().join("file");
+        fs::write(&file, b"source").unwrap();
+        crate::encrypt_sources_v5(
+            &[file],
+            &path,
+            b"pw",
+            &EncryptOptions {
+                kdf: KdfParams::fast_test(),
+                ..Default::default()
+            },
+            Arc::new(|_, _| {}),
+            Arc::default(),
+            |_| {},
+        )
+        .unwrap();
+        let auth = Auth::Password {
+            password: b"pw",
+            keyfile_hash: None,
+        };
+        let mut src = open_vault_reader(&path).unwrap();
+        let unlocked = rpm_core::unlock_seekable(&mut src, auth).unwrap();
+        let mut opts = VaultUpdateOptions::new(&path, auth);
+        let extra = dir.path().join("extra");
+        fs::write(&extra, [0; 32]).unwrap();
+        opts.add_sources = std::slice::from_ref(&extra);
+        let mut exclusion = OutputExclusion::new();
+        let mut info = unlocked.vault_info();
+        info.metadata.original_size = 65 << 30;
+        let mut plan = plan_update(&opts, &info, None, &mut exclusion).unwrap();
+        assert_eq!(plan.source_limits.max_total_bytes, 65 << 30);
+        let stop = Stop {
+            cancel: &opts.cancel,
+            stage_abort: Arc::default(),
+            flag: Arc::default(),
+        };
+        let mut tar = vec![];
+        rpm_core::decrypt_unlocked_stream(&mut src, &mut tar, &unlocked, |_| {}, None).unwrap();
+        let mut raw = vec![];
+        flate2::read::GzDecoder::new(tar.as_slice())
+            .read_to_end(&mut raw)
+            .unwrap();
+        for (limit, tail) in [(5, false), (6, false), (6, true)] {
+            plan.source_limits.max_total_bytes = limit;
+            if tail {
+                raw.resize(raw.len() + 16384, 0);
+                let mut gzip = flate2::write::GzEncoder::new(vec![], Default::default());
+                gzip.write_all(&raw).unwrap();
+                tar = gzip.finish().unwrap();
+            }
+            let result = Rebuild {
+                plan: &plan,
+                sources: opts.add_sources,
+                exclusion: &exclusion,
+                capture_wipe: false,
+                stop: &stop,
+            }
+            .stream(tar.as_slice(), io::sink());
+            if limit == 6 && !tail {
+                result.unwrap();
+            } else {
+                assert!(matches!(result, Err(StorageError::LimitExceeded(_))));
+            }
+        }
+    }
 
     #[test]
     fn downstream_write_error_survives_upstream_abort() {

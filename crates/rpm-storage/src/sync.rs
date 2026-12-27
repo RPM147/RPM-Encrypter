@@ -25,6 +25,7 @@ pub struct SyncSource<'a> {
 
 #[derive(PartialEq, Eq, Clone, Debug)]
 pub struct SyncPlan {
+    pub needs_output: bool,
     pub vault_folder: String,
     pub added: Vec<FileManifestEntry>,
     pub changed: Vec<FileManifestEntry>,
@@ -47,7 +48,7 @@ pub(crate) struct Scan {
     renamed: HashSet<String>,
 }
 
-fn changed(path: &Path) -> StorageError {
+pub(crate) fn changed(path: &Path) -> StorageError {
     StorageError::InvalidInput(format!(
         "folder changed after scan / taramadan sonra klasör değişti: {}",
         path.display()
@@ -97,8 +98,8 @@ fn select(source: SyncSource<'_>, old: &HashMap<String, FileManifestEntry>) -> R
         .filter_map(|p| p.split_once('/').map(|(root, _)| root))
         .collect();
     if cfg!(windows) && source.vault_folder.is_none() {
-        let folded = name.to_lowercase();
-        if let Some(root) = roots.iter().find(|r| r.to_lowercase() == folded) {
+        let folded = name_key(&name);
+        if let Some(root) = roots.iter().find(|r| name_key(r) == folded) {
             return Ok((*root).into());
         }
     }
@@ -108,60 +109,115 @@ fn select(source: SyncSource<'_>, old: &HashMap<String, FileManifestEntry>) -> R
     )))
 }
 
-// Check each component without following a skipped parent. A missing parent
-// must not hide a rule that excludes the file itself.
-fn keep(folder: &Path, rel: &str, dir: bool, filter: &FrozenPathFilter) -> Result<bool> {
+#[derive(PartialEq, Eq)]
+enum Local {
+    Gone,
+    Present,
+    Protected,
+}
+
+pub(crate) type DirectoryNames = HashMap<PathBuf, Option<std::ffi::OsString>>;
+
+// Return None for links and special files, which the scan skips.
+fn local_type(path: &mut PathBuf, names: &mut DirectoryNames) -> io::Result<Option<fs::FileType>> {
+    let meta = fs::symlink_metadata(long_fs_path(path))?;
+    if is_link_or_junction(path, &meta)? || (!meta.is_file() && !meta.is_dir()) {
+        return Ok(None);
+    }
+    if cfg!(windows) && meta.is_dir() {
+        if names.len() >= 4096 {
+            names.clear();
+        }
+        let real = names.entry(path.clone()).or_insert_with(|| {
+            fs::canonicalize(long_fs_path(path))
+                .ok()?
+                .file_name()
+                .map(|s| s.to_owned())
+        });
+        if let Some(name) = real
+            .as_deref()
+            .filter(|&name| Some(name) != path.file_name())
+        {
+            path.set_file_name(name);
+        }
+    }
+    Ok(Some(meta.file_type()))
+}
+
+// A missing parent must not hide a rule that excludes the file itself.
+fn keep(
+    folder: &Path,
+    rel: &str,
+    dir: bool,
+    filter: &FrozenPathFilter,
+    names: &mut DirectoryNames,
+) -> Result<Local> {
     let mut path = folder.to_owned();
     let mut missing = false;
+    let mut replaced_by_dir = false;
     let mut parts = rel.split('/').peekable();
     while let Some(part) = parts.next() {
         if !can_create_name(part) {
-            return Ok(true);
+            return Ok(Local::Protected);
         }
         path.push(part);
-        let last = parts.peek().is_none();
-        if filter.excludes(folder, &path, !last || dir) {
-            return Ok(true);
-        }
-        if missing {
-            continue;
-        }
-        let error = |e: io::Error| {
-            StorageError::Io(io::Error::new(
-                e.kind(),
-                format!(
-                    "cannot check path / yol denetlenemedi: {}: {e}",
-                    path.display()
-                ),
-            ))
-        };
-        let meta = match fs::symlink_metadata(long_fs_path(&path)) {
-            Ok(m) => m,
-            Err(e)
-                if matches!(
-                    e.kind(),
-                    io::ErrorKind::NotFound | io::ErrorKind::NotADirectory
-                ) =>
-            {
-                missing = true;
-                continue;
-            }
-            Err(e) => return Err(error(e)),
-        };
-        if is_link_or_junction(&path, &meta).map_err(error)?
-            || (!meta.is_file() && !meta.is_dir())
-            || filter.excludes(folder, &path, meta.is_dir())
-        {
-            return Ok(true);
-        }
-        if meta.is_file() {
-            if last {
-                return Ok(!dir);
+        let want_dir = dir || parts.peek().is_some();
+        if !missing {
+            match local_type(&mut path, names) {
+                Ok(None) => return Ok(Local::Protected),
+                Ok(Some(kind)) => {
+                    if filter.excludes(folder, &path, kind.is_dir()) {
+                        return Ok(Local::Protected);
+                    }
+                    if kind.is_dir() == want_dir {
+                        continue;
+                    }
+                    replaced_by_dir = kind.is_dir();
+                }
+                Err(e)
+                    if matches!(
+                        e.kind(),
+                        io::ErrorKind::NotFound | io::ErrorKind::NotADirectory
+                    ) => {}
+                Err(e) => {
+                    if filter.excludes(folder, &path, want_dir) {
+                        return Ok(Local::Protected);
+                    }
+                    return Err(StorageError::Io(io::Error::new(
+                        e.kind(),
+                        format!(
+                            "cannot check path / yol denetlenemedi: {}: {e}",
+                            path.display()
+                        ),
+                    )));
+                }
             }
             missing = true;
         }
+        if filter.excludes(folder, &path, want_dir) {
+            return Ok(Local::Protected);
+        }
     }
-    Ok(false)
+    if !missing {
+        return Ok(Local::Present);
+    }
+    if cfg!(windows) {
+        let old = folder.join(rel);
+        if path != old {
+            if replaced_by_dir && filter.excludes_as(folder, &path, &old, true) {
+                return Ok(Local::Protected);
+            }
+            for (current, original) in path.ancestors().zip(old.ancestors()) {
+                if current == folder {
+                    break;
+                }
+                if filter.excludes_as(folder, current, original, dir || current != path) {
+                    return Ok(Local::Protected);
+                }
+            }
+        }
+    }
+    Ok(Local::Gone)
 }
 
 impl Scan {
@@ -173,12 +229,17 @@ impl Scan {
         }
     }
 
-    pub fn drop_directory(&self, path: &str, filter: &FrozenPathFilter) -> Result<bool> {
+    pub fn drop_directory(
+        &self,
+        path: &str,
+        filter: &FrozenPathFilter,
+        names: &mut DirectoryNames,
+    ) -> Result<bool> {
         if path == self.archive_root() {
             return Ok(true);
         }
         match relative(&self.plan.vault_folder, path) {
-            Some(rel) => Ok(!keep(&self.folder, rel, true, filter)?),
+            Some(rel) => Ok(keep(&self.folder, rel, true, filter, names)? != Local::Protected),
             None => Ok(false),
         }
     }
@@ -189,11 +250,14 @@ impl Scan {
         if !is_real_directory(&self.folder) {
             return Err(changed(&self.folder));
         }
+        let mut names = DirectoryNames::new();
         for entry in &self.plan.removed {
             check_cancelled(Some(cancel))?;
             if let Some(rel) = relative(&self.plan.vault_folder, &entry.path) {
-                if keep(&self.folder, rel, false, filter)? && !self.renamed.contains(&entry.path) {
-                    return Err(changed(&self.folder.join(rel)));
+                match keep(&self.folder, rel, false, filter, &mut names)? {
+                    Local::Gone => {}
+                    Local::Present if self.renamed.contains(&entry.path) => {}
+                    _ => return Err(changed(&self.folder.join(rel))),
                 }
             }
         }
@@ -225,6 +289,7 @@ impl Scan {
         }
         local.sort_unstable_by(|a, b| a.path.cmp(&b.path));
         let mut plan = SyncPlan {
+            needs_output: false,
             vault_folder,
             added: vec![],
             changed: vec![],
@@ -233,8 +298,7 @@ impl Scan {
             kept: 0,
             skipped,
         };
-        // Match exact spellings first. Only a case-only rename should
-        // bypass the local existence check on Windows.
+        // Match exact spellings before checking for case-only renames.
         let mut renamed = HashSet::new();
         let mut unchanged = HashSet::new();
         let mut added_names = HashSet::new();
@@ -254,6 +318,7 @@ impl Scan {
             }
         }
         plan.unchanged = unchanged.len();
+        let mut names = DirectoryNames::new();
         for entry in old.values() {
             check_cancelled(Some(&opts.cancel))?;
             let Some(rel) = relative(&plan.vault_folder, &entry.path) else {
@@ -267,9 +332,13 @@ impl Scan {
             {
                 continue;
             }
-            if cfg!(windows) && added_names.contains(name_key(&entry.path).as_ref()) {
+            let local = keep(folder, rel, false, &filter, &mut names)?;
+            if local != Local::Protected
+                && cfg!(windows)
+                && added_names.contains(name_key(&entry.path).as_ref())
+            {
                 renamed.insert(entry.path.clone());
-            } else if keep(folder, rel, false, &filter)? {
+            } else if local != Local::Gone {
                 plan.kept += 1;
                 continue;
             }
@@ -287,5 +356,28 @@ impl Scan {
             },
             filter,
         ))
+    }
+}
+
+#[cfg(all(test, windows))]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn directory_name_cache_is_bounded() {
+        let dir = tempfile::tempdir().unwrap();
+        fs::create_dir(dir.path().join("sub")).unwrap();
+        let mut names: DirectoryNames = (0..4096)
+            .map(|i| (PathBuf::from(i.to_string()), None))
+            .collect();
+        keep(
+            dir.path(),
+            "Sub/file",
+            false,
+            &FrozenPathFilter::default(),
+            &mut names,
+        )
+        .unwrap();
+        assert!(names.len() <= 4096);
     }
 }

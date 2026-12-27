@@ -770,8 +770,9 @@ fn stealth_sync_preview_and_explicit_output() {
     fs::write(folder.join("new"), "data").unwrap();
     let out = d.path().join("second");
     let args = ["--sync", folder.to_str().unwrap(), "--vault-folder", "."];
-    let (plan, _) = run(&v, &[&args[..], &["--dry-run"]].concat(), "pw\n", 0);
+    let (plan, note) = run(&v, &[&args[..], &["--dry-run"]].concat(), "pw\n", 0);
     assert!(plan.contains("+ new"));
+    assert!(note.contains("--output"), "{note}");
     run(&v, &[&args[..], &["--yes"]].concat(), "pw\n", 1);
     run(
         &v,
@@ -781,4 +782,46 @@ fn stealth_sync_preview_and_explicit_output() {
     );
     assert_eq!(read(&out, b"pw", "new"), b"data");
     assert_eq!(original, fs::read(&v).unwrap());
+}
+
+#[test]
+fn sync_stdout_pipes_directly_to_share_combine() {
+    let d = tempfile::tempdir().unwrap();
+    let v = d.path().join("v");
+    create(&v, false);
+    let folder = d.path().join("local");
+    fs::create_dir(&folder).unwrap();
+    fs::write(folder.join("new"), "data").unwrap();
+    let (shares, report) = run(
+        &v,
+        &[
+            "--sync",
+            folder.to_str().unwrap(),
+            "--vault-folder",
+            ".",
+            "--yes",
+            "--recovery-shares",
+            "2/3",
+        ],
+        "pw\n",
+        0,
+    );
+    assert_eq!(shares.lines().count(), 3);
+    assert!(
+        report.contains("+ new") && report.contains("- old.log"),
+        "{report}"
+    );
+    let (mut out, mut err) = (vec![], vec![]);
+    let code = rpm_cli::run_cli_args(
+        ["cli", "recovery-shares", "combine", "--shares-stdin"],
+        &mut Cursor::new(shares),
+        &mut out,
+        &mut err,
+        Some(KdfParams::fast_test()),
+    );
+    assert_eq!(code, 0, "{}", String::from_utf8_lossy(&err));
+    assert_eq!(
+        String::from_utf8(out).unwrap().split_whitespace().count(),
+        24
+    );
 }

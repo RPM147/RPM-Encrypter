@@ -239,7 +239,16 @@ fn checked_file(c: &Case, name: &str) -> String {
 }
 
 fn assert_original_data(c: &Case, vault: &str, password: &str) {
-    let _ = std::fs::remove_dir_all(c.path("check"));
+    // NFS keeps a deleted file as .nfs* while it is open. A process that another test starts at
+    // this moment can still hold it until its own program runs.
+    for _ in 0..100 {
+        match std::fs::remove_dir_all(c.path("check")) {
+            Err(e) if e.kind() != std::io::ErrorKind::NotFound => {
+                std::thread::sleep(Duration::from_millis(50));
+            }
+            _ => break,
+        }
+    }
     std::fs::create_dir(c.path("check")).unwrap();
     let args = ["decrypt", vault, "-o", "check", "--password-stdin"];
     c.run(&args, &[password]).ok();

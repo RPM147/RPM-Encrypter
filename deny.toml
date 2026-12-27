@@ -1,6 +1,11 @@
 [advisories]
 version = 2
-ignore = []
+ignore = [
+    # Only the window on Linux uses zbus. Another program of the same user can cut its connection to
+    # the desktop (file dialog, screen reader), but cannot read or change anything. The fix is only in
+    # zbus 6.9, and accesskit_unix still needs zbus 5. Remove this once it accepts zbus 6.9.
+    { id = "RUSTSEC-2026-0724", reason = "no compatible fixed version, Linux window only, availability only" },
+]
 
 [licenses]
 version = 2

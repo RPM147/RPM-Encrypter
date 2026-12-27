@@ -27,6 +27,10 @@ v4.12.0 ile gelen klasörle eşitleme ve tam anahtar değişimi için düzeltmel
 - Uygulama, kasanın içeriği 64 GiB’ı aştığında eski sürümlerin onu açamayacağını artık her zaman söyler.
 - Kötü niyetle hazırlanmış bir kasa, güncellemeyi 16 TiB’a kadar boş veriyle oyalayabiliyordu. Sınır artık şifre çözmedekiyle aynı.
 
+**Linux’ta bilinen sorun**
+
+- Uygulama penceresinin kullandığı `zbus` kütüphanesinde bilinen bir zayıflık var (RUSTSEC-2026-0724). Aynı kullanıcının çalıştırdığı başka bir program, pencerenin dosya seçme penceresi ve ekran okuyucuyla bağlantısını kesebilir. Duyuruya göre veri okuyamaz veya değiştiremez. Diğer kütüphanelerle uyumlu, düzeltilmiş bir sürüm henüz yok. Komut satırı ve Windows etkilenmez.
+
 ## v4.12.0
 
 Bir kasa artık bir klasörle eşit tutulabilir ve parola sızarsa içeriği, önce diske çözülmeden yeniden şifrelenebilir. Kasalar 64 GiB’tan fazla içerik de alabilir. Kasa Biçimi v5 değişmedi, eski kasalar açılmaya devam eder.

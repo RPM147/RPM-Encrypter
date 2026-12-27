@@ -27,6 +27,10 @@ Fixes for folder sync and the full key change, which are new in v4.12.0. If you 
 - The app now always says when a vault holds more than 64 GiB and older versions cannot open it.
 - A manipulated vault could keep an update busy with up to 16 TiB of empty data. The limit is now the same as when you decrypt it.
 
+**Known issue on Linux**
+
+- The app window uses the library `zbus`, which has a known weakness (RUSTSEC-2026-0724). Another program of the same user can cut the window off from the file dialog and the screen reader. According to the advisory it cannot read or change data. There is no fixed version yet that works with the other libraries. The command line and Windows are not affected.
+
 ## v4.12.0
 
 A vault can now be kept in step with a folder, and after a leaked password its contents can be encrypted again without decrypting them to the disk first. Vaults can also hold more than 64 GiB. Vault Format v5 is unchanged and existing vaults keep opening.

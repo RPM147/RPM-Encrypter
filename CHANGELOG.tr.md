@@ -2,6 +2,31 @@
 
 > [English](CHANGELOG.md) (varsayılan) · **Türkçe**
 
+## v4.12.1
+
+v4.12.0 ile gelen klasörle eşitleme ve tam anahtar değişimi için düzeltmeler. Klasörle eşitlemeyi kullanıyorsanız lütfen güncelleyin. Kasa Biçimi v5 değişmedi.
+
+**Betikleri etkileyebilecek değişiklikler**
+
+- `update --sync` komutu `--recovery-shares` ile, ama paylar için klasör verilmeden çalıştırılırsa artık stdout’a yalnızca payları yazar. Değişiklik listesi ve sonuç stderr’e gider, böylece paylar doğrudan `recovery-shares combine` komutuna aktarılabilir.
+
+**Kasayı klasörle eşitleme**
+
+- Windows’ta, dışladığınız bir dosya artık klasörde yoksa ve bir klasör adının yalnızca büyük/küçük harfi değiştiyse dosya kasadan silinebiliyordu. Silme, onayladığınız değişiklik listesinde görünüyordu. Dışlanan dosyalar artık her durumda kasada kalır.
+- Windows’ta özel harf içeren birkaç ad aynı ad sayılıyordu, örneğin `k` ile Kelvin işareti `K`. Eşitleme bu yüzden dışlanan bir dosyayı kasadan silebiliyor veya klasörü reddedebiliyordu.
+- Siz değişiklik listesini okurken bir dosyanın içeriği aynı boyutta kalarak değişirse kasa artık olduğu gibi kalır.
+
+**Uygulamada kurtarma kelimeleri**
+
+- **Anahtar değiştir** ekranında **İçeriği de yeniden şifrele** açıkken, yeni 24 kelime gösterilmeden önce seçtiğiniz dosyalar denetlenir. Eşitleme, Stealth kasa için yeni bir dosya gerektiğini değişiklikleri göstermeden önce söyler.
+- Yeni kelimeler gösterildikten sonra güncelleme veya tam anahtar değişimi başarısız olursa ya da iptal edilirse, ileti bu kelimelerin geçersiz olduğunu söyler.
+
+**Diğer düzeltmeler**
+
+- `rekey --full` yalnızca boş klasör içeren kasalarda da çalışır.
+- Uygulama, kasanın içeriği 64 GiB’ı aştığında eski sürümlerin onu açamayacağını artık her zaman söyler.
+- Kötü niyetle hazırlanmış bir kasa, güncellemeyi 16 TiB’a kadar boş veriyle oyalayabiliyordu. Sınır artık şifre çözmedekiyle aynı.
+
 ## v4.12.0
 
 Bir kasa artık bir klasörle eşit tutulabilir ve parola sızarsa içeriği, önce diske çözülmeden yeniden şifrelenebilir. Kasalar 64 GiB’tan fazla içerik de alabilir. Kasa Biçimi v5 değişmedi, eski kasalar açılmaya devam eder.

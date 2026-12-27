@@ -2,6 +2,31 @@
 
 > **English** (default) · [Türkçe](CHANGELOG.tr.md)
 
+## v4.12.1
+
+Fixes for folder sync and the full key change, which are new in v4.12.0. If you use folder sync, please update. Vault Format v5 is unchanged.
+
+**Changes that may affect scripts**
+
+- `update --sync` with `--recovery-shares`, but without a folder for the shares, now writes only the shares to stdout. The list of changes and the result go to stderr, so the shares can be piped into `recovery-shares combine`.
+
+**Sync a vault with a folder**
+
+- On Windows, a file that you had excluded could be deleted from the vault if it was no longer in the folder and only the upper and lower case of a folder name had changed. The deletion was in the list of changes that you confirm. Excluded files now always stay.
+- On Windows, a few names with special letters were taken for the same name, for example `k` and the Kelvin sign `K`. Sync could then delete an excluded file from the vault or refuse the folder.
+- If a file gets other contents of the same size while you read the list of changes, the vault now stays as it was.
+
+**Recovery words in the app**
+
+- **Change key** with **Encrypt the contents again too** checks the files that you chose before it shows 24 new words. Sync tells you that a Stealth vault needs a new file before it shows the changes.
+- If an update or a full key change fails or is cancelled after the new words were shown, the message says that they are not valid.
+
+**Other fixes**
+
+- `rekey --full` also works for a vault that contains only empty folders.
+- The app now always says when a vault holds more than 64 GiB and older versions cannot open it.
+- A manipulated vault could keep an update busy with up to 16 TiB of empty data. The limit is now the same as when you decrypt it.
+
 ## v4.12.0
 
 A vault can now be kept in step with a folder, and after a leaked password its contents can be encrypted again without decrypting them to the disk first. Vaults can also hold more than 64 GiB. Vault Format v5 is unchanged and existing vaults keep opening.
